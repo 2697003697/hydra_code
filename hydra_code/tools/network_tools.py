@@ -1,10 +1,12 @@
 """
-Network tools.
+网络读取工具。
 """
 
-import re
-import json
+import asyncio
 import ipaddress
+import json
+import re
+import socket
 from typing import Any
 from urllib.parse import urlparse
 from xml.etree import ElementTree
@@ -14,26 +16,64 @@ import httpx
 from ..clients.base import ToolDefinition
 from .base import Tool, ToolResult
 
-_BLOCKED_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "metadata.google.internal"}
-_BLOCKED_PREFIXES = ["169.254.", "10.", "192.168.", "172.16.", "172.17.", "172.18.",
-                     "172.19.", "172.20.", "172.21.", "172.22.", "172.23.",
-                     "172.24.", "172.25.", "172.26.", "172.27.", "172.28.",
-                     "172.29.", "172.30.", "172.31."]
+_BLOCKED_HOSTS = {
+    "localhost",
+    "127.0.0.1",
+    "0.0.0.0",
+    "::1",
+    "metadata.google.internal",
+    "metadata.goog",
+}
+_BLOCKED_SUFFIXES = (".localhost", ".local", ".internal")
+_BLOCKED_PREFIXES = (
+    "169.254.", "10.", "192.168.", "172.16.", "172.17.", "172.18.",
+    "172.19.", "172.20.", "172.21.", "172.22.", "172.23.",
+    "172.24.", "172.25.", "172.26.", "172.27.", "172.28.",
+    "172.29.", "172.30.", "172.31.",
+)
+_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+MAX_REDIRECTS = 5
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    """判断 IP 地址是否属于本地、内网、链路本地、保留或未指定网段。"""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+
+    candidates = [ip]
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        candidates.append(ip.ipv4_mapped)
+
+    for addr in candidates:
+        if (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_reserved
+            or addr.is_multicast
+            or addr.is_unspecified
+        ):
+            return True
+    return False
 
 
 def _is_safe_url(url: str) -> bool:
-    """Check if URL is safe to fetch (not SSRF to internal services)."""
+    """校验 URL 协议与字面主机名是否安全（拦截内网与本地地址，防止 SSRF）。"""
     try:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https"):
             return False
-        hostname = parsed.hostname or ""
-        if hostname in _BLOCKED_HOSTS:
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not hostname:
+            return False
+        if hostname in _BLOCKED_HOSTS or hostname.endswith(_BLOCKED_SUFFIXES):
             return False
         try:
-            ip = ipaddress.ip_address(hostname)
-            if ip.is_private or ip.is_loopback or ip.is_link_local:
-                return False
+            ipaddress.ip_address(hostname)
+            return not _is_blocked_ip(hostname)
         except ValueError:
             for prefix in _BLOCKED_PREFIXES:
                 if hostname.startswith(prefix):
@@ -43,8 +83,53 @@ def _is_safe_url(url: str) -> bool:
         return False
 
 
+async def _resolve_and_check_host(hostname: str, port: int) -> bool:
+    """解析目标域名 DNS，并确认所有解析结果均非内网或受限 IP（默认拒绝）。"""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return not _is_blocked_ip(host)
+    except ValueError:
+        pass
+
+    try:
+        infos = await asyncio.to_thread(
+            socket.getaddrinfo, host, port, type=socket.SOCK_STREAM
+        )
+    except (socket.gaierror, OSError):
+        return False
+
+    if not infos:
+        return False
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            return False
+        ip_str = sockaddr[0]
+        if _is_blocked_ip(ip_str):
+            return False
+    return True
+
+
+def _decode_response_bytes(data: bytes, encoding: str | None) -> str:
+    """按响应头编码（缺省 UTF-8）安全解码响应体字节。"""
+    candidates = []
+    if encoding:
+        candidates.append(encoding)
+    candidates.append("utf-8")
+    for enc in candidates:
+        try:
+            return data.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
 def extract_text_from_html(html: str) -> str:
-    """Extract readable text from HTML, removing scripts, styles, and tags."""
+    """从 HTML 中提取可读正文，剔除脚本、样式与布局标签。"""
     html = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL | re.IGNORECASE)
     html = re.sub(r'<style[^>]*>.*?</style>', '', html, flags=re.DOTALL | re.IGNORECASE)
     html = re.sub(r'<nav[^>]*>.*?</nav>', '', html, flags=re.DOTALL | re.IGNORECASE)
@@ -58,8 +143,8 @@ def extract_text_from_html(html: str) -> str:
     return html.strip()
 
 
-def parse_rss_feed(xml_content: str) -> str:
-    """Parse RSS/Atom feed and extract articles."""
+def parse_rss_feed(xml_content: str) -> str | None:
+    """解析 RSS/Atom 订阅源并提取条目摘要。"""
     try:
         root = ElementTree.fromstring(xml_content)
     except ElementTree.ParseError:
@@ -111,7 +196,7 @@ def parse_rss_feed(xml_content: str) -> str:
 
 
 def smart_truncate(text: str, max_length: int = 4000) -> str:
-    """Intelligently truncate text, trying to keep complete paragraphs."""
+    """按段落或句号边界智能截断超长文本。"""
     if len(text) <= max_length:
         return text
     
@@ -161,55 +246,141 @@ class FetchUrlTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        url = arguments.get("url", "")
-        timeout = arguments.get("timeout") or 30
-        max_length = arguments.get("max_length") or 4000
-        raw_mode = arguments.get("raw", False)
+        url = (arguments.get("url") or "").strip()
+        raw_timeout = arguments.get("timeout")
+        try:
+            timeout = int(raw_timeout) if raw_timeout is not None else 30
+        except (TypeError, ValueError):
+            timeout = 30
+        timeout = max(1, min(timeout, 120))
+
+        raw_max_length = arguments.get("max_length")
+        try:
+            max_length = int(raw_max_length) if raw_max_length is not None else 4000
+        except (TypeError, ValueError):
+            max_length = 4000
+        max_length = max(100, min(max_length, 50000))
+
+        raw_mode = bool(arguments.get("raw", False))
 
         if not url:
             return ToolResult(success=False, output="", error="No URL provided")
 
-        if not url.startswith(("http://", "https://")):
+        if "://" not in url:
             url = "https://" + url
-
-        if not _is_safe_url(url):
-            return ToolResult(success=False, output="", error="URL blocked: access to internal/private addresses is not allowed")
 
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.get(url, follow_redirects=True)
-                response.raise_for_status()
-                
-                content_type = response.headers.get("content-type", "")
-                
-                if raw_mode:
-                    text = response.text
-                    return ToolResult(success=True, output=smart_truncate(text, max_length))
-                
-                if "xml" in content_type or url.endswith((".xml", ".rss", ".atom")):
-                    rss_result = parse_rss_feed(response.text)
-                    if rss_result:
-                        return ToolResult(success=True, output=smart_truncate(rss_result, max_length))
-                
-                if "text/html" in content_type or "html" in content_type:
-                    text = extract_text_from_html(response.text)
-                    return ToolResult(success=True, output=smart_truncate(text, max_length))
-                
-                if "application/json" in content_type:
-                    try:
-                        data = json.loads(response.text)
-                        formatted = json.dumps(data, ensure_ascii=False, indent=2)
-                        return ToolResult(success=True, output=smart_truncate(formatted, max_length))
-                    except json.JSONDecodeError:
-                        return ToolResult(success=True, output=smart_truncate(response.text, max_length))
-                
-                if "text" in content_type:
-                    return ToolResult(success=True, output=smart_truncate(response.text, max_length))
-                
-                return ToolResult(
-                    success=True,
-                    output=f"Binary content: {content_type}\nSize: {len(response.content):,} bytes",
-                )
+                current_url = url
+                for redirect_count in range(MAX_REDIRECTS + 1):
+                    if not _is_safe_url(current_url):
+                        return ToolResult(
+                            success=False,
+                            output="",
+                            error="URL blocked: access to internal/private addresses is not allowed",
+                        )
+
+                    parsed = urlparse(current_url)
+                    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                    if not await _resolve_and_check_host(parsed.hostname or "", port):
+                        return ToolResult(
+                            success=False,
+                            output="",
+                            error="URL blocked: access to internal/private addresses is not allowed",
+                        )
+
+                    async with client.stream("GET", current_url, follow_redirects=False) as response:
+                        if response.status_code in _REDIRECT_STATUS_CODES:
+                            location = response.headers.get("location")
+                            if not location:
+                                return ToolResult(
+                                    success=False,
+                                    output="",
+                                    error=f"HTTP error {response.status_code}: Redirect missing Location header",
+                                )
+                            if redirect_count >= MAX_REDIRECTS:
+                                return ToolResult(
+                                    success=False,
+                                    output="",
+                                    error="Too many redirects",
+                                )
+                            current_url = str(response.url.join(location))
+                            continue
+
+                        response.raise_for_status()
+                        content_type = response.headers.get("content-type", "")
+                        encoding = response.encoding
+
+                        chunks: list[bytes] = []
+                        total_bytes = 0
+                        bytes_truncated = False
+                        async for chunk in response.aiter_bytes():
+                            remaining = MAX_RESPONSE_BYTES - total_bytes
+                            if len(chunk) > remaining:
+                                chunks.append(chunk[:remaining])
+                                total_bytes += remaining
+                                bytes_truncated = True
+                                break
+                            chunks.append(chunk)
+                            total_bytes += len(chunk)
+
+                        body_bytes = b"".join(chunks)
+
+                        is_text_like = raw_mode or any(
+                            token in content_type.lower()
+                            for token in ("xml", "html", "json", "text")
+                        ) or current_url.lower().endswith((".xml", ".rss", ".atom"))
+                        if not is_text_like:
+                            suffix = " (truncated at 2MB limit)" if bytes_truncated else ""
+                            return ToolResult(
+                                success=True,
+                                output=f"Binary content: {content_type}\nSize: {total_bytes:,} bytes{suffix}",
+                            )
+
+                        text_raw = _decode_response_bytes(body_bytes, encoding)
+                        truncate_notice = "\n\n... [响应体超过 2MB 上限，已截断读取]" if bytes_truncated else ""
+
+                        if raw_mode:
+                            return ToolResult(
+                                success=True,
+                                output=smart_truncate(text_raw, max_length) + truncate_notice,
+                            )
+
+                        if "xml" in content_type.lower() or current_url.lower().endswith((".xml", ".rss", ".atom")):
+                            rss_result = parse_rss_feed(text_raw)
+                            if rss_result:
+                                return ToolResult(
+                                    success=True,
+                                    output=smart_truncate(rss_result, max_length) + truncate_notice,
+                                )
+
+                        if "html" in content_type.lower():
+                            text = extract_text_from_html(text_raw)
+                            return ToolResult(
+                                success=True,
+                                output=smart_truncate(text, max_length) + truncate_notice,
+                            )
+
+                        if "application/json" in content_type.lower():
+                            try:
+                                data = json.loads(text_raw)
+                                formatted = json.dumps(data, ensure_ascii=False, indent=2)
+                                return ToolResult(
+                                    success=True,
+                                    output=smart_truncate(formatted, max_length) + truncate_notice,
+                                )
+                            except json.JSONDecodeError:
+                                return ToolResult(
+                                    success=True,
+                                    output=smart_truncate(text_raw, max_length) + truncate_notice,
+                                )
+
+                        return ToolResult(
+                            success=True,
+                            output=smart_truncate(text_raw, max_length) + truncate_notice,
+                        )
+
+                return ToolResult(success=False, output="", error="Too many redirects")
                 
         except httpx.TimeoutException:
             return ToolResult(

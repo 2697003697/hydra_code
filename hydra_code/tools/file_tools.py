@@ -1,17 +1,64 @@
 """
-File operation tools.
+文件操作工具集。
 """
 
+import os
+import re
 from pathlib import Path
 from typing import Any
 
 from ..clients.base import ToolDefinition
+from ..codebase.ignore import GitIgnoreMatcher, is_binary_file
 from .base import Tool, ToolResult
+
+MAX_LINE_CHARS = 4000
+MAX_READ_OUTPUT_CHARS = 7800
+
+
+def _glob_pattern_to_regex(pattern: str) -> re.Pattern[str]:
+    """将常见文件搜索 glob（支持 *、?、**）编译为正则表达式。"""
+    normalized = pattern.replace("\\", "/").strip("/")
+    parts: list[str] = []
+    i = 0
+    length = len(normalized)
+    while i < length:
+        ch = normalized[i]
+        if ch == "*":
+            if i + 1 < length and normalized[i + 1] == "*":
+                if i + 2 < length and normalized[i + 2] == "/":
+                    parts.append("(?:.*/)?")
+                    i += 3
+                else:
+                    parts.append(".*")
+                    i += 2
+            else:
+                parts.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        elif ch == "[":
+            end = normalized.find("]", i + 1)
+            if end == -1:
+                parts.append(re.escape(ch))
+                i += 1
+            else:
+                parts.append(normalized[i:end + 1].replace("\\", "\\\\"))
+                i = end + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    return re.compile("^" + "".join(parts) + "$", re.IGNORECASE if os.name == "nt" else 0)
+
+
+def _match_glob(rel_posix: str, regex: re.Pattern[str]) -> bool:
+    """匹配相对 POSIX 路径是否符合搜索模式。"""
+    return bool(regex.match(rel_posix.replace("\\", "/").strip("/")))
 
 
 def _resolve_safe_path(file_path: str, working_dir: str) -> Path | str:
-    """Resolve a file path and verify it's within the working directory.
-    Returns the resolved Path on success, or an error string on failure."""
+    """解析文件路径并校验其位于工作目录之内。
+    成功返回规范化后的 Path，越界时返回错误说明。"""
     path = Path(file_path)
     if not path.is_absolute():
         path = Path(working_dir) / file_path
@@ -71,11 +118,21 @@ class ReadFileTool(Tool):
         if not path.is_file():
             return ToolResult(success=False, output="", error=f"Not a file: {path}")
 
+        if is_binary_file(path):
+            size = path.stat().st_size
+            return ToolResult(
+                success=False,
+                output="",
+                error=f"Binary file detected ({size:,} bytes): {path}. Cannot read binary file as text.",
+            )
+
         try:
             start = max(0, offset - 1)
             end = start + limit
             total_lines = 0
-            selected_lines = []
+            selected_lines: list[tuple[int, str]] = []
+            used_chars = 0
+            budget_stopped = False
 
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 for i, line in enumerate(f):
@@ -85,14 +142,29 @@ class ReadFileTool(Tool):
                     if i >= end:
                         total_lines += sum(1 for _ in f)
                         break
-                    selected_lines.append((i, line))
 
-            has_more = end < total_lines
+                    display_line = line
+                    raw_len = len(line.rstrip("\r\n"))
+                    if raw_len > MAX_LINE_CHARS:
+                        newline = "\n" if line.endswith("\n") else ""
+                        display_line = (
+                            f"{line[:MAX_LINE_CHARS]}...[该行共 {raw_len} 字符，已截断]{newline}"
+                        )
+
+                    formatted_line = f"{i + 1:6d}\t{display_line}"
+                    if selected_lines and used_chars + len(formatted_line) > MAX_READ_OUTPUT_CHARS:
+                        budget_stopped = True
+                        total_lines += sum(1 for _ in f)
+                        break
+
+                    selected_lines.append((i, formatted_line))
+                    used_chars += len(formatted_line)
+
+            next_offset = start + len(selected_lines) + 1
+            has_more = budget_stopped or (end < total_lines)
             has_prev = start > 0
 
-            output = ""
-            for i, line in selected_lines:
-                output += f"{i + 1:6d}\t{line}"
+            output = "".join(formatted for _, formatted in selected_lines)
 
             if selected_lines:
                 info_parts = [f"第 {start + 1}-{start + len(selected_lines)} 行 / 共 {total_lines} 行"]
@@ -101,7 +173,7 @@ class ReadFileTool(Tool):
             if has_prev:
                 info_parts.append(f"上一页: offset={max(1, offset - limit)}")
             if has_more:
-                info_parts.append(f"下一页: offset={end + 1}")
+                info_parts.append(f"下一页: offset={next_offset}")
 
             output += f"\n\n[{', '.join(info_parts)}]"
 
@@ -222,6 +294,10 @@ class EditFileTool(Tool):
                         "type": "string",
                         "description": "The new content to replace with.",
                     },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "If true, replace all occurrences. Default is false (requires a unique match).",
+                    },
                 },
                 "required": ["file_path", "old_content", "new_content"],
             },
@@ -233,6 +309,8 @@ class EditFileTool(Tool):
             file_path = arguments.get("path", "")
 
         old_content = arguments.get("old_content", "")
+        replace_all = bool(arguments.get("replace_all", False))
+
         if not old_content:
             old_content = arguments.get("old_str", "")
 
@@ -262,55 +340,53 @@ class EditFileTool(Tool):
                 content = f.read()
 
             if old_content in content:
-                new_file_content = content.replace(old_content, new_content, 1)
+                match_count = content.count(old_content)
+                if match_count > 1 and not replace_all:
+                    return ToolResult(
+                        success=False,
+                        output="",
+                        error=(
+                            f"old_content 在 {path} 中匹配到 {match_count} 处，存在歧义未修改。"
+                            "请提供更多前后文使其唯一匹配，或设置 replace_all=true 全部替换。"
+                        ),
+                    )
+                new_file_content = content.replace(
+                    old_content, new_content, -1 if replace_all else 1
+                )
             else:
-                # Try flexible matching (ignore leading/trailing whitespace per line)
+                # 忽略每行首尾空白的弹性匹配
                 lines = content.splitlines()
                 old_lines = old_content.splitlines()
-                
-                # Normalize lines for comparison (strip whitespace)
                 norm_lines = [l.strip() for l in lines]
                 norm_old_lines = [l.strip() for l in old_lines]
-                
-                # Find the start index
-                found_idx = -1
 
-                # Simple sliding window search on normalized lines
+                matches: list[int] = []
                 if norm_old_lines:
-                    for i in range(len(norm_lines) - len(norm_old_lines) + 1):
-                        match = True
-                        for j in range(len(norm_old_lines)):
-                            if norm_lines[i+j] != norm_old_lines[j]:
-                                match = False
-                                break
-                        if match:
-                            found_idx = i
-                            break
-                
-                if found_idx != -1:
-                    # Found a match! Reconstruct the file
-                    # We need to replace lines[found_idx : found_idx + len(old_lines)]
-                    # with new_content
-                    
-                    # Check if new_content ends with newline to maintain file structure if needed
-                    # But usually new_content is a block. 
-                    # We should join the lines before and after.
-                    
-                    # Be careful: new_content might be a string with newlines, not a list of lines.
-                    # We should just insert new_content string.
-                    
-                    pre_content = "\n".join(lines[:found_idx])
-                    if found_idx > 0:
-                        pre_content += "\n" # Restore newline after pre-content
-                        
-                    post_content = "\n".join(lines[found_idx + len(old_lines):])
-                    if found_idx + len(old_lines) < len(lines):
-                        post_content = "\n" + post_content # Restore newline before post-content
-                        
-                    new_file_content = pre_content + new_content + post_content
+                    i = 0
+                    limit = len(norm_lines) - len(norm_old_lines)
+                    while i <= limit:
+                        if all(norm_lines[i + j] == norm_old_lines[j] for j in range(len(norm_old_lines))):
+                            matches.append(i)
+                            i += len(norm_old_lines)
+                        else:
+                            i += 1
+
+                if len(matches) > 1 and not replace_all:
+                    return ToolResult(
+                        success=False,
+                        output="",
+                        error=(
+                            f"old_content 在 {path} 中匹配到 {len(matches)} 处，存在歧义未修改。"
+                            "请提供更多前后文使其唯一匹配，或设置 replace_all=true 全部替换。"
+                        ),
+                    )
+                if matches:
+                    updated = list(lines)
+                    replacement_lines = new_content.splitlines() if new_content else []
+                    for found_idx in reversed(matches):
+                        updated[found_idx:found_idx + len(old_lines)] = replacement_lines
+                    new_file_content = "\n".join(updated) + ("\n" if content.endswith("\n") else "")
                 else:
-                    # Final fallback: Try ignoring all whitespace (risky but useful for minified code or messy formats)
-                    # For now, let's stick to line-based normalization as it's safer.
                     return ToolResult(
                         success=False,
                         output="",
@@ -422,15 +498,37 @@ class SearchFilesTool(Tool):
             return ToolResult(success=False, output="", error=f"Directory not found: {path}")
 
         try:
-            all_matches = list(path.glob(pattern))
+            base = Path(working_dir).resolve()
+            matcher = GitIgnoreMatcher(base)
+            regex = _glob_pattern_to_regex(pattern)
+            all_matches: list[str] = []
+
+            for root, dirs, files in os.walk(path):
+                root_path = Path(root)
+                kept_dirs = []
+                for d in dirs:
+                    rel_dir_base = (root_path / d).relative_to(base).as_posix()
+                    if matcher.is_ignored(rel_dir_base, is_dir=True):
+                        continue
+                    kept_dirs.append(d)
+                dirs[:] = kept_dirs
+
+                for name in files:
+                    file_path = root_path / name
+                    rel_base = file_path.relative_to(base).as_posix()
+                    if matcher.is_ignored(rel_base, is_dir=False):
+                        continue
+                    rel_search = file_path.relative_to(path).as_posix()
+                    if _match_glob(rel_search, regex):
+                        all_matches.append(str(file_path.relative_to(path)))
+
+            all_matches.sort()
             total = len(all_matches)
             matches = all_matches[:100]
-            output_lines = [str(m.relative_to(path)) for m in sorted(matches)]
-            
-            output = "\n".join(output_lines)
+            output = "\n".join(matches)
             if total > 100:
                 output += f"\n\n[... 共 {total} 个文件，仅显示前 100 个]"
-            
+
             return ToolResult(success=True, output=output)
         except PermissionError:
             return ToolResult(
@@ -579,11 +677,15 @@ class MoveFileTool(Tool):
             return ToolResult(success=False, output="", error=dst_resolved)
         dst_path = dst_resolved
 
+        if src_path == Path(working_dir).resolve():
+            return ToolResult(success=False, output="", error="Cannot move the working directory itself")
+
         if not src_path.exists():
             return ToolResult(success=False, output="", error=f"Source not found: {src_path}")
 
         try:
             import shutil
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src_path), str(dst_path))
             return ToolResult(
                 success=True,

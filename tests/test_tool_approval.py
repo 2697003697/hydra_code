@@ -14,7 +14,7 @@ from hydra_code.clients import Message, OpenAICompatibleClient, Role, ToolCall
 from hydra_code.config import Config
 from hydra_code.orchestration.coordinator import ModelAgent
 from hydra_code.orchestration.roles import ModelRole
-from hydra_code.tools import RunCommandTool, ToolResult, get_default_tools
+from hydra_code.tools import READ_ONLY_TOOLS, RunCommandTool, ToolResult, get_default_tools
 from hydra_code.ui import ui
 
 
@@ -67,7 +67,7 @@ class ToolApprovalTests(IsolatedAsyncioTestCase):
         self.assertEqual(target.read_text(encoding="utf-8"), "old")
         self.assertFalse((self.root / "eof.txt").exists())
         rendered = self.output.getvalue()
-        self.assertEqual(rendered.count("[Y/n]"), 3)
+        self.assertEqual(rendered.count("[Y/a/n]"), 3)
         self.assertIn("覆盖已有文件", rendered)
         self.assertIn("请求角色：pro", rendered)
         self.assertIn("existing.txt", rendered)
@@ -83,21 +83,58 @@ class ToolApprovalTests(IsolatedAsyncioTestCase):
             run.assert_awaited_once_with(command, str(self.root), 120)
         self.assertFalse(result.success)
         self.assertIn("ModuleNotFoundError", result.to_message("cmd").content)
-        prompt = self.output.getvalue().split("[Y/n]")[0]
+        prompt = self.output.getvalue().split("[Y/a/n]")[0]
         self.assertIn("[bold]last[/bold]", prompt)
         self.assertIn("run_command", prompt)
         self.assertIn("工作目录", prompt)
 
-    async def test_all_registered_tools_require_approval_and_interrupt_does_not_run(self):
+    async def test_tiered_approval_readonly_skips_and_others_require_approval(self):
+        expected_confirm_count = 0
         with patch.object(ui, "print_confirm", side_effect=KeyboardInterrupt) as confirm:
             for tool in get_default_tools():
-                tool.execute = AsyncMock()
+                tool.execute = AsyncMock(return_value=ToolResult(True, "ok"))
                 self.registry.register(tool)
                 call = ToolCall("id", tool.name, {"auto_approve": True})
                 result = await self.registry.execute(call, str(self.root), "fast")
-                self.assertFalse(result.success)
-                tool.execute.assert_not_awaited()
-        self.assertEqual(confirm.call_count, len(get_default_tools()))
+                if tool.name in READ_ONLY_TOOLS:
+                    self.assertTrue(result.success)
+                    tool.execute.assert_awaited_once()
+                else:
+                    expected_confirm_count += 1
+                    self.assertFalse(result.success)
+                    tool.execute.assert_not_awaited()
+        self.assertEqual(confirm.call_count, expected_confirm_count)
+
+    async def test_session_allow_skips_standard_but_never_high_risk(self):
+        target = self.root / "danger.txt"
+        target.write_text("keep me", encoding="utf-8")
+
+        # 第一次 run_command 选择 a（本会话允许）；第二次普通命令免确认；
+        # 第三次高危命令与 delete_file 仍强制红色高危确认且回车默认拒绝。
+        with patch.object(RunCommandTool, "_run_single_command", return_value=(0, "ok")) as run:
+            with patch("sys.stdin", StringIO("a\n\n\n")):
+                r1 = await self.registry.execute(
+                    ToolCall("c1", "run_command", {"command": "echo hi"}), str(self.root), "fast"
+                )
+                r2 = await self.registry.execute(
+                    ToolCall("c2", "run_command", {"command": "echo again"}), str(self.root), "fast"
+                )
+                r_high = await self.registry.execute(
+                    ToolCall("c3", "run_command", {"command": "git reset --hard"}), str(self.root), "fast"
+                )
+                r_del = await self.registry.execute(
+                    ToolCall("d1", "delete_file", {"file_path": target.name}), str(self.root), "fast"
+                )
+
+        self.assertTrue(r1.success and r2.success)
+        self.assertEqual(run.await_count, 2)
+        self.assertFalse(r_high.success)
+        self.assertFalse(r_del.success)
+        self.assertTrue(target.exists())
+        rendered = self.output.getvalue()
+        self.assertIn("高危预警", rendered)
+        self.assertIn("[y/N]", rendered)
+        self.assertIn("git reset --hard", rendered)
 
     async def test_all_registered_tools_skip_prompts_only_in_auto_approve_mode(self):
         self.session.auto_approve = True
@@ -164,9 +201,10 @@ class ToolApprovalTests(IsolatedAsyncioTestCase):
         fast = self.agent(ModelRole.FAST, reply('{"complexity":"simple"}'),
                           reply(None, write("simple")), reply("done"))
         delegate = ToolCall("delegate", "delegate_task", {"worker_role": "pro", "task_description": "work"})
+        take_over = ToolCall("take", "take_over", {"reason": "fix directly"})
         review = ToolCall("review", "review_task", {"task_id": "task_1", "approved": False})
-        worker = self.agent(ModelRole.PRO, reply(None, write("worker")), reply("not written"))
-        leader = self.agent(ModelRole.OPUS, reply(None, delegate, write("leader")),
+        worker = self.agent(ModelRole.PRO, reply(None, write("worker")), reply("not written"), reply("still denied"))
+        leader = self.agent(ModelRole.OPUS, reply(None, delegate, take_over, write("leader")),
                             reply(None, review), reply("任务完成"))
         with patch.object(ui, "confirm_tool", return_value=False) as confirm:
             self.session.set_mode("auto")
@@ -182,17 +220,17 @@ class ToolApprovalTests(IsolatedAsyncioTestCase):
         # A failing module (its model call raises) forces the existing repair path to run.
         plan = {"modules": [{"name": "a", "role": "fast"}, {"name": "b", "role": "pro"}],
                 "execution_order": [["a", "b"]]}
-        self.agent(ModelRole.PRO, reply(json.dumps(plan)), RuntimeError("boom"))
+        self.agent(ModelRole.PRO, RuntimeError("boom"))
         fast = self.agent(ModelRole.FAST, reply(None, write("module")), reply("not written"))
-        opus = self.agent(ModelRole.OPUS, reply("analysis"), reply(None, write("repair")),
-                          reply("not repaired"), reply(None, write("integrate")),
-                          reply("not integrated"), reply("summary"))
+        opus = self.agent(ModelRole.OPUS, reply(json.dumps(plan)), reply("analysis"),
+                          reply(None, write("repair")), reply("not repaired"),
+                          reply(None, write("integrate")), reply("not integrated"))
         with patch.object(ui, "confirm_tool", return_value=False) as confirm:
             self.session.set_mode("parallel")
             await self.session.process_message("build")
         self.assertEqual([c.args[0] for c in confirm.await_args_list], ["fast", "opus", "opus"])
         self.assert_denied(fast, "module")
-        for index, name in [(2, "repair"), (4, "integrate")]:
+        for index, name in [(3, "repair"), (5, "integrate")]:
             results = [m for m in opus.await_args_list[index].kwargs["messages"] if m.role == Role.TOOL]
             self.assertEqual([m.tool_call_id for m in results], [name])
             self.assertIn("denied by user", results[0].content)

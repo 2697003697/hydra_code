@@ -1,4 +1,4 @@
-"""Shared discoveries and module locks for parallel collaboration."""
+"""并行协作模式下的共享发现与资源锁状态。"""
 
 import threading
 from dataclasses import dataclass, field

@@ -65,17 +65,15 @@ class OrchestrationTests(IsolatedAsyncioTestCase):
             "modules": [{"name": "a", "role": "fast"}, {"name": "b", "role": "sonnet"}],
             "execution_order": [["a", "b"]],
         }
-        planner = self.add_agent(ModelRole.PRO, reply(json.dumps(plan)))
         fast = self.add_agent(ModelRole.FAST, write_file("a.txt"), reply("a done"))
         sonnet = self.add_agent(ModelRole.SONNET, write_file("b.txt"), reply("b done"))
-        integrator = self.add_agent(ModelRole.OPUS, reply("integrated"), reply("summary"))
+        planner_integrator = self.add_agent(ModelRole.OPUS, reply(json.dumps(plan)), reply("summary"))
 
         with redirect_stdout(StringIO()):
             result = await self.coordinator.collaborate("Write two files", parallel=True)
 
         self.assertEqual(result, "summary")
-        planner.assert_awaited_once()
-        self.assertEqual(integrator.await_count, 2)
+        self.assertEqual(planner_integrator.await_count, 2)
         for stream, name in [(fast, "a.txt"), (sonnet, "b.txt")]:
             self.assertEqual(stream.await_count, 2)
             self.assert_file_result(stream, name)

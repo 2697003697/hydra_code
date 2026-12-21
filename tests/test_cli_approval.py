@@ -71,7 +71,7 @@ class CliApprovalTests(TestCase):
                     default=default,
                 )
                 self.assertEqual(states, [("fast", default), ("fast", not default)])
-                self.assertIn(f"Auto-approve: {not default}", self.output)
+                self.assertIn(f"自动确认: {not default}", self.output)
                 self.assertEqual(self.saved.role_configs["fast"].use_model, "second")
                 agent = self.session.coordinator.agents[cli.ModelRole.FAST]
                 self.assertEqual(agent.model_name, "second")
@@ -83,20 +83,17 @@ class CliApprovalTests(TestCase):
         agent = self.session.coordinator.agents[cli.ModelRole.FAST]
         self.assertEqual(agent.model_name, "second")
 
-    def test_temp_directory_and_language_not_persisted_on_model_change(self):
-        self.addCleanup(cli.get_i18n().set_language, cli.Language.ZH)
+    def test_temp_directory_not_persisted_on_model_change(self):
         with TemporaryDirectory() as other:
             self.run_cli(
-                "-d", other, "--lang", "en",
-                commands=("/config", "/lang", "/model use fast second", "after"),
+                "-d", other,
+                commands=("/config", "/model use fast second", "after"),
             )
             self.assertEqual(self.session.working_dir, other)
-            self.assertIn("Current language: en", self.output)
             self.assertIn(other, self.output)
             self.assertNotEqual(self.saved.working_directory, other)
-            self.assertEqual(self.saved.language, "zh")
             self.assertEqual(self.saved.role_configs["fast"].use_model, "second")
 
     def test_config_flag_shows_default_not_temporary_override(self):
         self.run_cli("-y", "--config")
-        self.assertIn("Auto-approve: False", self.output)
+        self.assertIn("自动确认: False", self.output)

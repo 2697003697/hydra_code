@@ -4,19 +4,23 @@ Hydra Code 是一个在本地终端运行的 AI 编程助手。它通过 OpenAI 
 
 - **模型与角色解耦**：在 YAML 中维护模型库，多个角色可以引用同一个模型。
 - **工作区工具**：读写文件、搜索代码、执行命令和读取网页内容。
-- **会话内记忆**：记录近期对话、关键决策和文件变更，支持查看和清空。
+- **并行模式**：按架构设计分批并行实现各模块，支持基于 `target_files` 冲突自动拆批、文件级加锁、客观执行账单与协作协议，整合阶段直接输出最终报告。
+- **API 统计与重试**：启用 `stream_options.include_usage` 采集真实输入/输出/缓存命中 Token（不兼容时自动降级估算）；对 429/5xx/网络抖动在请求发起阶段自动退避重试。
+- **精确编辑与 Diff 确认**：`edit_file` 默认要求唯一匹配（可设 `replace_all=true` 全部替换）；确认框对 `edit_file` 和覆盖/新建 `write_file` 展示变更预览。
+- **工程体验与安全加固**：三级工具风险授权与高危命令红色预警、`fetch_url` DNS/重定向 SSRF 防护与 2 MB 流式限流、`.gitignore` 统一忽略规则、`HYDRA.md`/`AGENTS.md`/`CLAUDE.md` 自动加载、`/diff` 与 `/undo` 文件快照回滚、`/sessions` 与 `/resume` 会话持久化、`prompt_toolkit` 多行粘贴与 Tab 补全以及非交互管道模式。
 
 > 本地运行指交互界面和工具在本机运行，不代表离线推理。请求和相关代码上下文会发送到你配置的模型服务。请使用可信服务，并在独立的工作目录中运行。
 
 ## 角色说明
 
-| 角色 | 名称 | 职责 |
-|------|------|------------------|
-| chat | Chat | 兼容已有配置，未单独配置时继承 Fast，可作为协作角色 |
-| fast | Fast | 快速响应，任务分类与分发 |
-| pro | Pro | 项目规划与核心代码编写 |
-| sonnet | Sonnet | 深度推理与问题解决 |
-| opus | Opus | 复杂架构设计与统筹 |
+系统按“**成本 × 能力**”划分为四级算力梯队，使调度逻辑与具体厂商模型解耦（定义见 `hydra_code/orchestration/roles.py`）：
+
+| 角色 | 梯队定位 | 典型承担任务 |
+|------|----------|--------------|
+| `fast` | 轻量经济档 | Auto 路由分类、快速问答、代码搜索、小改动与执行测试命令 |
+| `pro` | 均衡主力档 | 常规功能实现、日常重构、单元测试与中等复杂度模块 |
+| `sonnet` | 强编码调试档 | 复杂实现、跨模块重构、疑难排错与返工阶梯升级目标 |
+| `opus` | 旗舰统筹档 | 高难度架构设计、Leader 默认规划审查、Parallel 规划修复整合与疑难兜底 |
 
 ## 安装
 
@@ -45,9 +49,8 @@ pip install -e .
 single_model_mode: true
 default_work_mode: fast
 max_tokens: 4096
-temperature: 0.7
+temperature: 0.0
 auto_approve: false
-verbose: false
 
 # 1. 定义模型库（存储所有可用的 API 配置）
 models:
@@ -65,9 +68,8 @@ models:
     model_name: "gpt-4"
     description: "Azure 美东区域"
 
-# 2. 分配角色（引用上面的模型名称，或直接配置）
+# 2. 分配角色（引用上面的模型名称，或直接内联配置）
 roles:
-  chat: deepseek-official # 默认交互角色
   fast: deepseek-official  # 引用模型库
   pro: gpt-4-azure         # 引用模型库
   sonnet: deepseek-official
@@ -92,32 +94,45 @@ hydra
 
 # 指定工作目录，执行单条请求
 hydra -d ./demo "解释这个项目的目录结构"
+
+# 非交互模式显式限制最大轮数（0 表示交互不限、非交互默认 50）
+hydra --max-turns 30 "修复失败的测试"
+
+# 非交互管道模式（出错时返回退出码 1）
+git diff | hydra "审查这些改动"
 ```
 
-进入交互会话后，输入 `/fast`、`/pro`、`/sonnet` 或 `/opus` 切换到指定角色的单模型模式。使用 `/help` 查看命令。
+进入交互会话后，输入 `/fast`、`/pro`、`/sonnet` 或 `/opus` 切换到指定角色的单模型模式。支持多行粘贴不拆包、`Alt+Enter` / `Ctrl+J` 换行、Tab 补全 `/` 命令与 `@文件`。使用 `/help` 查看全部命令（含 `/diff`、`/undo`、`/sessions`、`/resume`）。
 
-### 工具确认
+### 工具确认（三级风险策略）
 
-默认 `auto_approve: false`。单模型、Auto、Leader、Worker 和并行模式在调用工具前都会询问，包括只读工具。确认框显示请求角色、工作目录、工具和操作目标，终端命令会完整显示。
+默认 `auto_approve: false`，单模型、Auto、Leader、Worker 和并行模式统一经过三级风险门禁：
 
-- **`[Y/n]`：直接回车或输入 `y` 执行本次操作，输入 `n` 拒绝。** 输入流结束不会自动确认。同一轮内，已拒绝的相同工具和参数不会重复询问；下一条用户请求可以重新确认。
+- **本地只读工具默认免确认**：`read_file`、`list_directory`、`search_files`、`search_code`、`get_file_info` 可直接执行，减少高频打断。
+- **常规操作 `[Y/a/n]`**：写入/编辑/移动/复制/创建目录、`fetch_url` 及常规终端命令弹出黄色确认框与 Diff 预览。回车或 `y` 允许本次，`a` 在本会话内免确认该工具，`n` 拒绝。
+- **高危操作 `[y/N]`**：`delete_file` 以及匹配高危规则的命令（如 `rm -rf`、`rmdir /s`、`git reset --hard`、`git push --force`、管道执行远程脚本等）弹出红色 `⚠ 高危预警` 面板，回车默认拒绝，且不会因之前对常规工具选择 `a` 而跳过确认。
 - 并行任务依次询问，已批准的工具仍可并行执行。Leader 内部的任务分派和审核无需确认，但不能替 Worker 批准工具调用。
-- `hydra -y` 或模式命令加 `-y`（如 `/leader sonnet -y`）会为当前会话开启自动确认。`/yes` 可随时切换，`/config` 查看当前状态。切换模式、清空历史、使用 `/model use` 更换模型均保留当前状态，不会把临时授权写回配置文件。
-- `hydra --config` 查看配置文件中的默认值；只有将 `auto_approve` 设为 `true` 才会默认跳过确认。
+- `hydra -y` 或模式命令加 `-y`（如 `/leader sonnet -y`）会为当前会话开启全量自动确认。`/yes` 可随时切换，`/config` 查看当前状态。切换模式、清空历史、使用 `/model use` 更换模型均保留当前状态，不会把临时授权写回配置文件。
+- `hydra --config` 查看配置文件中的默认值；只有将 `auto_approve` 设为 `true` 才会默认跳过全部确认。
 
 `run_command` 不读取终端输入，也不会在命令失败后自行安装依赖或重跑。工具确认不是沙箱，也不控制工作区扫描或发送给模型的上下文。请在可信的工作目录中使用，并检查命令的完整内容。
 
 ## 协作模式
 
 ### Leader 模式
-由一个 Leader 模型统筹全局，分发任务给其他 Worker 模型。适合复杂任务。实时显示 Round 进度、Worker 状态和活动日志。
+由最强的 Leader 模型统筹规划、制定设计决策并审查结果，将搜索、编辑、构建和测试委派给更经济的 Worker 模型。实时显示 Round 进度、Worker 状态和活动日志。
 ```bash
 /leader          # 默认使用 Opus 作为 Leader
 /leader sonnet   # 指定 Sonnet 作为 Leader
 ```
+- **按需接管**：存在可用 Worker 时，Leader 默认仅拥有编排工具与只读观察工具；需要亲自修改或运行命令时通过 `take_over(reason)` 解锁。
+- **结构化委派与安全并发**：`delegate_task` 支持 `target_files` 与 `acceptance_criteria`；同轮多个任务仅在目标文件明确互不重叠时并发执行，否则自动串行。
+- **客观账单与闭环返工**：Worker 返回结果自动附带程序记录的文件变更和命令状态；`review_task(approved=false)` 会复用原 Worker 上下文返工，并支持无进展预警与 `escalate_to` 阶梯升级。
+- **按需澄清与分层循环治理**：仅向 Leader 开放 `ask_user` 工具（先自查、仅关键歧义才提问、非交互走默认方案）；交互模式不设固定小轮数硬上限（单模型同步），非交互默认 `50` 轮（支持 `max_turns` / `--max-turns`），并配合两级环路/停滞检测（先软纠偏、再交还用户或安全停止），Worker 保留独立 `20` 步预算。
+- **架构决策文档**：关于模式选型、KV Cache 权衡、权限约束与返工控制的设计说明详见 [docs/ARCHITECTURE_DECISIONS.md](docs/ARCHITECTURE_DECISIONS.md)。
 
 ### 并行模式
-多个模型并行工作，适合无明显依赖的任务。
+由最强模型（优先 `Opus`）完成架构设计与模块分工，按 `target_files` 分批并行实现，并在失败时反思修复与统一整合报告。
 ```bash
 /parallel
 ```
@@ -130,20 +145,24 @@ hydra -d ./demo "解释这个项目的目录结构"
 ```
 
 #### 路由分析维度
-Auto 模式会分析以下三个维度：
+Auto 模式会静默分析以下四个维度：
 
 | 维度 | 取值 | 说明 |
 |------|------|------|
-| **复杂度** | `simple` / `moderate` / `complex` | 决定使用单模型还是 Leader 协作 |
-| **领域** | `coding` / `content` / `general` | 影响 Leader 的策略偏好 |
+| **复杂度** | `simple` / `moderate` / `complex` | 辅助评估任务规模 |
+| **领域** | `coding` / `content` / `general` | 影响协作提示词策略 |
 | **意图** | `new` / `modify` / `qa` | 影响代码修改方式 |
+| **策略** | `single` / `leader` / `parallel` | 直接决定执行模式 |
 
 #### 执行策略
 
-| 复杂度 | 执行方式 | 模型选择 |
-|--------|----------|----------|
-| `simple` | 单模型快速响应 | Fast → Sonnet → Opus |
-| `moderate` / `complex` | Leader 协作模式 | Opus → Sonnet → Pro |
+| 策略 | 执行方式 | 模型选择 |
+|------|----------|----------|
+| `single` | 单模型快速响应 | Fast → Pro → Sonnet → Opus |
+| `leader` | Leader 主从协作模式 | Opus → Sonnet → Pro（默认 Leader） |
+| `parallel` | Parallel 分批并行模式 | Opus → Sonnet → Pro → Fast（规划/修复/整合） |
+
+若路由分析失败且请求较长（> 80 字符）且有多个可用模型，会自动保守降级至 Leader 模式。
 
 #### 领域感知
 Leader 会根据任务领域调整策略：
@@ -161,26 +180,34 @@ Leader 会根据用户意图调整行为：
 ## 交互命令
 
 | 命令 | 描述 |
-|---------|-------------|
+|------|------|
 | `/help` | 显示帮助信息 |
-| `/roles` | 显示角色配置 |
+| `/new` | 重启程序 |
+| `/roles` | 显示角色梯队配置 |
 | `/config` | 显示当前配置 |
 | `/model list` | 列出模型库 |
 | `/model use <role> <model_name>` | 切换角色绑定的模型并保存配置；就地重建客户端，保留当前模式和历史 |
+| `/fast` `/pro` `/sonnet` `/opus` | 切换到对应单模型档位 |
+| `/leader [role]` | 切换到 Leader 主从模式（默认 `opus`） |
+| `/parallel` | 切换到 Parallel 并行模式 |
+| `/auto` | 切换到 Auto 自动路由模式 |
 | `/clear` | 清除对话历史 |
 | `/context` | 显示代码库上下文 |
 | `/status` | 显示协作状态 |
 | `/memory` | 查看本次会话的记忆统计 |
-| `/stats` | 查看已记录的 API 调用统计 |
-| `/lang` | 切换中英文 |
-| `/yes` | 切换当前会话所有模式的工具自动确认 |
+| `/stats` | 查看 API 调用与 Token 统计 |
+| `/diff` | 查看最近一轮文件变更 Diff |
+| `/undo [n]` | 回滚最近 `n` 轮文件变更（默认 1） |
+| `/sessions` | 列出已保存的历史会话 |
+| `/resume [id]` | 恢复指定历史会话（留空恢复最近一条） |
+| `/yes` | 切换当前会话所有模式的全量自动确认 |
 | `/exit` | 退出 CLI |
 
 ## 协作与上下文
 
-- Leader 通过 `delegate_task` 分派子任务，通过 `review_task` 记录审核结果。
-- 并行模式按模块分批执行，支持 `[REQUEST_HELP: role]` 请求协助和 `[DISCOVERY: type]` 共享发现。模块锁按模块名协调，不保证同一文件不会被多个模块改写。
-- CLI 只保留本次会话的记忆。`/memory` 查看统计，`/clear` 清空会话历史；退出后不恢复上一次对话。
+- Leader 通过结构化 `delegate_task` 分派子任务、通过 `review_task` 审查并驱动返工/升级、通过 `take_over` 按需解锁写与命令工具，并通过 `finish_task` 提交最终总结。
+- 并行模式按模块与 `target_files` 分批执行，自动拆开目标文件重叠的并发模块并按路径加锁；提示词明确提供 `[REQUEST_HELP: role]` 与 `[DISCOVERY: type]` 协作协议。
+- 每轮对话完成后自动保存到 `~/.hydra-code-sessions/`（保留最近 30 条），支持 `/sessions` 与 `/resume [编号或ID]` 恢复；`/clear` 清空当前对话历史。
 - `fetch_url` 用于主动读取网页内容。文件工具会校验工作目录边界，不能用它来限制 `run_command` 的操作范围。
 
 ## 配置示例
@@ -189,11 +216,6 @@ Leader 会根据用户意图调整行为：
 
 ```yaml
 roles:
-  chat:
-    api_key: "deepseek-key"
-    base_url: "https://api.deepseek.com/v1"
-    model_name: "deepseek-chat"
-
   fast:
     api_key: "stepfun-key"
     base_url: "https://api.stepfun.com/v1"
@@ -212,7 +234,7 @@ roles:
   opus:
     api_key: "glm-key"
     base_url: "https://open.bigmodel.cn/api/paas/v4"
-    model_name: "glm-4-flash"
+    model_name: "glm-4-plus"
 ```
 
 ### 所有角色使用同一个模型

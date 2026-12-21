@@ -1,6 +1,6 @@
 """
-Intelligent conversation memory management.
-Implements sliding window, summarization, and key information extraction.
+智能会话记忆管理。
+实现滑动窗口、摘要压缩与关键决策提取。
 """
 
 import re
@@ -16,7 +16,7 @@ _encoder_failed = False
 
 
 def _get_encoder():
-    """Return the tiktoken encoder, or None if it cannot be loaded (cached)."""
+    """返回 tiktoken 编码器；若无法加载则缓存失败状态并返回 None。"""
     global _encoder, _encoder_failed
     if _encoder is None and not _encoder_failed:
         try:
@@ -108,7 +108,7 @@ class ConversationMemory:
         return msg
     
     def _extract_key_info(self, content: str, role: MessageType):
-        # Only the caller can confirm a successful file operation, not message text.
+        # 文件变更只能由调用方依据真实工具结果确认，不能从回复文本猜测
         if role == MessageType.ASSISTANT:
             decision_patterns = [
                 r'(?:决定|方案|解决|实现)[:：]\s*(.+)',
@@ -131,7 +131,7 @@ class ConversationMemory:
             self._compress_old_messages()
 
     def _message_groups(self, *, keep_pending=False):
-        """Yield (group, required) newest first, keeping each group in message order."""
+        """按从新到旧的顺序产出 (消息组, 是否必须保留)，组内维持原有顺序。"""
         groups = []
         pending = set()
         for msg in self.messages:
@@ -141,7 +141,7 @@ class ConversationMemory:
                     pending.remove(msg.tool_call_id)
                 continue
 
-            if pending:  # An intervening message closed an incomplete tool turn.
+            if pending:  # 中间插入了其他消息，关闭未完成的工具调用轮次
                 groups.pop()
                 pending.clear()
             if msg.role == MessageType.ASSISTANT and msg.tool_calls:
@@ -151,13 +151,13 @@ class ConversationMemory:
                 pending = ids
             groups.append([msg])
 
-        # Compression may run after any individual result, before the turn is complete.
+        # 压缩可能在单个工具结果写入后、整轮尚未结束时触发
         if pending:
             unfinished = groups.pop()
             if keep_pending:
                 yield unfinished, True
 
-        # Pin the newest user request and complete tool turn even over budget.
+        # 即使超出预算，也固定保留最新的用户请求与最近完整的工具调用轮次
         latest = {MessageType.USER, MessageType.TOOL}
         for group in reversed(groups):
             role = group[-1].role

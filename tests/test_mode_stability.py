@@ -198,10 +198,14 @@ class ParallelTests(StabilityBase):
             ],
             "execution_order": ["a"],  # flat order; b and c are never scheduled
         }
-        pro, pro_stream = make_agent(ModelRole.PRO, reply(json.dumps(plan)), reply(None, write("a.txt")), reply("a done"))
+        pro, pro_stream = make_agent(ModelRole.PRO, reply(None, write("a.txt")), reply("a done"))
         fast, fast_stream = make_agent(ModelRole.FAST, reply(None, write("b.txt")), reply("b done"))
         opus, opus_stream = make_agent(
-            ModelRole.OPUS, reply(None, write("c.txt")), reply("c done"), reply("integrated"), reply("summary")
+            ModelRole.OPUS,
+            reply(json.dumps(plan)),
+            reply(None, write("c.txt")),
+            reply("c done"),
+            reply("summary"),
         )
         collaborator = ParallelCollaborator(
             {ModelRole.PRO: pro, ModelRole.FAST: fast, ModelRole.OPUS: opus},
@@ -212,7 +216,7 @@ class ParallelTests(StabilityBase):
         self.assertEqual(result, "summary")
         for name in ("a.txt", "b.txt", "c.txt"):
             self.assertEqual((self.root / name).read_text(encoding="utf-8"), name)
-        self.assertEqual(pro_stream.await_count, 3)
+        self.assertEqual(pro_stream.await_count, 2)
         self.assertEqual(fast_stream.await_args.kwargs["max_tokens"], 777)
         self.assertEqual(opus_stream.await_count, 4)
 
@@ -224,7 +228,7 @@ class ParallelTests(StabilityBase):
         plan = {"modules": [{"name": "m", "role": "pro"}, {"name": "m", "role": "pro"}]}
         pro, _ = make_agent(
             ModelRole.PRO, reply(json.dumps(plan)),
-            reply("one"), reply("two"), reply("integrated"), reply("summary"),
+            reply("one"), reply("two"), reply("summary"),
         )
         collaborator = ParallelCollaborator({ModelRole.PRO: pro}, self.registry, str(self.root))
         await collaborator.execute("build")
@@ -355,23 +359,23 @@ class MarkupSafetyAndEmptyReplyTests(StabilityBase):
 
 class ParallelStabilityExtraTests(StabilityBase):
     async def test_design_api_error_fails_fast_without_execution_or_integration(self):
-        pro, pro_stream = make_agent(ModelRole.PRO, RuntimeError("quota exceeded"))
-        opus, opus_stream = make_agent(ModelRole.OPUS)
+        pro, pro_stream = make_agent(ModelRole.PRO)
+        opus, opus_stream = make_agent(ModelRole.OPUS, RuntimeError("quota exceeded"))
         collaborator = ParallelCollaborator(
             {ModelRole.PRO: pro, ModelRole.OPUS: opus}, self.registry, str(self.root)
         )
         result = await collaborator.execute("build")
         self.assertIn("架构设计失败", result)
         self.assertIn("quota exceeded", result)
-        self.assertEqual(pro_stream.await_count, 1)
-        self.assertEqual(opus_stream.await_count, 0)
+        self.assertEqual(opus_stream.await_count, 1)
+        self.assertEqual(pro_stream.await_count, 0)
 
     async def test_empty_module_response_fails_and_triggers_repair(self):
         plan = {"modules": [{"name": "a", "role": "fast"}], "execution_order": [["a"]]}
-        pro, _ = make_agent(ModelRole.PRO, reply(json.dumps(plan)))
+        pro, _ = make_agent(ModelRole.PRO)
         fast, fast_stream = make_agent(ModelRole.FAST, reply(None))
         opus, opus_stream = make_agent(
-            ModelRole.OPUS, reply("analysis"), reply("repaired"), reply("integrated"), reply("summary")
+            ModelRole.OPUS, reply(json.dumps(plan)), reply("analysis"), reply("repaired"), reply("summary")
         )
         collaborator = ParallelCollaborator(
             {ModelRole.PRO: pro, ModelRole.FAST: fast, ModelRole.OPUS: opus},
@@ -387,7 +391,7 @@ class ParallelStabilityExtraTests(StabilityBase):
         plan = {"modules": [{"name": "a", "role": "fast"}], "execution_order": [["a"]]}
         fast, fast_stream = make_agent(ModelRole.FAST, reply("fast done"))
         sonnet, sonnet_stream = make_agent(
-            ModelRole.SONNET, reply(json.dumps(plan)), reply("integrated"), reply("summary")
+            ModelRole.SONNET, reply(json.dumps(plan)), reply("summary")
         )
         collaborator = ParallelCollaborator(
             {ModelRole.FAST: fast, ModelRole.SONNET: sonnet}, self.registry, str(self.root)
@@ -395,7 +399,7 @@ class ParallelStabilityExtraTests(StabilityBase):
         result = await collaborator.execute("build")
         self.assertEqual(result, "summary")
         self.assertEqual(fast_stream.await_count, 1)
-        self.assertEqual(sonnet_stream.await_count, 3)
+        self.assertEqual(sonnet_stream.await_count, 2)
 
 
 class ConfigAndToolBoundaryTests(IsolatedAsyncioTestCase):
@@ -405,6 +409,62 @@ class ConfigAndToolBoundaryTests(IsolatedAsyncioTestCase):
         self.assertEqual(cfg.role_configs["pro"].use_model, "m1")
         self.assertIsNone(cfg.role_configs["fast"].model_name)
         self.assertEqual(config_module.parse_config(None).default_work_mode, "fast")
+
+    def test_config_defaults_validation_clean_save_and_chinese_sample(self):
+        # 默认值统一为单模型模式，且不再兼容旧的 chat、default_role、language、verbose 与 .aicli
+        self.assertTrue(config_module.Config().single_model_mode)
+        self.assertTrue(config_module.parse_config({}).single_model_mode)
+        self.assertFalse(hasattr(config_module.Config(), "verbose"))
+        self.assertFalse(hasattr(config_module.Config(), "default_role"))
+        self.assertFalse(hasattr(config_module.Config(), "language"))
+        self.assertFalse(hasattr(config_module.Config(), "_chat_inherited"))
+        self.assertEqual(
+            set(config_module.Config().role_configs.keys()),
+            {"fast", "pro", "sonnet", "opus"},
+        )
+
+        # 非法字段安全回退，旧字段 default_role / language / verbose / chat 均被忽略
+        bad = config_module.parse_config({
+            "default_role": "opus",
+            "max_tokens": "abc",
+            "temperature": 9.9,
+            "language": "en",
+            "auto_approve": "not-bool",
+            "verbose": True,
+            "roles": {"chat": "legacy"},
+        })
+        self.assertEqual(bad.default_work_mode, "fast")
+        self.assertEqual(bad.max_tokens, 4096)
+        self.assertEqual(bad.temperature, 0.0)
+        self.assertFalse(bad.auto_approve)
+        self.assertNotIn("chat", bad.role_configs)
+
+        # 保存时仅写出有效四角色中已配置的项，不含 chat、空角色、default_role、language 与 verbose
+        with TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)):
+            legacy = Path(root) / ".aicli"
+            legacy.write_text("language: en\n", encoding="utf-8")
+            self.assertEqual(config_module.get_config_path(), Path(root) / ".hydra-code")
+
+            cfg = config_module.parse_config({
+                "models": {
+                    "m1": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "m1"}
+                },
+                "roles": {"fast": "m1"},
+            })
+            config_module.save_config(cfg)
+            saved_text = (Path(root) / ".hydra-code").read_text(encoding="utf-8")
+            self.assertNotIn("chat:", saved_text)
+            self.assertNotIn("opus:", saved_text)
+            self.assertNotIn("default_role:", saved_text)
+            self.assertNotIn("language:", saved_text)
+            self.assertNotIn("verbose:", saved_text)
+
+            # 示例配置为中文且不含误导性的 anthropic 示例
+            (Path(root) / ".hydra-code").unlink()
+            config_module.create_sample_config()
+            sample = (Path(root) / ".hydra-code").read_text(encoding="utf-8")
+            self.assertIn("配置文件", sample)
+            self.assertNotIn("anthropic", sample.lower())
 
     async def test_file_tools_guard_offset_missing_content_and_empty_move(self):
         with TemporaryDirectory() as root:

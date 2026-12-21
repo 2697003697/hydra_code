@@ -1,9 +1,9 @@
 """
-Hydra Code - A dynamic multi-model AI coding assistant.
+Hydra Code - 动态多模型 AI 编程助手。
 """
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
-from .ui import ui, ClaudeStyleUI
+from .ui import ui, HydraUI
 
-__all__ = ["ui", "ClaudeStyleUI", "__version__"]
+__all__ = ["ui", "HydraUI", "__version__"]

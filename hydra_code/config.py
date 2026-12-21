@@ -1,13 +1,74 @@
 """
 Hydra Code 配置管理。
-支持通过 ~/.hydra-code 配置文件管理 API 密钥和角色映射。
+支持通过 ~/.hydra-code 配置文件管理 API 密钥、模型库和角色映射。
 """
 
+import math
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import yaml
+
+
+def _parse_bool(value: Any, default: bool) -> bool:
+    """安全解析布尔配置值。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "yes", "y", "1", "on"):
+            return True
+        if normalized in ("false", "no", "n", "0", "off"):
+            return False
+    return default
+
+
+def _parse_positive_int(value: Any, default: int) -> int:
+    """安全解析正整数配置值。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _parse_optional_positive_int(value: Any) -> Optional[int]:
+    """安全解析可选的正整数配置值。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _parse_non_negative_int(value: Any, default: int = 0) -> int:
+    """安全解析非负整数配置值（0 表示不设固定硬上限）。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
+
+
+def _parse_temperature(value: Any, default: float = 0.0) -> float:
+    """安全解析温度参数，限定在 [0.0, 2.0]。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed) or not (0.0 <= parsed <= 2.0):
+        return default
+    return parsed
 
 
 @dataclass
@@ -19,12 +80,13 @@ class RoleConfig:
     base_url: Optional[str] = None
     model_name: Optional[str] = None
     max_tokens: Optional[int] = None
-    # For model reference
+    # 引用 models 中定义的模型配置名称
     use_model: Optional[str] = None
 
 
 @dataclass
 class ModelProfile:
+    """可复用的模型配置项。"""
     name: str
     provider: str = "openai"
     api_key: Optional[str] = None
@@ -34,96 +96,90 @@ class ModelProfile:
     description: Optional[str] = None
 
 
+VALID_ROLES: tuple[str, ...] = ("fast", "pro", "sonnet", "opus")
+
+
 @dataclass
 class Config:
+    """全局配置对象。"""
     role_configs: dict[str, RoleConfig] = field(default_factory=dict)
     models: dict[str, ModelProfile] = field(default_factory=dict)
-    default_role: str = "fast"
     default_work_mode: str = "fast"
-    language: str = "zh"
     max_tokens: int = 4096
     temperature: float = 0.0
     working_directory: Optional[str] = None
     auto_approve: bool = False
-    verbose: bool = False
     single_model_mode: bool = True
+    # 0 表示交互模式不设固定轮数硬上限（依赖环路检测），非交互模式默认 50 轮；正整数为显式硬上限
+    max_turns: int = 0
 
     def __post_init__(self):
-        # Ensure all default roles exist
+        # 确保四大核心角色项都存在，并丢弃未受支持的旧角色键
         default_configs = self._get_default_role_configs()
-        if not self.role_configs:
-            self.role_configs = default_configs
-        else:
-            for role, config in default_configs.items():
-                if role not in self.role_configs:
-                    self.role_configs[role] = config
-
-        # If chat is not explicitly configured (or has no model/key), try to fall back to fast
-        chat_config = self.role_configs.get("chat")
-        if chat_config:
-            has_config = chat_config.use_model or (chat_config.api_key and chat_config.model_name)
-            if not has_config and "fast" in self.role_configs:
-                fast_config = self.role_configs["fast"]
-                if fast_config.use_model:
-                    self.role_configs["chat"] = RoleConfig(role="chat", use_model=fast_config.use_model)
-                else:
-                    self.role_configs["chat"] = RoleConfig(
-                        role="chat",
-                        provider=fast_config.provider,
-                        api_key=fast_config.api_key,
-                        base_url=fast_config.base_url,
-                        model_name=fast_config.model_name,
-                        max_tokens=fast_config.max_tokens
-                    )
+        filtered = {
+            role: cfg for role, cfg in self.role_configs.items()
+            if role in VALID_ROLES
+        }
+        for role, config in default_configs.items():
+            if role not in filtered:
+                filtered[role] = config
+        self.role_configs = filtered
 
         if not self.default_work_mode:
-            self.default_work_mode = self.default_role
-        if not self.default_role:
-            self.default_role = self.default_work_mode
+            self.default_work_mode = "fast"
 
     def _get_default_role_configs(self) -> dict[str, RoleConfig]:
-        return {
-            "chat": RoleConfig(role="chat"),
-            "fast": RoleConfig(role="fast"),
-            "pro": RoleConfig(role="pro"),
-            "sonnet": RoleConfig(role="sonnet"),
-            "opus": RoleConfig(role="opus"),
-        }
+        return {role: RoleConfig(role=role) for role in VALID_ROLES}
 
-    def get_role_config(self, role: str) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[int]]:
+    def get_role_config(
+        self, role: str
+    ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[int]]:
+        """返回角色对应的 (api_key, base_url, model_name, provider, max_tokens)。"""
         role_key = role.lower()
         config = self.role_configs.get(role_key)
-        
+
         if not config:
             return None, None, None, None, None
-            
-        # If using a model reference, look it up
+
+        # 如果引用了模型库条目，则优先从 models 中解析
         if config.use_model:
             model = self.models.get(config.use_model)
             if model:
                 return (
-                    model.api_key, 
-                    model.base_url, 
-                    model.model_name, 
-                    model.provider, 
-                    config.max_tokens or model.max_tokens # Role specific max_tokens overrides model default
+                    model.api_key,
+                    model.base_url,
+                    model.model_name,
+                    model.provider,
+                    # 角色级 max_tokens 优先覆盖模型默认值
+                    config.max_tokens or model.max_tokens,
                 )
             return None, None, None, None, None
 
         return config.api_key, config.base_url, config.model_name, config.provider, config.max_tokens
 
+    def get_role_description(self, role: str) -> str:
+        """获取角色关联模型的描述文本。"""
+        config = self.role_configs.get(role.lower())
+        if config and config.use_model:
+            model = self.models.get(config.use_model)
+            if model and model.description:
+                return model.description
+        return ""
+
     def has_role_configured(self, role: str) -> bool:
+        """判断指定角色是否具备完整的 API 配置。"""
         config = self.role_configs.get(role.lower())
         if not config:
             return False
-            
+
         if config.use_model:
             model = self.models.get(config.use_model)
             return bool(model and model.api_key and model.base_url and model.model_name)
-            
+
         return bool(config.api_key and config.base_url and config.model_name)
 
     def get_configured_roles(self) -> list[str]:
+        """返回所有已完成配置的角色名称列表。"""
         return [role for role in self.role_configs.keys() if self.has_role_configured(role)]
 
 
@@ -131,21 +187,12 @@ CONFIG_FILE_NAME = ".hydra-code"
 
 
 def get_config_path() -> Path:
-    # 1. Try default .hydra-code
-    default_path = Path.home() / CONFIG_FILE_NAME
-    if default_path.exists():
-        return default_path
-    
-    # 2. Try legacy .aicli
-    legacy_path = Path.home() / ".aicli"
-    if legacy_path.exists():
-        return legacy_path
-        
-    # 3. Default to .hydra-code for new configs
-    return default_path
+    """返回配置文件路径（固定为 ~/.hydra-code）。"""
+    return Path.home() / CONFIG_FILE_NAME
 
 
 def load_config() -> Config:
+    """从配置文件加载配置；文件不存在或解析失败时返回默认配置。"""
     config_path = get_config_path()
     if not config_path.exists():
         return Config()
@@ -154,93 +201,97 @@ def load_config() -> Config:
         with open(config_path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
     except yaml.YAMLError as e:
-        import sys
-        print(f"配置文件解析失败 ({config_path}): {e}，将使用默认配置。", file=sys.stderr)
+        print(f"配置文件解析失败（{config_path}）：{e}，将使用默认配置。", file=sys.stderr)
         return Config()
 
     return parse_config(data)
 
 
 def parse_config(data: dict) -> Config:
+    """将 YAML 字典解析并校验为 Config 对象。"""
     if not isinstance(data, dict):
         return Config()
 
-    models = {}
+    models: dict[str, ModelProfile] = {}
     raw_models = data.get("models")
     if isinstance(raw_models, dict):
         for name, model_data in raw_models.items():
             if not isinstance(model_data, dict):
                 continue
-            models[name] = ModelProfile(
-                name=name,
-                provider=model_data.get("provider", "openai"),
+            models[str(name)] = ModelProfile(
+                name=str(name),
+                provider=str(model_data.get("provider") or "openai"),
                 api_key=model_data.get("api_key"),
                 base_url=model_data.get("base_url"),
                 model_name=model_data.get("model_name"),
-                max_tokens=model_data.get("max_tokens"),
+                max_tokens=_parse_optional_positive_int(model_data.get("max_tokens")),
                 description=model_data.get("description"),
             )
 
-    role_configs = {}
+    role_configs: dict[str, RoleConfig] = {}
     raw_roles = data.get("roles")
     if isinstance(raw_roles, dict):
         for role_name, role_data in raw_roles.items():
+            role_key = str(role_name).lower()
+            if role_key not in VALID_ROLES:
+                continue
             if isinstance(role_data, str):
-                # Format: role: model_name
-                role_configs[role_name.lower()] = RoleConfig(
-                    role=role_name.lower(),
-                    use_model=role_data
+                # 简写格式：角色名: 模型库名称
+                role_configs[role_key] = RoleConfig(
+                    role=role_key,
+                    use_model=role_data.strip() or None,
                 )
             elif isinstance(role_data, dict):
-                # Format: role: { ... }
-                role_configs[role_name.lower()] = RoleConfig(
-                    role=role_name.lower(),
-                    provider=role_data.get("provider", "openai"),
+                # 内联格式：角色名: { provider, api_key, base_url, model_name, max_tokens }
+                role_configs[role_key] = RoleConfig(
+                    role=role_key,
+                    provider=str(role_data.get("provider") or "openai"),
                     api_key=role_data.get("api_key"),
                     base_url=role_data.get("base_url"),
                     model_name=role_data.get("model_name"),
-                    max_tokens=role_data.get("max_tokens"),
+                    max_tokens=_parse_optional_positive_int(role_data.get("max_tokens")),
                 )
 
-    default_work_mode = data.get("default_work_mode") or data.get("default_role") or "fast"
+    raw_mode = data.get("default_work_mode") or "fast"
+    default_work_mode = str(raw_mode).strip().lower() or "fast"
+    raw_dir = data.get("working_directory")
+    working_directory = str(raw_dir).strip() if isinstance(raw_dir, str) and raw_dir.strip() else None
 
     return Config(
-        default_role=default_work_mode,
         default_work_mode=default_work_mode,
         role_configs=role_configs,
         models=models,
-        language=data.get("language", "zh"),
-        max_tokens=data.get("max_tokens", 4096),
-        temperature=data.get("temperature", 0.0),
-        working_directory=data.get("working_directory"),
-        auto_approve=data.get("auto_approve", False),
-        verbose=data.get("verbose", False),
-        single_model_mode=data.get("single_model_mode", False),
+        max_tokens=_parse_positive_int(data.get("max_tokens"), 4096),
+        temperature=_parse_temperature(data.get("temperature"), 0.0),
+        working_directory=working_directory,
+        auto_approve=_parse_bool(data.get("auto_approve"), False),
+        single_model_mode=_parse_bool(data.get("single_model_mode"), True),
+        max_turns=_parse_non_negative_int(data.get("max_turns"), 0),
     )
 
 
 def save_config(config: Config) -> None:
+    """将配置写回磁盘，跳过未填写任何字段的空角色。"""
     config_path = get_config_path()
 
-    data = {
-        "default_role": config.default_work_mode,
+    data: dict[str, Any] = {
         "default_work_mode": config.default_work_mode,
-        "language": config.language,
         "max_tokens": config.max_tokens,
         "temperature": config.temperature,
         "auto_approve": config.auto_approve,
-        "verbose": config.verbose,
         "single_model_mode": config.single_model_mode,
         "roles": {},
     }
 
     if config.working_directory:
         data["working_directory"] = config.working_directory
+    if config.max_turns > 0:
+        data["max_turns"] = config.max_turns
 
     if config.models:
         data["models"] = {}
         for name, model in config.models.items():
-            model_data = {
+            model_data: dict[str, Any] = {
                 "provider": model.provider,
                 "api_key": model.api_key,
                 "base_url": model.base_url,
@@ -253,14 +304,12 @@ def save_config(config: Config) -> None:
             data["models"][name] = model_data
 
     for role_name, role_config in config.role_configs.items():
+        if role_name not in VALID_ROLES:
+            continue
         if role_config.use_model:
-            # Save as reference
             data["roles"][role_name] = role_config.use_model
         else:
-            # Save as full config
-            role_data = {}
-            if role_config.provider != "openai":
-                role_data["provider"] = role_config.provider
+            role_data: dict[str, Any] = {}
             if role_config.api_key:
                 role_data["api_key"] = role_config.api_key
             if role_config.base_url:
@@ -269,78 +318,76 @@ def save_config(config: Config) -> None:
                 role_data["model_name"] = role_config.model_name
             if role_config.max_tokens:
                 role_data["max_tokens"] = role_config.max_tokens
-            
+            if not role_data:
+                continue
+            if role_config.provider != "openai":
+                role_data["provider"] = role_config.provider
             data["roles"][role_name] = role_data
 
     with open(config_path, "w", encoding="utf-8") as f:
-        yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
+        yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
 
 
 def create_sample_config() -> None:
+    """若配置文件不存在，则在 ~/.hydra-code 创建中文示例配置。"""
     config_path = get_config_path()
     if config_path.exists():
         return
 
-    sample_config = """# Hydra Code Configuration
-# Copy this file to ~/.hydra-code and fill in your API keys
+    sample_config = """# Hydra Code 配置文件
+# 路径：~/.hydra-code，请将占位 API 密钥替换为你的真实配置，切勿提交到版本库。
+# 说明：当前客户端支持所有 OpenAI 兼容接口以及 Azure OpenAI（provider: azure）。
 
-default_work_mode: fast
-language: zh
+# 默认启动模式：
+# - single_model_mode: false 时支持 auto / leader / parallel
+# - single_model_mode: true 时使用 default_work_mode 指定的单模型角色（fast / pro / sonnet / opus）
+single_model_mode: false
+default_work_mode: auto
 
 max_tokens: 4096
 temperature: 0.0
 auto_approve: false
-verbose: false
+# max_turns: 0  # 0 表示交互模式不设轮数硬上限（依赖环路检测）；非交互模式默认 50 轮
 
-# Single model mode: use only one model for all tasks (faster, simpler)
-single_model_mode: false
-
-# Role configurations
-# Can be direct configuration or reference to a model in 'models'
+# 角色映射：按“轻量经济 → 旗舰统筹”四级梯队引用下方 models 中的模型名，也支持内联完整参数。
 roles:
-  chat: "deepseek-v3" # Default interaction role
-  fast: "deepseek-v3" # References model defined below
-  pro: "gpt-4" 
-  sonnet: "claude-3-5-sonnet"
-  opus:
-    # Inline configuration (legacy style)
-    provider: "openai"
-    api_key: "your-api-key"
-    base_url: "https://api.example.com/v1"
-    model_name: "model-name"
+  fast: "deepseek-chat"
+  pro: "qwen-plus"
+  sonnet: "deepseek-chat"
+  opus: "glm-4"
 
-# Define reusable model profiles here
+# 可复用的模型库定义
 models:
-  deepseek-v3:
+  deepseek-chat:
     provider: "deepseek"
     api_key: "sk-..."
-    base_url: "https://api.deepseek.com"
+    base_url: "https://api.deepseek.com/v1"
     model_name: "deepseek-chat"
-    description: "Official DeepSeek API"
-    max_tokens: 4096
-  
-  deepseek-azure:
-    provider: "azure"
-    api_key: "..."
-    base_url: "https://my-resource.openai.azure.com"
-    model_name: "deepseek-v3"
-    description: "Azure hosted DeepSeek"
+    description: "DeepSeek 官方 OpenAI 兼容接口"
     max_tokens: 4096
 
-  gpt-4:
+  qwen-plus:
     provider: "openai"
     api_key: "sk-..."
-    base_url: "https://api.openai.com/v1"
-    model_name: "gpt-4"
-    description: "Standard OpenAI GPT-4"
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    model_name: "qwen-plus"
+    description: "通义千问 OpenAI 兼容接口"
     max_tokens: 4096
 
-  claude-3-5-sonnet:
-    provider: "anthropic"
-    api_key: "sk-ant-..."
-    base_url: "https://api.anthropic.com/v1"
-    model_name: "claude-3-5-sonnet-20240620"
-    description: "Anthropic Claude 3.5 Sonnet"
+  glm-4:
+    provider: "openai"
+    api_key: "..."
+    base_url: "https://open.bigmodel.cn/api/paas/v4"
+    model_name: "glm-4-plus"
+    description: "智谱 GLM OpenAI 兼容接口"
+    max_tokens: 4096
+
+  azure-openai:
+    provider: "azure"
+    api_key: "..."
+    base_url: "https://your-resource.openai.azure.com"
+    model_name: "your-deployment-name"
+    description: "Azure OpenAI 部署示例"
     max_tokens: 4096
 """
 

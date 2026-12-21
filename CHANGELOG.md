@@ -2,6 +2,65 @@
 
 所有重要变更将在此文件中记录。
 
+## [0.8.0] - 2026-12-21
+
+### Leader 架构升级与设计文档
+
+- 重构 Leader-Worker 为“强调度 + 经济执行”分层架构：有可用 Worker 时默认仅向 Leader 开放编排工具与只读观察工具，通过 `take_over(reason)` 按需解锁写与命令工具，并在执行层做双保险校验。
+- `delegate_task` 升级为结构化契约（含可选 `target_files` 与 `acceptance_criteria`）；同轮多委派仅在 `target_files` 明确互不重叠时并发执行，否则自动串行防止写冲突。
+- Worker 执行自动采集并前置 `[客观执行账单]`（步数、文件变更、命令状态与拒绝/失败记录），共享本轮变更清单并同步回写 `work_history` 和 `memory`。
+- `review_task(approved=false)` 形成真实返工闭环：默认复用原 Worker 上下文续跑，支持无进展预警、`escalate_to` 阶梯升级和单任务宽松硬上限（3 次）；`approved=true` 时释放任务历史。
+- 采用源头控流（Worker 汇报限长 4000 字）加 60,000 字符极高阈值保底截断，保护 Leader 前缀缓存；新增 `finish_task(summary)` 显式收尾工具并收紧兜底结束匹配。
+- 提示词展示 Worker 能力画像并去重自动继承自 `fast` 的冗余 `chat`；手动 `/leader` 改用中性 `intent="auto"` / `complexity="auto"`。
+- 新增毕业设计架构决策文档 `docs/ARCHITECTURE_DECISIONS.md` 并更新 `README.md`。
+
+### P0 基础能力与 Auto / Parallel 升级
+
+- 真实 Token 采集与统计：`OpenAICompatibleClient` 支持 `stream_options={"include_usage": True}` 采集真实 `prompt_tokens` / `completion_tokens` / 缓存命中（不支持时自动降级并回退本地估算），全模式接入 `stats.record_usage()` 并在 `/stats` 与协作结束时展示分角色明细。
+- API 瞬时错误重试：仅在发起请求阶段对 429、5xx、超时与连接错误做有限退避重试，避免并发场景一次限流打断整次任务。
+- `edit_file` 唯一性校验与 Diff 确认预览：默认要求 `old_content` 唯一匹配（新增可选 `replace_all` 参数）；确认框对 `edit_file` 与 `write_file` 渲染统一 Diff 或内容预览。
+- Auto 模式升级：路由阶段静默执行并携带工作区/对话摘要，支持 `strategy` 分流至 `single` / `leader` / `parallel`；Simple 路径不再注入 6 万字全量源码，改用轻量工作区摘要、保留近期多轮对话、迭代上限提至 20 并同步 `memory`。
+- Parallel 模式升级：复用 `RunRecord` 客观执行账单与历史同步；引入 `target_files` 冲突自动拆批与多路径排序加锁；提示词显式提供 `[DISCOVERY]` / `[REQUEST_HELP]` 协作协议；强制并行自动推断 `coding` / `content` 领域；整合阶段直接输出最终报告，省去多余的二次 Opus summary 调用；补充 60,000 字符极高阈值上下文保底。
+
+### 配置清理与全项目中文化
+
+- 重构 `hydra_code/config.py`：统一 `Config` 与 `parse_config()` 的 `single_model_mode` 默认值为 `True`；移除未使用的 `verbose` 字段和废弃的 `.aicli` 兼容；补齐 `max_tokens`、`temperature`、`language`、`auto_approve` 等参数的安全类型校验；`save_config()` 不再写出自动继承的 `chat`、空角色及冗余 `default_role`；重写中文 `create_sample_config()` 并移除误导性的 Anthropic 直连示例。
+- `/model use chat <model>` 显式绑定后取消 `_chat_inherited` 标记以正常持久化。
+- 统一全项目源码注释、docstring 与面向用户的终端提示/面板文案为中文（保留给模型看的 `ToolDefinition` schema、内部协议错误与 `/lang` 英文切换）。
+
+### 基础能力加固与主流工程体验对齐
+
+- **`fetch_url` SSRF 加固与响应体限流**：关闭自动重定向，在每一跳执行字面量校验 + DNS 解析 IP 校验（拦截本地、内网、链路本地、IPv6 映射地址及保留网段，失败默认拒绝）；采用流式读取并限制响应体上限为 2 MB。
+- **`run_command` Windows 兼容与超时保护**：在 schema 中补齐 `timeout`（默认 120s，上限 600s）；输出解码兼容中文 Windows GBK/CP936；超长输出改为头尾保留截断以保留末尾报错栈；超时后清理整棵子进程树（Windows `taskkill /F /T /PID`，POSIX `os.killpg`）。
+- **代码搜索与文件工具边界修复**：新增共享 `GitIgnoreMatcher` 与 `is_binary_file()`；`search_files` 剪枝 `.git`/`.venv`/`node_modules`/`.gitignore`；`search_code` 支持单文件路径、`file_pattern` 过滤、1 MB 大文件跳过、取消扩展名白名单限制、长行裁剪及超过 50 处命中时的总数截断提示；`read_file` 拒绝二进制文件、截断超过 4000 字符的超长单行并控制页预算；`move_file` 禁止移动工作目录且自动创建目标父目录。
+- **客户端与会话摘要修复**：`chat()` 与 `chat_stream()` 统一通过 `_apply_reasoning_params()` 注入思考参数（不支持 `enable_thinking` 时自动降级）；新增 `aclose()` 在退出及 `/model use` 重载时关闭 HTTP 连接池；`SYSTEM_PROMPT` 补全全部 13 个工具列表并修正编号；单模型触发历史裁剪时将 `ConversationMemory` 摘要注入系统提示副本。
+- **三级工具授权与高危预警**：本地只读工具默认免确认；常规变更工具提供 `[Y/a/n]`（`a` 为本会话允许该工具）；`delete_file` 与高危终端命令（`rm -rf`、`git reset --hard`、`git push --force`、远程脚本管道等）弹出红色 `⚠ 高危预警` 并强制 `[y/N]` 默认拒绝（绝不受 `a` 免确认）。
+- **快照回滚、项目规范、增强输入、会话持久化与管道模式**：新增 `CheckpointManager` 支撑 `/diff` 与 `/undo [n]`；按 `HYDRA.md > .hydra/HYDRA.md > AGENTS.md > CLAUDE.md` 自动加载项目规范；接入 `prompt_toolkit`（支持多行粘贴、`Alt+Enter`/`Ctrl+J` 换行、持久化历史、`/` 命令与 `@文件` Tab 补全，非 TTY 或未安装时自动降级）；新增 `~/.hydra-code-sessions/` 会话持久化（`/sessions` 与 `/resume`）；非交互模式支持管道 stdin 并在出错时返回退出码 `1`。
+
+### 统一四级角色体系并移除旧配置兼容
+
+- 统一 `hydra_code/orchestration/roles.py` 为角色枚举与能力梯队画像（`ROLE_PROFILES`）的唯一事实来源，移除历史遗留角色 `chat`（含 `_chat_inherited` / `ModelAgent.inherited`）以及旧配置键 `default_role` 兼容，仅保留 `fast`、`pro`、`sonnet`、`opus` 四级“成本 × 能力”梯队。
+- Parallel 架构规划阶段统一改为强模型优先（`opus → sonnet → pro → fast`），并在 `coding`/`content` 规划提示词中注入当前可用角色及能力画像。
+- 将核心终端界面类 `ClaudeStyleUI` 重命名为 `HydraUI`；取消双语切换功能（删除 `hydra_code/i18n.py`、`--lang`/`/lang` 与 `Config.language`），全量收口为纯中文 CLI。
+- 抽取公共 `hydra_code/orchestration/utils.py::extract_json` 消除重复实现；修正 Auto 简单路径回退顺序为 `Fast → Pro → Sonnet → Opus` 并补全 13 个工具列表；消除 `ROUTING_PROMPT` 与整合阶段硬编码角色名；删除未使用的死代码（`SmartContext` 的 `get_full_context`/`read_file`/`_count_lines`、`DynamicCoordinator._get_project_context` 及整合阶段无用 `stream_buffer`）。
+- 同步更新 CLI `--yes` 帮助文本、`README.md`、`docs/ARCHITECTURE_DECISIONS.md`。
+
+### 命令行 UI 风格统一、Bug 修复与 Worker 静默状态模式
+
+- 统一 `HydraUI` 视觉规范：固定语义色板（`cyan` 主色、`green` 成功、`yellow` 警告/确认、`red` 错误/高危、`dim` 辅助）与等宽友好的 Unicode 符号，废除所有手拼固定宽度边框，统一改用自适应 `Panel(box=ROUNDED)` 与 `Rule`。
+- 修复多处 UI Bug：`StreamRenderer`、`LeaderMonitor`、`ParallelMonitor`、`print_phase`、`print_module_status` 与 `/diff` 标题全面转义/改用 `Text` 防止方括号引发 `MarkupError`；思考完成后折叠标题切换为“已完成”；`LeaderMonitor` 按插入顺序展示（避免 `task_10` 排在 `task_2` 前）；移除写死的监控日志 `height` 避免折行裁掉最新日志；修复启动欢迎框被 `可用模型` 日志腰斩的问题。
+- Worker 静默状态与防串屏：`Leader` 与 `Parallel` 执行 Worker 时不再打印正文、代码片段或字数，也不再使用 `end="\r"`；监控面板活跃期间 `ToolRegistry` 与 `ParallelCollaborator` 仅向监控状态栏与日志区写入极简状态，避免并发串屏。
+- 统一工作流页面与提示符：四种模式统一采用 `Rule` 回合头与紧凑收尾脚标（含耗时、调用次数、`Tokens`）；补齐单模型与 Leader 的收尾统计；输入提示符升级为带模式与自动确认状态的提示（如 `[leader:opus] > `）。
+- 终端流式流畅度与响应反馈优化：启动时在 Windows 控制台尝试启用 `ENABLE_VIRTUAL_TERMINAL_PROCESSING`（避免 Rich 退回慢速 legacy 模式）；`StreamRenderer` 在首包到达前显示 ASCII Spinner 与等待计时，思考滚动区收紧为 6 行（标题显示字数与耗时），写入时归一化歧义宽度字符，正文 `Markdown` 对象按版本缓存，工具参数字数改为 `O(1)` 累加；`OpenAICompatibleClient.chat_stream` 在首帧收到 `function.name` 时立即触发工具状态回调；流式刷新率调至 `6 FPS`，`ParallelMonitor` 调至 `4 FPS`。
+
+### 分层循环治理与 Leader 按需澄清（`LoopDetector` + `ask_user`）
+
+- 新增共享循环治理模块 `hydra_code/orchestration/loop_guard.py`：参考 Claude Code / Gemini CLI 方案，交互模式下 Leader 与单模型（含 Auto 简单路径）取消静态小轮数硬上限，非交互模式默认安全上限 `50` 轮，并支持配置文件 `max_turns` 与临时 CLI 参数 `--max-turns`（`0` 表示交互不限、非交互默认 `50`；正整数为显式硬上限且不回写配置）。
+- `LoopDetector` 实现两级环路/停滞检测（连续 3 轮相同指纹、A-B-A-B ping-pong 往返、连续 4 轮工具全失败）：一级注入 `[环路预警]` 软纠偏（单模型与 Auto 简单路径为瞬时消息，不污染持久历史），二级交还控制权（支持继续 / 补充指示 / 立即收尾 / 中止；非交互自动停止）。
+- Worker 独立子任务步数预算由 `15` 调至 `20` 步；`LeaderMonitor` 在无上限时展示 `第 X 轮`，有上限时展示 `第 X/Y 轮`。
+- 新增 Leader 专属工具 `ask_user(question, options?, default_assumption?)`（不下发给 Worker）：提示词要求“先查后问、按需提问、一次问清”，交互模式暂停监控面板弹出圆角确认框，非交互模式自动按 `default_assumption` 推进。
+- 同步更新 `docs/ARCHITECTURE_DECISIONS.md`（新增第 15 节并修正第 4/13 节旧轮数表述）与 `README.md`。
+
 ## [0.7.0] - 2026-12-21
 
 ### 稳定性修复（单模型 / Auto / Leader / Parallel）

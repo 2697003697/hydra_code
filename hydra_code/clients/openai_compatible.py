@@ -3,13 +3,15 @@ OpenAI兼容API客户端。
 支持StepFun、Qwen、DeepSeek、GLM等OpenAI兼容API。
 """
 
+import asyncio
 import json
 from typing import Any, Callable, Optional
 
 import httpx
+import openai
 from openai import AsyncOpenAI, AsyncAzureOpenAI
 
-from .base import BaseClient, Message, Role, ToolCall, ToolDefinition
+from .base import BaseClient, Message, Role, TokenUsage, ToolCall, ToolDefinition
 
 
 class OpenAICompatibleClient(BaseClient):
@@ -25,20 +27,53 @@ class OpenAICompatibleClient(BaseClient):
         self.model_name = model_name
         self.enable_reasoning = enable_reasoning
         self.provider = provider.lower()
+        self._supports_stream_options: bool = True
+        self._supports_enable_thinking: bool = True
+        self.retry_delays: tuple[float, ...] = (1.0, 2.0)
+        self._http_client = httpx.AsyncClient(timeout=120.0)
         
         if self.provider == "azure":
-             self._client = AsyncAzureOpenAI(
+            self._client = AsyncAzureOpenAI(
                 api_key=api_key,
                 azure_endpoint=base_url,
                 api_version="2024-05-01-preview",
-                http_client=httpx.AsyncClient(timeout=120.0),
+                http_client=self._http_client,
             )
         else:
             self._client = AsyncOpenAI(
                 api_key=api_key,
                 base_url=base_url,
-                http_client=httpx.AsyncClient(timeout=120.0),
+                http_client=self._http_client,
             )
+
+    async def aclose(self) -> None:
+        """安全关闭 SDK 客户端与底层 HTTP 连接池，避免连接泄漏。"""
+        try:
+            close_fn = getattr(self._client, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+        except Exception:
+            pass
+        try:
+            if not self._http_client.is_closed:
+                await self._http_client.aclose()
+        except Exception:
+            pass
+
+    def _apply_reasoning_params(self, kwargs: dict[str, Any]) -> None:
+        """统一为非流式与流式请求注入思考模式参数。"""
+        if not self.enable_reasoning:
+            return
+        # DeepSeek 思考模式参数
+        if self.provider == "deepseek" or "api.deepseek.com" in self.base_url.lower():
+            kwargs["reasoning_effort"] = "high"
+        # 其他兼容服务商通过 extra_body 开启思考模式（不支持时会自动降级）
+        elif self._supports_enable_thinking:
+            kwargs["extra_body"] = {
+                "enable_thinking": True,
+            }
 
     def _convert_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         result = []
@@ -60,7 +95,7 @@ class OpenAICompatibleClient(BaseClient):
 
     @staticmethod
     def _unique_call_id(raw_id: Any, idx: int, seen: set[str]) -> str:
-        """Guarantee non-empty, unique tool call IDs within a single assistant message."""
+        """生成单次助手响应内非空且唯一的工具调用 ID。"""
         base = str(raw_id).strip() if raw_id else f"call_{idx}"
         call_id = base
         suffix = idx
@@ -85,7 +120,7 @@ class OpenAICompatibleClient(BaseClient):
 
     @staticmethod
     def _parse_arguments(raw: Any) -> tuple[dict[str, Any], Optional[str]]:
-        """Parse tool arguments; return (args, error). A bad payload never executes."""
+        """解析工具参数 JSON；返回 (参数字典, 错误说明)，非法参数绝不执行。"""
         if isinstance(raw, dict):
             return raw, None
         text = raw or ""
@@ -103,6 +138,105 @@ class OpenAICompatibleClient(BaseClient):
                 "可能因 max_tokens 不足被截断）"
             )
         return parsed, None
+
+    @staticmethod
+    def _extract_usage(raw_usage: Any) -> Optional[TokenUsage]:
+        if raw_usage is None:
+            return None
+        prompt_tokens = int(getattr(raw_usage, "prompt_tokens", 0) or 0)
+        completion_tokens = int(getattr(raw_usage, "completion_tokens", 0) or 0)
+        cached_tokens = 0
+        details = getattr(raw_usage, "prompt_tokens_details", None)
+        if details is not None:
+            cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
+        if not cached_tokens:
+            cached_tokens = int(getattr(raw_usage, "prompt_cache_hit_tokens", 0) or 0)
+        if prompt_tokens == 0 and completion_tokens == 0 and cached_tokens == 0:
+            return None
+        return TokenUsage(
+            prompt_tokens=max(0, prompt_tokens),
+            completion_tokens=max(0, completion_tokens),
+            cached_tokens=max(0, cached_tokens),
+            estimated=False,
+        )
+
+    @staticmethod
+    def _estimate_usage(
+        messages: list[Message],
+        content: Optional[str],
+        reasoning_content: Optional[str],
+        tool_calls: list[ToolCall],
+    ) -> TokenUsage:
+        from ..memory import count_tokens
+
+        prompt_parts: list[str] = []
+        for msg in messages:
+            if msg.content:
+                prompt_parts.append(msg.content)
+            for tc in msg.tool_calls or []:
+                prompt_parts.append(tc.name)
+                try:
+                    prompt_parts.append(json.dumps(tc.arguments, ensure_ascii=False))
+                except (TypeError, ValueError):
+                    pass
+        completion_parts: list[str] = []
+        if content:
+            completion_parts.append(content)
+        if reasoning_content:
+            completion_parts.append(reasoning_content)
+        for tc in tool_calls:
+            completion_parts.append(tc.name)
+            try:
+                completion_parts.append(json.dumps(tc.arguments, ensure_ascii=False))
+            except (TypeError, ValueError):
+                pass
+        return TokenUsage(
+            prompt_tokens=count_tokens("\n".join(prompt_parts)),
+            completion_tokens=count_tokens("\n".join(completion_parts)),
+            cached_tokens=0,
+            estimated=True,
+        )
+
+    @staticmethod
+    def _is_retryable_error(exc: Exception) -> bool:
+        if isinstance(exc, (
+            openai.RateLimitError,
+            openai.APITimeoutError,
+            openai.APIConnectionError,
+            openai.InternalServerError,
+        )):
+            return True
+        if isinstance(exc, openai.APIStatusError):
+            return getattr(exc, "status_code", None) in (429, 500, 502, 503, 504)
+        return isinstance(exc, (
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.RemoteProtocolError,
+        ))
+
+    async def _create_with_retry(self, kwargs: dict[str, Any]) -> Any:
+        attempt = 0
+        while True:
+            try:
+                return await self._client.chat.completions.create(**kwargs)
+            except Exception as e:
+                error_msg = str(e)
+                lower_err = error_msg.lower()
+                if "stream_options" in kwargs and "stream_options" in lower_err:
+                    self._supports_stream_options = False
+                    kwargs.pop("stream_options", None)
+                    continue
+                if "extra_body" in kwargs and "enable_thinking" in lower_err:
+                    self._supports_enable_thinking = False
+                    kwargs.pop("extra_body", None)
+                    continue
+                if self._is_retryable_error(e) and attempt < len(self.retry_delays):
+                    delay = self.retry_delays[attempt]
+                    attempt += 1
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                raise Exception(error_msg) from None
 
     async def chat(
         self,
@@ -124,21 +258,9 @@ class OpenAICompatibleClient(BaseClient):
         if converted_tools:
             kwargs["tools"] = converted_tools
         
-        if self.enable_reasoning:
-            # DeepSeek specific handling
-            if self.provider == "deepseek" or "api.deepseek.com" in self.base_url.lower():
-                 kwargs["reasoning_effort"] = "high"
-            # Generic thinking enabling (if supported by provider via extra_body)
-            else:
-                kwargs["extra_body"] = {
-                    "enable_thinking": True,
-                }
+        self._apply_reasoning_params(kwargs)
 
-        try:
-            response = await self._client.chat.completions.create(**kwargs)
-        except Exception as e:
-            error_msg = str(e)
-            raise Exception(error_msg) from None
+        response = await self._create_with_retry(kwargs)
 
         if not response.choices:
             return Message(role=Role.ASSISTANT, content=None)
@@ -154,11 +276,16 @@ class OpenAICompatibleClient(BaseClient):
         if hasattr(choice.message, "reasoning_content"):
             reasoning_content = choice.message.reasoning_content
 
+        usage = self._extract_usage(getattr(response, "usage", None))
+        if usage is None:
+            usage = self._estimate_usage(messages, content, reasoning_content, tool_calls or [])
+
         return Message(
             role=Role.ASSISTANT,
             content=content,
             reasoning_content=reasoning_content,
             tool_calls=tool_calls or [],
+            usage=usage,
         )
 
     async def chat_stream(
@@ -184,22 +311,24 @@ class OpenAICompatibleClient(BaseClient):
 
         if converted_tools:
             kwargs["tools"] = converted_tools
+        if self._supports_stream_options:
+            kwargs["stream_options"] = {"include_usage": True}
         
-        # DeepSeek reasoning effort handling
-        if self.enable_reasoning and (self.provider == "deepseek" or "api.deepseek.com" in self.base_url.lower()):
-             kwargs["reasoning_effort"] = "high"
+        self._apply_reasoning_params(kwargs)
 
-        try:
-            stream = await self._client.chat.completions.create(**kwargs)
-        except Exception as e:
-            error_msg = str(e)
-            raise Exception(error_msg) from None
+        stream = await self._create_with_retry(kwargs)
 
         content_parts: list[str] = []
         thinking_parts: list[str] = []
         tool_calls_map: dict[int, dict[str, Any]] = {}
+        stream_usage: Optional[TokenUsage] = None
 
         async for chunk in stream:
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                parsed_usage = self._extract_usage(chunk_usage)
+                if parsed_usage is not None:
+                    stream_usage = parsed_usage
             if not chunk.choices:
                 continue
 
@@ -237,7 +366,10 @@ class OpenAICompatibleClient(BaseClient):
                     
                     if tc.function:
                         if tc.function.name:
+                            name_announced = not current_tool["name"]
                             current_tool["name"] = tc.function.name
+                            if name_announced and on_tool_update and not tc.function.arguments:
+                                on_tool_update(current_tool["name"], "")
                         
                         if tc.function.arguments:
                             current_tool["arguments"] += tc.function.arguments
@@ -263,11 +395,15 @@ class OpenAICompatibleClient(BaseClient):
                     parse_error=parse_error,
                 ))
 
+        if stream_usage is None:
+            stream_usage = self._estimate_usage(messages, content, reasoning_content, tool_calls)
+
         return Message(
             role=Role.ASSISTANT,
             content=content,
             reasoning_content=reasoning_content,
             tool_calls=tool_calls,
+            usage=stream_usage,
         )
 
     def supports_tools(self) -> bool:

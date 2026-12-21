@@ -25,12 +25,25 @@ class ToolCall:
 
 
 @dataclass
+class TokenUsage:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    estimated: bool = False
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+
+@dataclass
 class Message:
     role: Role
     content: Optional[str] = None
     reasoning_content: Optional[str] = None
     tool_calls: list[ToolCall] = field(default_factory=list)
     tool_call_id: Optional[str] = None
+    usage: Optional[TokenUsage] = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"role": self.role.value}
@@ -110,3 +123,7 @@ class BaseClient(ABC):
     @abstractmethod
     def supports_tools(self) -> bool:
         pass
+
+    async def aclose(self) -> None:
+        """关闭底层网络资源（默认空实现，供子类覆盖）。"""
+        return None
