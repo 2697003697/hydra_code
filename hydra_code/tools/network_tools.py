@@ -2,7 +2,6 @@
 Network tools.
 """
 
-import asyncio
 import re
 import json
 import ipaddress
@@ -163,8 +162,8 @@ class FetchUrlTool(Tool):
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         url = arguments.get("url", "")
-        timeout = arguments.get("timeout", 30)
-        max_length = arguments.get("max_length", 4000)
+        timeout = arguments.get("timeout") or 30
+        max_length = arguments.get("max_length") or 4000
         raw_mode = arguments.get("raw", False)
 
         if not url:
@@ -226,42 +225,3 @@ class FetchUrlTool(Tool):
             )
         except Exception as e:
             return ToolResult(success=False, output="", error=str(e))
-
-
-class SearchWebTool(Tool):
-    """Search the web using a search API (requires configuration)."""
-    name = "search_web"
-    description = "Search the web for information. Returns top results with titles and snippets."
-
-    def get_definition(self) -> ToolDefinition:
-        return ToolDefinition(
-            name=self.name,
-            description=self.description,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "The search query.",
-                    },
-                    "num_results": {
-                        "type": "integer",
-                        "description": "Number of results to return. Default is 5.",
-                    },
-                },
-                "required": ["query"],
-            },
-        )
-
-    async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        query = arguments.get("query", "")
-        num_results = arguments.get("num_results", 5)
-
-        if not query:
-            return ToolResult(success=False, output="", error="No search query provided")
-
-        return ToolResult(
-            success=False,
-            output="",
-            error="Web search is not configured. Please set up a search API key in config.",
-        )

@@ -3,27 +3,22 @@ Leader-Worker collaboration mode.
 A designated Leader model manages the entire process, delegating tasks to Worker models.
 """
 
-import asyncio
-import json
-import re
-from dataclasses import dataclass, field
-from typing import Any, Optional, Callable
-from enum import Enum
-
 import time
-
-from rich.console import Console
-from rich.panel import Panel
-from rich.live import Live
-from rich.markdown import Markdown
+from dataclasses import dataclass
+from typing import Any
 
 from .roles import ModelRole
-from .state import CollaborationState
 from ..clients import Message, Role, ToolDefinition
 from ..tools import ToolRegistry
-from ..ui import ui
+from ..ui import console, ui
 
-console = Console()
+
+MAX_WORKER_STEPS = 15
+MAX_IDLE_ROUNDS = 2
+CONTINUE_PROMPT = (
+    "请继续：需要操作时调用工具或使用 delegate_task 分派任务；"
+    "如果任务已经全部完成，请回复“任务完成”并给出总结。"
+)
 
 
 @dataclass
@@ -34,6 +29,12 @@ class SubTask:
     status: str = "pending"  # pending, assigned, completed, failed, reviewed
     result: str = ""
     feedback: str = ""
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "yes", "y", "1")
+    return bool(value)
 
 
 class LeaderCollaborator:
@@ -48,69 +49,55 @@ class LeaderCollaborator:
         tool_registry: ToolRegistry,
         working_dir: str,
         leader_role: ModelRole = ModelRole.OPUS,
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
     ):
         self.agents = agents
         self.tool_registry = tool_registry
         self.working_dir = working_dir
         self.leader_role = leader_role
-        self.workers = {r: a for r, a in agents.items() if r != leader_role}
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.workers = self._compute_workers()
         self.tasks: dict[str, SubTask] = {}
-        self.state: Optional[CollaborationState] = None
         self.max_steps = 15
+        self.user_request = ""
+        self.context = ""
 
-    def set_leader(self, leader_role: ModelRole):
-        """Update the leader role and reassign workers."""
-        target_role = leader_role
-        
-        # Ensure we're using a key that exists in agents
-        if target_role not in self.agents:
-             # If exact match not found, try string match or fallback
-             found = False
-             for r in self.agents.keys():
-                 if r.value == leader_role.value:
-                     target_role = r
-                     found = True
-                     break
-             if not found:
-                 console.print(f"[yellow]Warning: Leader role {leader_role.value} not found in agents. Keeping {self.leader_role.value}[/yellow]")
-                 return
+    def _compute_workers(self) -> dict[ModelRole, Any]:
+        return {r: a for r, a in self.agents.items() if r != self.leader_role}
 
-        self.leader_role = target_role
-        self.workers = {r: a for r, a in self.agents.items() if r != target_role}
-        console.print(f"[dim]Leader switched to {target_role.value}. Workers: {', '.join([r.value for r in self.workers.keys()])}[/dim]")
+    def _pick_leader(self):
+        leader_agent = self.agents.get(self.leader_role)
+        if leader_agent:
+            return leader_agent
+        if not self.agents:
+            return None
+        # Fallback order: Opus -> Sonnet -> Pro -> Fast -> anything available
+        for role in [ModelRole.OPUS, ModelRole.SONNET, ModelRole.PRO, ModelRole.FAST]:
+            if role in self.agents:
+                self.leader_role = role
+                break
+        else:
+            self.leader_role = next(iter(self.agents.keys()))
+        ui.print_phase("Leader Mode", f"Fallback to Leader ({self.leader_role.value})")
+        return self.agents[self.leader_role]
 
     async def execute(self, user_request: str, context: str = "", domain: str = "coding", intent: str = "new", complexity: str = "complex") -> str:
         """Execute the Leader-Worker workflow."""
-        self.state = CollaborationState(user_request, self.working_dir)
+        self.user_request = user_request
+        self.context = context
+
+        leader_agent = self._pick_leader()
+        if not leader_agent:
+            return "Error: No models available."
+        self.workers = self._compute_workers()
 
         monitor = ui.create_leader_monitor(self.leader_role.value, self.max_steps)
         monitor.start_time = time.time()
         monitor.set_phase(f"统筹全局 (领域: {domain}, 意图: {intent}, 复杂度: {complexity})")
-        
-        leader_agent = self.agents.get(self.leader_role)
-        if not leader_agent:
-            # Fallback if specific leader not found
-            if self.agents:
-                # Try to find best fallback: Opus -> Sonnet -> Pro -> Fast
-                fallback_order = [ModelRole.OPUS, ModelRole.SONNET, ModelRole.PRO, ModelRole.FAST]
-                found = False
-                for role in fallback_order:
-                    if role in self.agents:
-                        self.leader_role = role
-                        leader_agent = self.agents[role]
-                        found = True
-                        break
-                
-                if not found:
-                    self.leader_role = next(iter(self.agents.keys()))
-                    leader_agent = self.agents[self.leader_role]
-
-                ui.print_phase("Leader Mode", f"Fallback to Leader ({self.leader_role.value})")
-            else:
-                return f"Error: No models available."
 
         # System prompt for the Leader
-        domain_instruction = ""
         if domain == "content":
             domain_instruction = "当前任务是内容创作/文档编写，请侧重于结构清晰、语言优美。"
         elif domain == "general":
@@ -118,7 +105,6 @@ class LeaderCollaborator:
         else:
             domain_instruction = "当前任务是软件开发，请严格遵守代码规范，确保代码可运行。"
 
-        intent_instruction = ""
         if intent == "new":
             intent_instruction = "用户意图是【新建】，请从头开始设计和实现，确保架构合理。"
         elif intent == "modify":
@@ -128,7 +114,6 @@ class LeaderCollaborator:
         else:
             intent_instruction = f"用户意图是【{intent}】，请灵活应对。"
 
-        complexity_instruction = ""
         if complexity == "simple":
             complexity_instruction = "当前任务较简单，请快速完成，避免过度设计。"
         elif complexity == "moderate":
@@ -138,20 +123,28 @@ class LeaderCollaborator:
         else:
             complexity_instruction = ""
 
+        if self.workers:
+            workers_text = ", ".join(r.value for r in self.workers.keys())
+            tool_lines = "- 任务分派工具 (delegate_task)\n- 任务审查工具 (review_task)"
+        else:
+            workers_text = "无（请自行完成全部工作）"
+            tool_lines = ""
+
         system_prompt = f"""你是团队的 Leader ({self.leader_role.value})。
-        你负责完成用户请求："{user_request}"。
+你负责完成用户请求："{user_request}"。
+工作目录: {self.working_dir}
 
-        任务领域: {domain}
-        {domain_instruction}
+任务领域: {domain}
+{domain_instruction}
 
-        任务意图: {intent}
-        {intent_instruction}
+任务意图: {intent}
+{intent_instruction}
 
-        任务复杂度: {complexity}
-        {complexity_instruction}
+任务复杂度: {complexity}
+{complexity_instruction}
 
-        你有以下下属 (Workers) 可供调遣：
-{', '.join([f"{r.value}" for r in self.workers.keys()])}
+你有以下下属 (Workers) 可供调遣：
+{workers_text}
 
 你的职责：
 1. 分析任务，决定是自己做还是分派给 Worker。
@@ -161,8 +154,7 @@ class LeaderCollaborator:
 
 可用工具：
 - 标准文件/命令工具 (read_file, write_file, run_command 等)
-- 任务分派工具 (delegate_task)
-- 任务审查工具 (review_task)
+{tool_lines}
 
 当前上下文：
 {context}
@@ -173,151 +165,128 @@ class LeaderCollaborator:
 
         messages = [
             Message(role=Role.SYSTEM, content=system_prompt),
-            Message(role=Role.USER, content=f"任务开始。请分析需求并制定计划。")
+            Message(role=Role.USER, content="任务开始。请分析需求并制定计划。")
         ]
 
         # Prepare tools
         tools = self.tool_registry.get_all_definitions()
-        
-        # Add special tools for Leader
-        delegate_tool = ToolDefinition(
-            name="delegate_task",
-            description="Delegate a subtask to a worker model.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "worker_role": {
-                        "type": "string",
-                        "enum": [r.value for r in self.workers.keys()],
-                        "description": "The role of the worker to assign the task to."
+
+        # Delegation tools only make sense when there is somebody to delegate to.
+        if self.workers:
+            delegate_tool = ToolDefinition(
+                name="delegate_task",
+                description="Delegate a subtask to a worker model.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "worker_role": {
+                            "type": "string",
+                            "enum": [r.value for r in self.workers.keys()],
+                            "description": "The role of the worker to assign the task to."
+                        },
+                        "task_description": {
+                            "type": "string",
+                            "description": "Detailed description of the task."
+                        }
                     },
-                    "task_description": {
-                        "type": "string",
-                        "description": "Detailed description of the task."
-                    }
-                },
-                "required": ["worker_role", "task_description"]
-            }
-        )
-        
-        review_tool = ToolDefinition(
-            name="review_task",
-            description="Review the result of a completed subtask.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "task_id": {
-                        "type": "string",
-                        "description": "The ID of the task to review."
+                    "required": ["worker_role", "task_description"]
+                }
+            )
+
+            review_tool = ToolDefinition(
+                name="review_task",
+                description="Review the result of a completed subtask.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "The ID of the task to review."
+                        },
+                        "approved": {
+                            "type": "boolean",
+                            "description": "Whether the task result is approved."
+                        },
+                        "feedback": {
+                            "type": "string",
+                            "description": "Feedback for the worker (if rejected) or comments (if approved)."
+                        }
                     },
-                    "approved": {
-                        "type": "boolean",
-                        "description": "Whether the task result is approved."
-                    },
-                    "feedback": {
-                        "type": "string",
-                        "description": "Feedback for the worker (if rejected) or comments (if approved)."
-                    }
-                },
-                "required": ["task_id", "approved"]
-            }
-        )
-        
-        tools.extend([delegate_tool, review_tool])
+                    "required": ["task_id", "approved"]
+                }
+            )
+
+            tools = tools + [delegate_tool, review_tool]
 
         step = 0
-        with Live(monitor, console=console, refresh_per_second=4, transient=False):
+        idle_rounds = 0
+        last_text = ""
+
+        def with_last(prefix: str) -> str:
+            return f"{last_text}\n\n{prefix}" if last_text else prefix
+
+        with ui.live_monitor(monitor, refresh_per_second=4):
             while step < self.max_steps:
                 step += 1
                 monitor.update_round(step, self.max_steps)
                 monitor.set_phase(f"Round {step}: Leader 思考中...")
                 monitor.add_log(f"Round {step}/{self.max_steps} started")
 
-                # Leader thinks and acts
+                # Leader thinks and acts. Errors end the run instead of looping on them.
                 try:
                     response = await self._call_agent(leader_agent, messages, tools, monitor)
                 except Exception as e:
-                    monitor.add_log(f"[red]Leader error: {e}[/red]")
-                    break
+                    monitor.add_log(f"Leader error: {e}")
+                    return with_last(f"Leader ({self.leader_role.value}) 调用失败: {e}")
 
-                messages.append(response)
+                if response.content and response.content.strip():
+                    last_text = response.content
 
                 if not response.tool_calls:
-                    content_lower = (response.content or "").lower()
+                    content = response.content or ""
+                    content_lower = content.lower()
                     if "任务完成" in content_lower or "task completed" in content_lower:
                         monitor.set_phase("任务完成")
                         monitor.add_log("Leader reported task completion")
-                        return response.content or "任务完成"
-                    monitor.add_log("Leader replied (no tools), continuing...")
+                        return content
+                    idle_rounds += 1
+                    if content.strip():
+                        messages.append(response)
+                    if idle_rounds >= MAX_IDLE_ROUNDS:
+                        monitor.add_log("Leader produced no actions, stopping")
+                        return last_text or "Leader 未给出结果。"
+                    monitor.add_log("Leader replied (no tools), asking to continue...")
+                    if not messages or messages[-1].role != Role.USER:
+                        messages.append(Message(role=Role.USER, content=CONTINUE_PROMPT))
                     continue
 
-                # Handle Tool Calls
+                idle_rounds = 0
+                messages.append(response)
+
+                # Handle Tool Calls. Every call must receive exactly one TOOL message.
                 for tool_call in response.tool_calls:
                     tool_name = tool_call.name
-                    args = tool_call.arguments
+                    args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
 
-                    result_content = ""
+                    if tool_name in ("delegate_task", "review_task") and tool_call.parse_error:
+                        messages.append(Message(
+                            role=Role.TOOL,
+                            content=f"Error: {tool_call.parse_error}。工具未执行，请重试。",
+                            tool_call_id=tool_call.id,
+                        ))
+                        continue
 
-                    if tool_name == "delegate_task":
-                        worker_role_str = args.get("worker_role")
-                        task_desc = args.get("task_description")
-
-                        try:
-                            worker_role = None
-                            for r in ModelRole:
-                                if r.value == worker_role_str:
-                                    worker_role = r
-                                    break
-                            if not worker_role:
-                                for r in ModelRole:
-                                    if r.name.lower() == str(worker_role_str).lower():
-                                        worker_role = r
-                                        break
-
-                            if worker_role:
-                                task_id = f"task_{len(self.tasks) + 1}"
-                                self.tasks[task_id] = SubTask(task_id, task_desc, worker_role)
-                                monitor.add_task(task_id, task_desc, worker_role.value, "running")
-                                monitor.set_phase(f"Round {step}: 分派 {worker_role.value}")
-                                monitor.add_log(f"Delegating {task_id} to {worker_role.value}: {task_desc[:40]}...")
-
-                                worker_result = await self._execute_worker_task(task_id, monitor)
-                                monitor.update_task(task_id, "completed")
-                                monitor.add_log(f"{task_id} completed by {worker_role.value}")
-                                result_content = f"Task {task_id} assigned to {worker_role.value}.\nExecution Result:\n{worker_result}"
-                            else:
-                                result_content = f"Error: Invalid worker role {worker_role_str}"
-
-                        except Exception as e:
-                            result_content = f"Error in delegation: {e}"
-
-                    elif tool_name == "review_task":
-                        task_id = args.get("task_id")
-                        approved = args.get("approved")
-                        feedback = args.get("feedback", "")
-
-                        if task_id in self.tasks:
-                            task = self.tasks[task_id]
-                            task.status = "reviewed" if approved else "failed"
-                            task.feedback = feedback
-                            status_str = "Approved" if approved else "Rejected"
-                            monitor.update_task(task_id, "reviewed" if approved else "failed")
-                            monitor.add_log(f"Review {task_id}: {status_str}")
-                            result_content = f"Task {task_id} marked as {status_str}."
-                        else:
-                            result_content = f"Error: Task {task_id} not found."
-
+                    if tool_name == "delegate_task" and self.workers:
+                        result_content = await self._handle_delegate(args, step, monitor)
+                    elif tool_name == "review_task" and self.workers:
+                        result_content = self._handle_review(args, monitor)
                     else:
-                        # Standard tools
-                        tool = self.tool_registry.get(tool_name)
-                        if tool:
-                            ui.print_tool_start(tool_name, args)
-                            res = await tool.execute(args, self.working_dir)
-                            ui.print_tool_output(res.output if res.success else str(res.error), res.success)
-                            monitor.add_log(f"Tool: {tool_name}")
-                            result_content = res.output if res.success else f"Error: {res.error}"
-                        else:
-                            result_content = f"Error: Unknown tool {tool_name}"
+                        result = await self.tool_registry.execute(
+                            tool_call, self.working_dir, role=leader_agent.role.value
+                        )
+                        monitor.add_log(f"Tool: {tool_name}")
+                        messages.append(result.to_message(tool_call.id))
+                        continue
 
                     messages.append(Message(
                         role=Role.TOOL,
@@ -325,7 +294,53 @@ class LeaderCollaborator:
                         tool_call_id=tool_call.id
                     ))
 
-        return "Leader execution reached max steps."
+        return with_last(f"Leader 已达到最大轮数 ({self.max_steps})，任务可能未完成。")
+
+    async def _handle_delegate(self, args: dict, step: int, monitor) -> str:
+        worker_role_str = args.get("worker_role")
+        task_desc = args.get("task_description") or ""
+        if not task_desc:
+            return "Error: task_description is required."
+
+        worker_role = None
+        normalized = str(worker_role_str or "").strip().lower()
+        for r in self.workers:
+            if r.value == normalized or r.name.lower() == normalized:
+                worker_role = r
+                break
+        if worker_role is None:
+            valid = ", ".join(r.value for r in self.workers)
+            return f"Error: Invalid worker role {worker_role_str}. Valid roles: {valid}"
+
+        try:
+            task_id = f"task_{len(self.tasks) + 1}"
+            self.tasks[task_id] = SubTask(task_id, task_desc, worker_role)
+            monitor.add_task(task_id, task_desc, worker_role.value, "running")
+            monitor.set_phase(f"Round {step}: 分派 {worker_role.value}")
+            monitor.add_log(f"Delegating {task_id} to {worker_role.value}: {task_desc[:40]}...")
+
+            worker_result = await self._execute_worker_task(task_id, monitor)
+            ok = self.tasks[task_id].status == "completed"
+            monitor.update_task(task_id, "completed" if ok else "failed")
+            monitor.add_log(f"{task_id} {'completed' if ok else 'failed'} by {worker_role.value}")
+            return f"Task {task_id} assigned to {worker_role.value}.\nExecution Result:\n{worker_result}"
+        except Exception as e:
+            return f"Error in delegation: {e}"
+
+    def _handle_review(self, args: dict, monitor) -> str:
+        task_id = args.get("task_id")
+        approved = _as_bool(args.get("approved"))
+        feedback = args.get("feedback", "") or ""
+
+        if task_id in self.tasks:
+            task = self.tasks[task_id]
+            task.status = "reviewed" if approved else "failed"
+            task.feedback = feedback
+            status_str = "Approved" if approved else "Rejected"
+            monitor.update_task(task_id, "reviewed" if approved else "failed")
+            monitor.add_log(f"Review {task_id}: {status_str}")
+            return f"Task {task_id} marked as {status_str}."
+        return f"Error: Task {task_id} not found."
 
     async def _execute_worker_task(self, task_id: str, monitor=None) -> str:
         """Execute a task assigned to a worker."""
@@ -333,6 +348,7 @@ class LeaderCollaborator:
         worker_agent = self.agents.get(task.assigned_to)
 
         if not worker_agent:
+            task.status = "failed"
             return "Error: Worker agent not found."
 
         if monitor:
@@ -342,6 +358,12 @@ class LeaderCollaborator:
 Leader 分配给你一个任务：
 {task.description}
 
+用户的原始请求：{self.user_request}
+工作目录: {self.working_dir}
+
+当前上下文：
+{self.context}
+
 请使用工具完成任务，并详细汇报结果。
 """
         messages = [
@@ -350,57 +372,70 @@ Leader 分配给你一个任务：
         ]
 
         tools = self.tool_registry.get_all_definitions()
+        last_content = ""
 
-        for i in range(5):
+        for _ in range(MAX_WORKER_STEPS):
             try:
                 response = await self._call_agent(worker_agent, messages, tools, monitor)
             except Exception as e:
+                task.status = "failed"
                 return f"Worker error: {e}"
 
             messages.append(response)
+            if response.content and response.content.strip():
+                last_content = response.content
 
             if not response.tool_calls:
-                task.result = response.content
+                task.result = response.content or ""
                 task.status = "completed"
                 return response.content or "Task completed (no content)"
 
             for tool_call in response.tool_calls:
-                tool = self.tool_registry.get(tool_call.name)
-                if tool:
-                    ui.print_tool_start(tool_call.name, tool_call.arguments)
-                    res = await tool.execute(tool_call.arguments, self.working_dir)
-                    ui.print_tool_output(res.output if res.success else str(res.error), res.success)
-                    if monitor:
-                        monitor.add_log(f"Worker tool: {tool_call.name}")
-                    tool_content = res.output if res.success else str(res.error)
-                    if len(tool_content) > 8000:
-                        tool_content = tool_content[:8000] + "\n... [内容已截断]"
-                    messages.append(Message(role=Role.TOOL, content=tool_content, tool_call_id=tool_call.id))
-                else:
-                    messages.append(Message(role=Role.TOOL, content=f"Error: Unknown tool {tool_call.name}", tool_call_id=tool_call.id))
+                result = await self.tool_registry.execute(
+                    tool_call, self.working_dir, role=worker_agent.role.value
+                )
+                if monitor:
+                    monitor.add_log(f"Worker tool: {tool_call.name}")
+                messages.append(result.to_message(tool_call.id))
 
-        return "Worker max steps reached."
+        task.status = "failed"
+        note = "（Worker 达到最大步数，任务可能未完成）"
+        return f"{last_content}\n{note}" if last_content else note
 
     async def _call_agent(self, agent: Any, messages: list[Message], tools: list[ToolDefinition] = None, monitor=None) -> Message:
-        """Helper to call agent with live streaming."""
-        client = agent.client if hasattr(agent, 'client') else agent
-        role_name = agent.role.value if hasattr(agent, 'role') else "Assistant"
-        
-        try:
+        """Call an agent with streaming. Errors propagate to the caller."""
+        from .. import stats
+        client = agent.client
+        role_name = agent.role.value
+        stats.record_call(role=role_name)
+
+        if monitor:
+            monitor.add_log(f"{role_name} thinking...")
+
+        chars = 0
+
+        def progress(n: int):
+            nonlocal chars
+            chars += n
             if monitor:
-                monitor.add_log(f"{role_name} thinking...")
-            with ui.create_live_session() as session:
-                response = await client.chat_stream(
-                    messages=messages,
-                    tools=tools,
-                    temperature=0.7,
-                    on_content=lambda c: session.update_content(c),
-                    on_thinking=lambda t: session.update_thinking(t),
-                )
-            return response
-        except Exception as e:
-            if monitor:
-                monitor.add_log(f"[red]{role_name} error: {e}[/red]")
-            else:
-                console.print(f"[red]Agent {role_name} error: {e}[/red]")
-            return Message(role=Role.ASSISTANT, content=f"Error: {e}")
+                monitor.set_phase(f"{role_name} 输出中… {chars} 字")
+
+        # The live stream is disabled automatically while the monitor is active.
+        with ui.create_live_session() as session:
+            def on_content(c: str):
+                session.update_content(c)
+                progress(len(c))
+
+            def on_thinking(t: str):
+                session.update_thinking(t)
+                progress(len(t))
+
+            return await client.chat_stream(
+                messages=messages,
+                tools=tools,
+                max_tokens=agent.max_tokens or self.max_tokens,
+                temperature=self.temperature,
+                on_content=on_content,
+                on_thinking=on_thinking,
+                on_tool_update=session.update_tool,
+            )

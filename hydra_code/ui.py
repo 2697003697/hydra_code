@@ -2,13 +2,17 @@
  UI 组件风格。
 """
 
-from typing import Optional, Deque
+import asyncio
 from collections import deque
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Deque, Optional
+
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.syntax import Syntax
+from rich.prompt import Confirm
 from rich.text import Text
 from rich.box import ROUNDED
 from rich.spinner import Spinner
@@ -16,6 +20,11 @@ from rich.table import Table
 from .todo import TodoList, TaskStatus
 
 console = Console()
+
+
+def _visible(text: str) -> str:
+    """Display control characters literally, never as terminal instructions."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
 class TodoListRenderer:
@@ -141,9 +150,14 @@ class LeaderMonitor:
 
         # Header
         progress = f"Round {self.current_round}/{self.max_rounds}" if self.current_round > 0 else "Starting..."
-        header_text = f"[bold]{self.leader_role}[/bold]  {progress}  [dim]({elapsed_str})[/dim]"
+        header_parts: list = [
+            (self.leader_role, "bold"),
+            f"  {progress}  ",
+            (f"({elapsed_str})", "dim"),
+        ]
         if self.phase:
-            header_text += f"\n[dim]{self.phase}[/dim]"
+            header_parts.extend([("\n", ""), (self.phase, "dim")])
+        header = Text.assemble(*header_parts)
 
         # Task table
         task_table = Table(box=None, show_header=True, padding=(0, 1))
@@ -184,13 +198,13 @@ class LeaderMonitor:
         # Combine
         if self.tasks:
             content = Group(
-                Text.from_markup(header_text),
+                header,
                 task_table,
                 log_panel
             )
         else:
             content = Group(
-                Text.from_markup(header_text),
+                header,
                 log_panel
             )
 
@@ -211,8 +225,6 @@ class StreamRenderer:
         self.content_buffer: list[str] = []
         self.tool_status: Optional[str] = None
         self.tool_args_buffer: list[str] = []
-        self.status_text: Optional[str] = None
-        self.tool_status_map: dict[str, str] = {}  # tool_name -> status
 
     def update_thinking(self, chunk: str):
         if not chunk:
@@ -239,18 +251,6 @@ class StreamRenderer:
         self.tool_status = tool_name
         self.tool_args_buffer.append(args_chunk)
 
-    def update_status(self, text: str):
-        self.status_text = text
-
-    def update_tool_status(self, tool_name: str, status: str, args: str = None):
-        if status.lower() in ("done", "failed", "completed"):
-            self.tool_status_map.pop(tool_name, None)
-        else:
-            display = f"{tool_name}: {status}"
-            if args:
-                display += f" ({str(args)[:30]})"
-            self.tool_status_map[tool_name] = display
-        
     def __rich__(self) -> RenderableType:
         renderables = []
         
@@ -315,40 +315,24 @@ class StreamRenderer:
                 padding=(0, 1)
             ))
 
-        # Render active tool statuses (from update_tool_status)
-        if self.tool_status_map:
-            if renderables:
-                renderables.append(Text(" "))
-            tool_lines = "\n".join(self.tool_status_map.values())
-            renderables.append(Panel(
-                Text(tool_lines, style="cyan"),
-                title="[cyan]Tools[/cyan]",
-                border_style="cyan dim",
-                box=ROUNDED,
-                padding=(0, 1)
-            ))
-
-        # Render status line
-        if self.status_text:
-            if renderables:
-                renderables.append(Text(" "))
-            renderables.append(Text(f"  {self.status_text}", style="dim cyan"))
-
         return Group(*renderables)
 
 
 class LiveStreamSession:
     """Context manager for a live streaming session."""
-    def __init__(self):
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
         self.renderer = StreamRenderer()
         self.live = Live(self.renderer, console=console, refresh_per_second=10, transient=False)
         
     def __enter__(self):
-        self.live.start()
+        if self.enabled:
+            self.live.start()
         return self
         
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.live.stop()
+        if self.enabled:
+            self.live.stop()
         
     def update_thinking(self, chunk: str):
         self.renderer.update_thinking(chunk)
@@ -359,20 +343,15 @@ class LiveStreamSession:
     def update_tool(self, tool_name: str, args_chunk: str):
         self.renderer.update_tool(tool_name, args_chunk)
 
-    def update_status(self, text: str):
-        self.renderer.update_status(text)
-
-    def update_tool_status(self, tool_name: str, status: str, args: str = None):
-        self.renderer.update_tool_status(tool_name, status, args)
-
 
 class ClaudeStyleUI:
     def __init__(self):
-        self._thinking_lines: list[str] = []
-        self._current_tool: Optional[str] = None
+        self._thinking = False
+        self._monitor: Optional[Live] = None
     
     def create_live_session(self) -> LiveStreamSession:
-        return LiveStreamSession()
+        # Never nest a second Live inside an active monitor.
+        return LiveStreamSession(enabled=self._monitor is None)
     
     def create_parallel_monitor(self, title: str = "Parallel Execution") -> "ParallelMonitor":
         monitor = ParallelMonitor()
@@ -404,137 +383,89 @@ class ClaudeStyleUI:
 """
         console.print(banner)
     
-    def print_user_input(self, text: str):
-        console.print()
-        console.print(f"[green]╭─ User Input ─{'─' * 45}[/green]")
-        console.print(f"[green]│[/green] {text[:100]}")
-        console.print(f"[green]╰──────────────────────────────────────────────────[/green]")
-    
     def print_thinking(self, thought: str):
-        if not self._thinking_lines:
+        if not self._thinking:
             console.print(f"[yellow]╭─ 🤔 Thinking ─{'─' * 44}[/yellow]")
-        self._thinking_lines.append(thought)
+            self._thinking = True
         console.print(f"[yellow]│[/yellow] [dim]{thought}[/dim]")
-        
-    def start_thinking(self):
-        self._thinking_lines = []
-        console.print(f"[yellow]╭─ 🤔 Thinking ─{'─' * 44}[/yellow]")
-        
-    def end_thinking(self):
-        console.print(f"[yellow]╰──────────────────────────────────────────────────[/yellow]")
-    
+
     def clear_thinking(self):
-        if self._thinking_lines:
-            self.end_thinking()
-        self._thinking_lines = []
+        if self._thinking:
+            console.print("[yellow]╰──────────────────────────────────────────────────[/yellow]")
+            self._thinking = False
     
-    def print_tool_start(self, tool_name: str, args: dict):
-        self._current_tool = tool_name
-        
-        display_args = ""
-        missing_warning = ""
-        
-        if args:
-            if tool_name == "write_file":
-                if "file_path" in args:
-                    display_args = f" {args['file_path']}"
-                else:
-                    missing_warning = " [red](missing file_path)[/red]"
-            elif tool_name == "read_file" and "file_path" in args:
-                display_args = f" {args['file_path']}"
-            elif tool_name == "edit_file" and "file_path" in args:
-                display_args = f" {args['file_path']}"
-            elif tool_name == "list_directory" and "path" in args:
-                display_args = f" {args['path']}"
-            elif tool_name == "create_directory" and "directory_path" in args:
-                display_args = f" {args['directory_path']}"
-            elif tool_name == "run_command" and "command" in args:
-                cmd = args["command"]
-                display_args = f" {cmd[:40]}{'...' if len(cmd) > 40 else ''}"
-            else:
-                key_items = []
-                for k, v in list(args.items())[:2]:
-                    v_str = str(v)[:25] + "..." if len(str(v)) > 25 else str(v)
-                    key_items.append(f"{k}={v_str}")
-                display_args = " " + " ".join(key_items) if key_items else ""
-        
-        display_args = display_args[:50] if display_args else ""
-        line_width = max(50, len(tool_name) + len(display_args) + 5)
-        console.print()
-        console.print(f"[cyan]╭─ {tool_name}{display_args}{missing_warning} {'─' * max(10, line_width - len(tool_name) - len(display_args))}[/cyan]")
-    
-    def print_tool_output(self, output: str, success: bool = True):
-        lines = output.split("\n")[:20]
-        for line in lines:
-            if line.strip():
-                console.print(f"[dim]│[/dim] {line[:100]}{'...' if len(line) > 100 else ''}")
-        
-        status = "[green]✓[/green]" if success else "[red]✗[/red]"
-        tool_name = self._current_tool or "done"
-        console.print(f"[cyan]╰─ {status} {tool_name}[/cyan]")
-        self._current_tool = None
-    
-    def print_tool_result(self, tool_name: str, success: bool, output: str = ""):
-        status_icon = "✓" if success else "✗"
-        status_color = "green" if success else "red"
-        
-        if output:
-            lines = [l for l in output.split("\n")[:8] if l.strip()]
-            for line in lines:
-                console.print(f"[dim]│[/dim] {line[:90]}")
-        
-        console.print(f"[cyan]╰─ [{status_color}]{status_icon}[/{status_color}] {tool_name}[/cyan]")
-        self._current_tool = None
-    
-    def print_code_writing(self, file_path: str, code: str, language: str = ""):
-        ext = file_path.split(".")[-1] if "." in file_path else ""
-        lang = language or ext or "text"
-        
-        lines = code.split("\n")
-        total_lines = len(lines)
-        
-        display_height = 12
-        
-        if total_lines <= display_height:
-            display_lines = lines
-            start_line = 1
+    @contextmanager
+    def live_monitor(self, monitor, refresh_per_second: int):
+        # A single shared console; stream sessions are disabled while a monitor is active.
+        self._monitor = Live(monitor, console=console, refresh_per_second=refresh_per_second)
+        self._monitor.start(refresh=True)
+        try:
+            yield
+        finally:
+            self._monitor.stop()
+            self._monitor = None
+
+    async def confirm_tool(self, role: str, name: str, args: dict, working_dir: str) -> bool:
+        live = self._monitor
+        if live:
+            live.transient = True
+            live.stop()
+        try:
+            # Rich buffers the event-loop thread's output while the input thread prompts.
+            with console:
+                return await asyncio.to_thread(self._ask_tool, role, name, args, working_dir)
+        except (EOFError, KeyboardInterrupt, OSError, RuntimeError, ValueError):
+            console.print("\n[yellow]未收到确认。[/yellow]")
+            return False
+        finally:
+            if live:
+                # A fresh Live has no cached cursor position from before the prompt.
+                self._monitor = Live(
+                    live.get_renderable(), console=live.console,
+                    refresh_per_second=live.refresh_per_second,
+                )
+                self._monitor.start(refresh=True)
+
+    def _ask_tool(self, role: str, name: str, args: dict, working_dir: str) -> bool:
+        lines = [f"请求角色：{role}", f"执行工具：{name}", f"工作目录：{working_dir}"]
+        if name == "run_command":
+            lines.append(f"完整命令：{args.get('command', '')}")
         else:
-            display_lines = lines[-display_height:]
-            start_line = total_lines - display_height + 1
-        
-        console.print(f"[magenta]╭─ Writing: {file_path} ({total_lines} lines) {'─' * max(10, 40 - len(file_path) - len(str(total_lines)))}[/magenta]")
-        
-        if total_lines > display_height:
-            console.print(f"[dim]│[/dim] [dim]  ... ({total_lines - display_height} lines above)[/dim]")
-        
-        for i, line in enumerate(display_lines, start=start_line):
-            line_num = f"{i:4d}"
-            truncated_line = line[:80] if len(line) > 80 else line
-            console.print(f"[dim]│[/dim] [dim]{line_num}[/dim]  {truncated_line}")
-        
-        console.print(f"[magenta]╰─ ✓ {file_path}[/magenta]")
-    
-    def print_assistant_response(self, content: str):
-        console.print()
-        console.print(f"[blue]╭─ Assistant ─{'─' * 48}[/blue]")
-        lines = content.split("\n")
-        for line in lines[:30]:
-            console.print(f"[blue]│[/blue] {line[:90]}")
-        if len(lines) > 30:
-            console.print(f"[blue]│[/blue] ... ({len(lines) - 30} more lines)")
-        console.print(f"[blue]╰──────────────────────────────────────────────────[/blue]")
-    
+            for key in ("file_path", "path", "directory_path", "source", "destination", "pattern", "url"):
+                if key in args:
+                    lines.append(f"{key}：{args[key]}")
+            if name == "write_file":
+                target = args.get("file_path") or args.get("path")
+                if isinstance(target, str) and target:
+                    exists = (Path(working_dir) / target).exists()
+                    lines.append("操作类型：覆盖已有文件" if exists else "操作类型：创建文件")
+        details = Text("\n".join(_visible(line) for line in lines), overflow="fold")
+        console.print(Panel(details, title="工具执行确认", border_style="yellow"))
+        return self.print_confirm("是否允许执行？")
+
+    def print_tool_start(self, tool_name: str, args: dict):
+        target = next((args[key] for key in (
+            "command", "file_path", "path", "directory_path", "source", "pattern", "url"
+        ) if key in args), "")
+        console.print(Text(f"╭─ {tool_name} {_visible(str(target))}", style="cyan"))
+        if tool_name == "write_file" and isinstance(args.get("content"), str):
+            lines = args["content"][:1000].splitlines()
+            start = max(0, len(lines) - 12)
+            for i, line in enumerate(lines[start:], start + 1):
+                console.print(Text(f"│ {i:4d}  {_visible(line[:80])}", style="dim"))
+
+    def print_tool_result(self, tool_name: str, success: bool, output: str = ""):
+        for line in output.splitlines()[:8]:
+            if line.strip():
+                console.print(Text(f"│ {line[:90]}", style="dim"))
+        status = Text("✓", style="green") if success else Text("✗", style="red")
+        console.print(Text.assemble("╰─ ", status, f" {tool_name}", style="cyan"))
+
     def print_phase(self, phase: str, description: str = ""):
         phase_icons = {
             "架构设计": "🏗️",
             "并行实现": "⚡",
             "整合验证": "🔗",
-            "完成": "✅",
-            "quick_routing": "⚡",
-            "planning": "📋",
-            "execution": "🔧",
-            "completed": "✅",
-            "并行协作": "🚀",
         }
         icon = phase_icons.get(phase, "▶")
         
@@ -552,25 +483,17 @@ class ClaudeStyleUI:
         console.print(f"[cyan]╰──────────────────────────────────────────────────[/cyan]")
     
     def print_confirm(self, message: str = "Continue?") -> bool:
-        from rich.prompt import Confirm
-        return Confirm.ask(f"[bold yellow]{message}[/bold yellow]")
-    
-    def print_progress(self, current: int, total: int, task: str = ""):
-        bar_width = 30
-        filled = int(bar_width * current / total) if total > 0 else 0
-        bar = "█" * filled + "░" * (bar_width - filled)
-        percent = int(100 * current / total) if total > 0 else 0
-        
-        console.print(f"\r[dim]│[/dim] [{bar}] {percent}% {task[:30]}", end="")
-        if current == total:
-            console.print()
+        return Confirm.ask(
+            Text(f"{message} [Y/n]", style="bold yellow"), console=console,
+            default=True, show_choices=False, show_default=False,
+        )
     
     def print_error(self, error: str):
         console.print()
         console.print(f"[red]╭─ ✗ Error ─{'─' * 48}[/red]")
         lines = error.split("\n")[:10]
         for line in lines:
-            console.print(f"[red]│[/red] {line[:90]}")
+            console.print(Text.assemble(("│", "red"), " ", line[:90]))
         console.print(f"[red]╰──────────────────────────────────────────────────[/red]")
     
     def print_stats(self, stats_data: dict):
@@ -579,10 +502,6 @@ class ClaudeStyleUI:
         for k, v in stats_data.items():
             console.print(f"[yellow]│[/yellow] [cyan]{k}:[/cyan] {v}")
         console.print(f"[yellow]╰──────────────────────────────────────────────────[/yellow]")
-    
-    def print_input_prompt(self):
-        console.print()
-        console.print("[bold green]>[/bold green] ", end="")
 
 
 ui = ClaudeStyleUI()

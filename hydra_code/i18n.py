@@ -21,39 +21,13 @@ class I18N:
 
     def __post_init__(self):
         self.MESSAGES = {
-            "banner": {
-                Language.ZH: """
-[bold cyan]╔═══════════════════════════════════════════════════════╗
-║         [bold white]Hydra Code[/bold white] - AI 代码助手                ║
-║         动态多模型协作系统                              ║
-╚═══════════════════════════════════════════════════════╝[/bold cyan]
-""",
-                Language.EN: """
-[bold cyan]╔═══════════════════════════════════════════════════════╗
-║         [bold white]Hydra Code[/bold white] - AI Code Assistant             ║
-║       Dynamic Multi-Model Collaboration System         ║
-╚═══════════════════════════════════════════════════════╝[/bold cyan]
-""",
-            },
-            "help_title": {
-                Language.ZH: "帮助",
-                Language.EN: "Help",
-            },
             "help_commands": {
                 Language.ZH: "命令列表",
                 Language.EN: "Available Commands",
             },
-            "help_collaboration": {
-                Language.ZH: "动态协作功能",
-                Language.EN: "Dynamic Collaboration Features",
-            },
             "help_roles": {
                 Language.ZH: "角色定义",
                 Language.EN: "Role Definitions",
-            },
-            "help_protocol": {
-                Language.ZH: "协作协议",
-                Language.EN: "Collaboration Protocol",
             },
             "cmd_help": {
                 Language.ZH: "显示帮助信息",
@@ -151,14 +125,6 @@ class I18N:
                 Language.ZH: "可用模型列表",
                 Language.EN: "Available Models",
             },
-            "model_not_found": {
-                Language.ZH: "未在配置中找到模型 '{name}'。",
-                Language.EN: "Model '{name}' not found in configuration.",
-            },
-            "model_switched": {
-                Language.ZH: "角色 '{role}' 已切换至模型 '{model}'。",
-                Language.EN: "Role '{role}' switched to model '{model}'.",
-            },
             "model_usage": {
                 Language.ZH: "用法: /model list 或 /model use <role> <model_name>",
                 Language.EN: "Usage: /model list OR /model use <role> <model_name>",
@@ -178,10 +144,6 @@ class I18N:
             "role_opus_desc": {
                 Language.ZH: "工具调用与中文任务",
                 Language.EN: "Tool calls & Chinese tasks",
-            },
-            "goodbye": {
-                Language.ZH: "再见！",
-                Language.EN: "Goodbye!",
             },
             "use_exit": {
                 Language.ZH: "使用 /exit 退出",
@@ -235,25 +197,9 @@ class I18N:
                 Language.ZH: "阶段",
                 Language.EN: "Phase",
             },
-            "iteration": {
-                Language.ZH: "迭代",
-                Language.EN: "Iteration",
-            },
-            "pending_messages": {
-                Language.ZH: "待处理消息",
-                Language.EN: "Pending messages",
-            },
             "agents": {
                 Language.ZH: "代理",
                 Language.EN: "Agents",
-            },
-            "busy": {
-                Language.ZH: "忙碌",
-                Language.EN: "busy",
-            },
-            "idle": {
-                Language.ZH: "空闲",
-                Language.EN: "idle",
             },
             "language_switched": {
                 Language.ZH: "语言已切换为中文",
@@ -262,66 +208,6 @@ class I18N:
             "current_language": {
                 Language.ZH: "当前语言",
                 Language.EN: "Current language",
-            },
-            "you": {
-                Language.ZH: "你",
-                Language.EN: "You",
-            },
-            "working_dir": {
-                Language.ZH: "工作目录",
-                Language.EN: "Working directory",
-            },
-            "dynamic_collab": {
-                Language.ZH: "动态协作: 已启用",
-                Language.EN: "Dynamic collaboration: Enabled",
-            },
-            "type_help_hint": {
-                Language.ZH: "输入 /help 查看可用命令",
-                Language.EN: "Type /help for available commands",
-            },
-            "start_collab": {
-                Language.ZH: "开始协作处理复杂任务...",
-                Language.EN: "Starting collaboration for complex task...",
-            },
-            "max_iterations": {
-                Language.ZH: "达到最大迭代次数，整合当前结果",
-                Language.EN: "Max iterations reached, consolidating results",
-            },
-            "request_help": {
-                Language.ZH: "请求帮助",
-                Language.EN: "requesting help",
-            },
-            "share_discovery": {
-                Language.ZH: "分享发现",
-                Language.EN: "sharing discovery",
-            },
-            "delegate_task": {
-                Language.ZH: "委派任务给",
-                Language.EN: "delegating task to",
-            },
-            "handoff": {
-                Language.ZH: "移交给",
-                Language.EN: "handing off to",
-            },
-            "progress": {
-                Language.ZH: "进度",
-                Language.EN: "progress",
-            },
-            "task_complete": {
-                Language.ZH: "标记任务完成",
-                Language.EN: "marked task complete",
-            },
-            "processing": {
-                Language.ZH: "处理中...",
-                Language.EN: "processing...",
-            },
-            "no_model": {
-                Language.ZH: "没有可用的模型来回答问题",
-                Language.EN: "No available model to answer the question",
-            },
-            "error_occurred": {
-                Language.ZH: "发生错误",
-                Language.EN: "Error occurred",
             },
         }
 
@@ -348,10 +234,6 @@ def get_i18n() -> I18N:
     if _i18n is None:
         _i18n = I18N()
     return _i18n
-
-
-def set_language(lang: Language):
-    get_i18n().set_language(lang)
 
 
 def t(key: str) -> str:

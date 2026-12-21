@@ -7,7 +7,6 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-from datetime import datetime
 
 
 @dataclass
@@ -22,25 +21,9 @@ class FileInfo:
 
 @dataclass
 class WorkHistory:
-    tasks: list[dict] = field(default_factory=list)
     files_created: list[str] = field(default_factory=list)
     files_modified: list[str] = field(default_factory=list)
     commands_run: list[str] = field(default_factory=list)
-    
-    def add_task(self, description: str, result, success: bool):
-        if isinstance(result, dict):
-            result_str = result.get("description", str(result))[:500]
-        elif isinstance(result, str):
-            result_str = result[:500]
-        else:
-            result_str = str(result)[:500] if result else ""
-        
-        self.tasks.append({
-            "time": datetime.now().isoformat(),
-            "description": description,
-            "result": result_str,
-            "success": success,
-        })
     
     def add_file_created(self, path: str):
         if path not in self.files_created:
@@ -55,12 +38,6 @@ class WorkHistory:
     
     def get_summary(self) -> str:
         lines = []
-        
-        if self.tasks:
-            lines.append("## 已完成的任务")
-            for i, task in enumerate(self.tasks[-5:], 1):
-                status = "✓" if task["success"] else "✗"
-                lines.append(f"{status} {task['description']}")
         
         if self.files_created:
             lines.append(f"\n## 创建的文件: {', '.join(self.files_created)}")
@@ -125,7 +102,6 @@ class SmartContext:
         self.work_history = work_history
         self.files: list[FileInfo] = []
         self.file_index: dict[str, FileInfo] = {}
-        self.total_size = 0
         self._scanned = False
     
     def scan(self, max_files: int = 200):
@@ -191,38 +167,6 @@ class SmartContext:
             except Exception as e:
                 return f"# 无法读取: {e}"
         return ""
-    
-    def search_files(self, pattern: str) -> list[str]:
-        pattern_lower = pattern.lower()
-        matches = []
-        for f in self.files:
-            if pattern_lower in f.path.lower():
-                matches.append(f.path)
-        return matches[:20]
-    
-    def search_content(self, pattern: str, max_results: int = 10) -> list[tuple[str, str]]:
-        results = []
-        pattern_lower = pattern.lower()
-        
-        for f in self.files:
-            if len(results) >= max_results:
-                break
-            
-            content = self.read_file(f.path)
-            if not content:
-                continue
-            
-            lines = content.split("\n")
-            for i, line in enumerate(lines):
-                if pattern_lower in line.lower():
-                    start = max(0, i - 2)
-                    end = min(len(lines), i + 3)
-                    context = "\n".join(lines[start:end])
-                    results.append((f.path, context))
-                    if len(results) >= max_results:
-                        break
-        
-        return results
     
     def get_lightweight_context(self) -> str:
         lines = [
@@ -292,68 +236,6 @@ class SmartContext:
             lines.append(f"\n... 还有 {remaining} 个文件未加载")
         
         return "\n".join(lines)
-    
-    def get_files_for_task(self, task_description: str) -> str:
-        keywords = self._extract_keywords(task_description)
-        
-        relevant_files = set()
-        
-        for keyword in keywords:
-            for f in self.files:
-                path_lower = f.path.lower()
-                if keyword.lower() in path_lower:
-                    relevant_files.add(f.path)
-        
-        if self.work_history:
-            for f in self.work_history.files_created[-3:]:
-                relevant_files.add(f)
-            for f in self.work_history.files_modified[-3:]:
-                relevant_files.add(f)
-        
-        lines = [self.get_lightweight_context()]
-        lines.append("")
-        lines.append("## 相关文件")
-        
-        current_size = len("\n".join(lines))
-        
-        for path in list(relevant_files)[:10]:
-            if path not in self.file_index:
-                continue
-            
-            content = self.read_file(path)
-            if not content:
-                continue
-            
-            file_section = f"\n### {path}\n```{self.file_index[path].language.lower()}\n{content}\n```\n"
-            
-            if current_size + len(file_section) > MAX_CONTEXT_SIZE:
-                break
-            
-            lines.append(file_section)
-            current_size += len(file_section)
-        
-        return "\n".join(lines)
-    
-    def _extract_keywords(self, text: str) -> list[str]:
-        import re
-        words = re.findall(r'\b[a-zA-Z_][a-zA-Z0-9_]*\b', text)
-        
-        stopwords = {'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been',
-                     'being', 'have', 'has', 'had', 'do', 'does', 'did', 'will',
-                     'would', 'could', 'should', 'may', 'might', 'must', 'shall',
-                     'can', 'need', 'dare', 'ought', 'used', 'to', 'of', 'in',
-                     'for', 'on', 'with', 'at', 'by', 'from', 'as', 'into',
-                     'through', 'during', 'before', 'after', 'above', 'below',
-                     'between', 'under', 'again', 'further', 'then', 'once',
-                     'here', 'there', 'when', 'where', 'why', 'how', 'all',
-                     'each', 'few', 'more', 'most', 'other', 'some', 'such',
-                     'no', 'nor', 'not', 'only', 'own', 'same', 'so', 'than',
-                     'too', 'very', 'just', 'and', 'but', 'if', 'or', 'because',
-                     'until', 'while', 'this', 'that', 'these', 'those', 'what',
-                     'which', 'who', 'whom', 'this', 'that', 'am', 'it', 'its'}
-        
-        keywords = [w for w in words if w.lower() not in stopwords and len(w) > 2]
-        return keywords[:10]
 
 
 def get_smart_context(root_path: Path, work_history: Optional[WorkHistory] = None) -> SmartContext:

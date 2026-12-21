@@ -6,7 +6,6 @@ import argparse
 import asyncio
 from pathlib import Path
 
-from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
@@ -20,16 +19,10 @@ from .config import (
     save_config,
 )
 from .codebase import get_smart_context
-from .orchestration import ModelRole, get_role_definition
-from .i18n import I18N, Language, get_i18n, set_language, t
+from .orchestration import ModelRole
+from .i18n import Language, get_i18n, t
 from . import stats
-from .ui import ui
-
-console = Console()
-
-
-def print_banner():
-    ui.print_banner()
+from .ui import console, ui
 
 
 def print_help():
@@ -43,18 +36,22 @@ def print_help():
   [cyan]/context[/cyan]     - {t("cmd_context")}
   [cyan]/status[/cyan]      - {t("cmd_status")}
   [cyan]/memory[/cyan]      - 记忆统计
-  [cyan]/fast [dim][-y][/dim][/cyan]  - Fast 模型
-  [cyan]/pro [dim][-y][/dim][/cyan]   - Pro 模型
-  [cyan]/sonnet [dim][-y][/dim][/cyan]- Sonnet 模型
-  [cyan]/opus [dim][-y][/dim][/cyan]  - Opus 模型
-  [cyan]/parallel [dim][-y][/dim][/cyan]- 并行协作
-  [cyan]/leader [role][/cyan]   - Leader 模式 (默认: opus)
+  [cyan]/fast[/cyan]        - Fast 模型
+  [cyan]/pro[/cyan]         - Pro 模型
+  [cyan]/sonnet[/cyan]      - Sonnet 模型
+  [cyan]/opus[/cyan]        - Opus 模型
+  [cyan]/parallel[/cyan]    - 并行协作
+  [cyan]/leader \\[role][/cyan] - Leader 模式 (默认: opus)
   [cyan]/auto[/cyan]        - 自动判断
   [cyan]/stats[/cyan]       - API统计
   [cyan]/lang[/cyan]        - {t("cmd_lang")}
   [cyan]/model[/cyan]       - {t("cmd_model")}
   [cyan]/yes[/cyan]         - {t("cmd_yes")}
   [cyan]/exit[/cyan]        - {t("cmd_exit")}
+
+[bold]工具确认:[/bold]
+  hydra 或模式命令加 [cyan]-y/--yes[/cyan] 开启自动确认，仅本次会话有效。
+  [cyan]/yes[/cyan] 切换自动确认。手动确认 [Y/n]：回车执行，输入 n 取消。
 
 [bold]模式说明:[/bold]
   [yellow]Fast[/yellow]    - 快速响应，适合简单任务
@@ -91,17 +88,12 @@ def get_role_description(role: ModelRole) -> str:
 def print_roles(config: Config):
     table = Table(title=t("roles_title"), show_header=True, header_style="bold cyan")
     table.add_column(t("role_config"), style="yellow")
-    table.add_column(t("help_roles")[:-1], style="green")
+    table.add_column(t("help_roles"), style="green")
     table.add_column("Model", style="green")
     
     for role in ModelRole:
-        role_def = get_role_definition(role)
-        
         _, _, model_name, _, max_tokens = config.get_role_config(role.value)
-        if not model_name:
-            model_name = t("not_configured")
-        
-        info = model_name
+        info = model_name or t("not_configured")
         if max_tokens:
             info += f"\n(Max Tokens: {max_tokens})"
 
@@ -114,17 +106,29 @@ def print_roles(config: Config):
     console.print(table)
 
 
-def show_config(config: Config):
+def show_config(
+    config: Config,
+    *,
+    auto_approve: bool | None = None,
+    language: str | None = None,
+    working_dir: Path | str | None = None,
+):
+    if auto_approve is None:
+        auto_approve = config.auto_approve
+    if language is None:
+        language = config.language
+    if working_dir is None:
+        working_dir = config.working_directory or Path.cwd()
     config_text = f"""
 [bold]{t("config_title")}:[/bold]
   {t("config_file")}: [cyan]{get_config_path()}[/cyan]
   {t("default_role")}: [cyan]{config.default_work_mode}[/cyan]
-  {t("current_language")}: [cyan]{config.language}[/cyan]
+  {t("current_language")}: [cyan]{language}[/cyan]
   Max tokens: [cyan]{config.max_tokens}[/cyan]
   Temperature: [cyan]{config.temperature}[/cyan]
-  Auto-approve: [cyan]{config.auto_approve}[/cyan]
+  Auto-approve: [cyan]{auto_approve}[/cyan]
   Single model mode: [cyan]{config.single_model_mode}[/cyan]
-  {t("working_directory")}: [cyan]{config.working_directory or Path.cwd()}[/cyan]
+  {t("working_directory")}: [cyan]{working_dir}[/cyan]
 
 [bold]{t("role_config")}:[/bold]
 """
@@ -141,7 +145,7 @@ def show_config(config: Config):
 
 
 def show_context(working_dir: Path):
-    console.print(f"\n[dim]{t("analyzing_codebase")}[/dim]")
+    console.print(f"\n[dim]{t('analyzing_codebase')}[/dim]")
     context = get_smart_context(working_dir)
     console.print(Panel(context.get_lightweight_context(), title=t("codebase_context"), border_style="green"))
 
@@ -172,22 +176,29 @@ def show_models(config: Config):
     console.print(f"\n[dim]{t('model_usage')}[/dim]")
 
 
-async def run_interactive(config: Config):
+def _create_session(config: Config, working_dir: Path, auto_approve: bool | None) -> ChatSession:
+    session = ChatSession(config, str(working_dir))
+    if auto_approve is not None:
+        session.auto_approve = auto_approve
+    return session
+
+
+async def run_interactive(
+    config: Config,
+    *,
+    auto_approve: bool | None = None,
+    working_dir: Path | None = None,
+):
     i18n = get_i18n()
-    if config.language == "en":
-        i18n.set_language(Language.EN)
-    else:
-        i18n.set_language(Language.ZH)
+    ui.print_banner()
 
-    print_banner()
-
-    working_dir = Path(config.working_directory) if config.working_directory else Path.cwd()
+    working_dir = working_dir or (Path(config.working_directory) if config.working_directory else Path.cwd())
     
     console.print(f"[dim blue]│[/dim blue] Working Directory: [cyan]{working_dir}[/cyan]")
     console.print(f"[dim blue]│[/dim blue] Type [yellow]/help[/yellow] for commands")
     console.print(f"[dim blue]╰────────────────────────────────────────────────────[/dim blue]\n")
 
-    session = ChatSession(config, str(working_dir))
+    session = _create_session(config, working_dir, auto_approve)
 
     while True:
         try:
@@ -211,19 +222,24 @@ async def run_interactive(config: Config):
                     import subprocess
                     import sys
                     if sys.platform == "win32":
-                        subprocess.Popen(["start", "cmd", "/k", sys.executable, "-m", "aicli"], shell=True)
+                        subprocess.Popen(["start", "cmd", "/k", sys.executable, "-m", "hydra_code"], shell=True)
                     else:
-                        subprocess.Popen([sys.executable, "-m", "aicli"])
+                        subprocess.Popen([sys.executable, "-m", "hydra_code"])
                     break
                 elif command == "/help":
                     print_help()
                 elif command == "/roles":
                     print_roles(config)
                 elif command == "/config":
-                    show_config(config)
+                    show_config(
+                        config,
+                        auto_approve=session.auto_approve,
+                        language=i18n.lang.value,
+                        working_dir=working_dir,
+                    )
                 elif command == "/clear":
                     session.clear_history()
-                    console.print(f"[green]{t("cleared")}[/green]")
+                    console.print(f"[green]{t('cleared')}[/green]")
                 elif command == "/context":
                     show_context(working_dir)
                 elif command == "/model":
@@ -251,29 +267,24 @@ async def run_interactive(config: Config):
                         
                         console.print(f"[green]Role '{role_name}' switched to use model '{model_name}'.[/green]")
                         
-                        # Re-initialize session to clear cached clients
-                        session = ChatSession(config, str(working_dir))
+                        # Rebuild clients in place; keep mode, history and approval state
+                        session.coordinator.reload_agents()
                     else:
                          console.print(f"[yellow]{t('model_usage')}[/yellow]")
                 elif command == "/lang":
-                    new_lang = i18n.toggle_language()
-                    config.language = new_lang.value
-                    console.print(f"[green]{t("language_switched")}[/green]")
+                    i18n.toggle_language()
+                    console.print(f"[green]{t('language_switched')}[/green]")
                 elif command == "/yes":
-                    config.auto_approve = not config.auto_approve
-                    msg = t("auto_approve_enabled") if config.auto_approve else t("auto_approve_disabled")
+                    session.auto_approve = not session.auto_approve
+                    msg = t("auto_approve_enabled") if session.auto_approve else t("auto_approve_disabled")
                     console.print(f"[green]{msg}[/green]")
                 elif command == "/status":
                     status = session.get_collaboration_status()
                     if status.get("status") != "unavailable":
                         phase = status.get("phase", "unknown")
-                        iteration = status.get("iteration", 0)
-                        pending = status.get("pending_messages", 0)
                         memory = status.get("memory", {})
-                        
                         agents_info = "\n".join(
-                            f"  • {a['role']} ({a['model']}): {t('busy') if a['busy'] else t('idle')}"
-                            for a in status.get("agents", [])
+                            f"  • {a['role']} ({a['model']})" for a in status.get("agents", [])
                         )
                         
                         memory_info = ""
@@ -281,16 +292,14 @@ async def run_interactive(config: Config):
                             memory_info = f"\n\n记忆: {memory.get('message_count', 0)}条消息, ~{memory.get('total_tokens', 0)}tokens"
                         
                         console.print(Panel(
-                            f"{t('phase')}: {phase}\n"
-                            f"{t('iteration')}: {iteration}\n"
-                            f"{t('pending_messages')}: {pending}\n\n"
+                            f"{t('phase')}: {phase}\n\n"
                             f"{t('agents')}:\n{agents_info}"
                             f"{memory_info}",
                             title=t("collaboration_status"),
                             border_style="green",
                         ))
                     else:
-                        console.print(f"[yellow]{t("collaboration_not_active")}[/yellow]")
+                        console.print(f"[yellow]{t('collaboration_not_active')}[/yellow]")
                 elif command == "/memory":
                     session.show_memory_stats()
                 elif command in ["/fast", "/pro", "/sonnet", "/opus", "/parallel", "/leader", "/auto"]:
@@ -298,11 +307,10 @@ async def run_interactive(config: Config):
                     
                     # Parse args
                     leader_role = None
-                    console.print(f"[dim]Debug: parts={parts}, command={command}[/dim]")
                     if len(parts) > 1:
                         args = parts[1].split()
                         if "-y" in args or "--yes" in args:
-                            config.auto_approve = True
+                            session.auto_approve = True
                             console.print(f"[dim]{t('auto_approve_enabled')}[/dim]")
                         
                         # Extract leader role for /leader command
@@ -317,13 +325,22 @@ async def run_interactive(config: Config):
                     s = stats.get_stats()
                     console.print(Panel(s.get_summary(), title="[yellow]API调用统计[/yellow]", border_style="yellow"))
                 else:
-                    console.print(f"[red]{t("unknown_command")}: {command}[/red]")
-                    console.print(f"[dim]{t("type_help")}[/dim]")
+                    console.print(f"[red]{t('unknown_command')}: {command}[/red]")
+                    console.print(f"[dim]{t('type_help')}[/dim]")
             else:
-                await session.process_message(user_input)
+                try:
+                    await session.process_message(user_input)
+                except asyncio.CancelledError:
+                    task = asyncio.current_task()
+                    if task is not None and hasattr(task, "uncancel"):
+                        while task.cancelling():
+                            task.uncancel()
+                    console.print("\n[yellow]操作已取消[/yellow]")
+                except Exception as e:
+                    console.print(f"Error: {e}", style="red", markup=False)
 
         except KeyboardInterrupt:
-            console.print(f"\n[cyan]{t("use_exit")}[/cyan]")
+            console.print(f"\n[cyan]{t('use_exit')}[/cyan]")
         except EOFError:
             break
 
@@ -358,35 +375,13 @@ def main():
         "--yes",
         "-y",
         action="store_true",
-        help="Auto-approve all actions",
+        default=None,
+        help="Auto-approve tools for this session only. At a manual [Y/n] prompt, Enter runs the tool.",
     )
     parser.add_argument(
         "--roles",
         action="store_true",
         help="List available roles",
-    )
-    parser.add_argument(
-        "--server",
-        "-s",
-        action="store_true",
-        help="Start web server for remote access",
-    )
-    parser.add_argument(
-        "--port",
-        "-p",
-        type=int,
-        default=8080,
-        help="Server port (default: 8080)",
-    )
-    parser.add_argument(
-        "--ngrok",
-        action="store_true",
-        help="Expose server to internet via ngrok",
-    )
-    parser.add_argument(
-        "--ngrok-auth",
-        type=str,
-        help="Ngrok auth token (optional, for custom domain)",
     )
     parser.add_argument(
         "prompt",
@@ -396,33 +391,18 @@ def main():
 
     args = parser.parse_args()
 
-    if args.lang:
-        i18n = get_i18n()
-        if args.lang == "en":
-            i18n.set_language(Language.EN)
-        else:
-            i18n.set_language(Language.ZH)
-
     if args.init:
+        if args.lang:
+            get_i18n().set_language(Language(args.lang))
         create_sample_config()
-        console.print(f"[green]{t("created_config")} {get_config_path()}[/green]")
-        console.print(f"[dim]{t("edit_config")}[/dim]")
+        console.print(f"[green]{t('created_config')} {get_config_path()}[/green]")
+        console.print(f"[dim]{t('edit_config')}[/dim]")
         return
 
     config = load_config()
 
-    if args.lang:
-        config.language = args.lang
-
-    i18n = get_i18n()
-    if config.language == "en":
-        i18n.set_language(Language.EN)
-    else:
-        i18n.set_language(Language.ZH)
-
-    if args.yes:
-        config.auto_approve = True
-        console.print(f"[dim]{t('auto_approve_enabled')}[/dim]")
+    active_lang = args.lang or config.language
+    get_i18n().set_language(Language.EN if active_lang == "en" else Language.ZH)
 
     if args.config:
         show_config(config)
@@ -432,36 +412,22 @@ def main():
         print_roles(config)
         return
 
-    if args.directory:
-        config.working_directory = args.directory
-
     configured_roles = config.get_configured_roles()
     if not configured_roles:
-        console.print(f"[red]{t("no_api_keys")}[/red]")
-        console.print(f"[dim]{t("run_init")}[/dim]")
+        console.print(f"[red]{t('no_api_keys')}[/red]")
+        console.print(f"[dim]{t('run_init')}[/dim]")
         return
 
-    if args.server:
-        from .server import start_server
-        working_dir = Path(config.working_directory) if config.working_directory else Path.cwd()
-        
-        if not config.auto_approve:
-            config.auto_approve = True
-            console.print(f"[dim]Web模式已自动启用自动授权[/dim]")
-        
-        asyncio.run(start_server(
-            config,
-            str(working_dir),
-            port=args.port,
-            use_ngrok=args.ngrok,
-            ngrok_auth=args.ngrok_auth
-        ))
-    elif args.prompt:
-        working_dir = Path(config.working_directory) if config.working_directory else Path.cwd()
-        session = ChatSession(config, str(working_dir))
+    if args.yes:
+        console.print(f"[dim]{t('auto_approve_enabled')}[/dim]")
+
+    dir_str = args.directory or config.working_directory
+    working_dir = Path(dir_str) if dir_str else Path.cwd()
+    if args.prompt:
+        session = _create_session(config, working_dir, args.yes)
         asyncio.run(session.process_message(args.prompt))
     else:
-        asyncio.run(run_interactive(config))
+        asyncio.run(run_interactive(config, auto_approve=args.yes, working_dir=working_dir))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, AsyncIterator, Callable, Optional
+from typing import Any, Callable, Optional
 
 
 class Role(Enum):
@@ -21,14 +21,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
-
-
-@dataclass
-class ToolResult:
-    tool_call_id: str
-    name: str
-    content: str
-    is_error: bool = False
+    parse_error: Optional[str] = None
 
 
 @dataclass
@@ -37,7 +30,6 @@ class Message:
     content: Optional[str] = None
     reasoning_content: Optional[str] = None
     tool_calls: list[ToolCall] = field(default_factory=list)
-    tool_results: list[ToolResult] = field(default_factory=list)
     tool_call_id: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -45,6 +37,8 @@ class Message:
 
         if self.content:
             result["content"] = self.content
+        elif not (self.role == Role.ASSISTANT and self.tool_calls):
+            result["content"] = ""
             
         if self.reasoning_content:
             result["reasoning_content"] = self.reasoning_content
@@ -54,7 +48,14 @@ class Message:
                 {
                     "id": tc.id,
                     "type": "function",
-                    "function": {"name": tc.name, "arguments": json.dumps(tc.arguments) if isinstance(tc.arguments, dict) else tc.arguments},
+                    "function": {
+                        "name": tc.name,
+                        "arguments": (
+                            json.dumps(tc.arguments, ensure_ascii=False)
+                            if isinstance(tc.arguments, dict)
+                            else str(tc.arguments or "{}")
+                        ),
+                    },
                 }
                 for tc in self.tool_calls
             ]

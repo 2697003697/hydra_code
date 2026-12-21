@@ -1,5 +1,5 @@
 """
-Parallel collaboration system with multi-instance support.
+Parallel collaboration for batches of independent modules.
 Implements: Architecture → Parallel Execution → Dynamic Collaboration → Integration
 """
 
@@ -7,25 +7,18 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional, Callable
+from typing import Any, Optional
 from enum import Enum
 
-from rich.console import Console
-from rich.panel import Panel
-from rich.live import Live
-from rich.text import Text
-from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
-from rich.table import Table
+from rich.markup import escape
 
 from .roles import ModelRole
-from .state import CollaborationState
+from .state import CollaborationState, Discovery
 from ..clients import Message, Role
 from ..tools import ToolRegistry
 from .. import stats
 from ..todo import TodoList, TaskStatus as TodoStatus
-from ..ui import ui, TodoListRenderer
-
-console = Console()
+from ..ui import console, ui, TodoListRenderer
 
 
 class TaskStatus(Enum):
@@ -33,7 +26,6 @@ class TaskStatus(Enum):
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
     FAILED = "failed"
-    NEEDS_HELP = "needs_help"
 
 
 @dataclass
@@ -41,12 +33,10 @@ class ParallelTask:
     id: str
     description: str
     role: ModelRole
-    dependencies: list[str] = field(default_factory=list)
     status: TaskStatus = TaskStatus.PENDING
     result: str = ""
     code_output: str = ""
     issues: list[str] = field(default_factory=list)
-    assigned_instance: int = 0
 
 
 @dataclass
@@ -66,85 +56,130 @@ class ArchitecturePlan:
     domain: str = "coding"
 
 
+def _extract_json(text: str) -> Optional[str]:
+    if not text:
+        return None
+    tagged_blocks: list[str] = []
+    plain_blocks: list[str] = []
+    for m in re.finditer(r'```(json)?\s*([\s\S]*?)\s*```', text, re.IGNORECASE):
+        candidate = m.group(2).strip()
+        if m.group(1):
+            tagged_blocks.append(candidate)
+        else:
+            plain_blocks.append(candidate)
+    for candidate in tagged_blocks + plain_blocks:
+        if not candidate:
+            continue
+        try:
+            if isinstance(json.loads(candidate), dict):
+                return candidate
+        except json.JSONDecodeError:
+            continue
+
+    in_string = False
+    escape_next = False
+    depth = 0
+    start = -1
+    for i, c in enumerate(text):
+        if in_string:
+            if escape_next:
+                escape_next = False
+            elif c == '\\':
+                escape_next = True
+            elif c == '"':
+                in_string = False
+            continue
+        if depth > 0 and c == '"':
+            in_string = True
+        elif c == '{':
+            if depth == 0:
+                start = i
+            depth += 1
+        elif c == '}' and depth > 0:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                candidate = text[start:i + 1]
+                try:
+                    if isinstance(json.loads(candidate), dict):
+                        return candidate
+                except json.JSONDecodeError:
+                    pass
+                start = -1
+    return None
+
+
 class ParallelCollaborator:
-    """Manages parallel execution with multiple model instances."""
+    """Design, execute and integrate a module plan."""
     
     def __init__(
         self,
         agents: dict[ModelRole, Any],
         tool_registry: ToolRegistry,
         working_dir: str,
-        max_instances_per_role: int = 2,
-        on_progress: Optional[Callable[[str, str, int, int], None]] = None,
         domain: str = "coding",
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
     ):
         self.agents = agents
         self.tool_registry = tool_registry
         self.working_dir = working_dir
-        self.max_instances = max_instances_per_role
+        self.max_tokens = max_tokens
+        self.temperature = temperature
         self.tasks: dict[str, ParallelTask] = {}
         self.architecture: Optional[ArchitecturePlan] = None
-        self.on_progress = on_progress
         self.domain = domain
-        self._current_phase = ""
-        self._current_task = ""
-        self._progress_current = 0
-        self._progress_total = 0
         self.todo_list = TodoList(title="Architecture Plan")
-        self.state: Optional[CollaborationState] = None
-    
-    async def _acquire_lock(self, task: ParallelTask, module: ModuleSpec) -> bool:
-        """Acquire file lock for module."""
-        if not self.state:
-            return True
-            
-        # Lock the module name as a resource key
-        file_key = module.name
-        
-        # Try to acquire lock
-        if self.state.file_locks.acquire(file_key, task.role.value, reason=f"Implementing {module.name}"):
-            self.state.shared_context.active_files.add(file_key)
-            return True
-            
-        return False
+        self.state: CollaborationState
+        self._design_error: str = ""
 
-    def _release_lock(self, task: ParallelTask, module: ModuleSpec):
-        """Release file lock for module."""
-        if not self.state:
-            return
-            
-        file_key = module.name
-        if self.state.file_locks.release(file_key, task.role.value):
-            if file_key in self.state.shared_context.active_files:
-                self.state.shared_context.active_files.remove(file_key)
-
-    def _update_progress(self, phase: str, task: str, current: int = 0, total: int = 0):
-        self._current_phase = phase
-        self._current_task = task
-        self._progress_current = current
-        self._progress_total = total
-        
-        if self.on_progress:
-            self.on_progress(phase, task, current, total)
+    def _pick_agent(self, preferred: tuple[ModelRole, ...]) -> Optional[Any]:
+        """Pick the first available agent in priority order."""
+        for role in preferred:
+            if role in self.agents:
+                return self.agents[role]
+        if self.agents:
+            return next(iter(self.agents.values()))
+        return None
 
     def _update_todo_item(self, module_name: str, status: TaskStatus):
         """Update todo item status."""
-        todo_status = TodoStatus.PENDING
-        if status == TaskStatus.IN_PROGRESS:
-            todo_status = TodoStatus.IN_PROGRESS
-        elif status == TaskStatus.COMPLETED:
-            todo_status = TodoStatus.COMPLETED
-        elif status == TaskStatus.FAILED:
-            todo_status = TodoStatus.FAILED
-        elif status == TaskStatus.NEEDS_HELP:
-            todo_status = TodoStatus.IN_PROGRESS
-            
-        for item in self.todo_list.items:
-            if item.id == module_name:
-                item.status = todo_status
-                break
+        self.todo_list.update_task(module_name, TodoStatus(status.value))
 
-        
+    def _available_role(self, preferred: ModelRole) -> ModelRole:
+        """Return preferred if configured, otherwise the best available substitute."""
+        if preferred in self.agents or not self.agents:
+            return preferred
+        for role in (ModelRole.PRO, ModelRole.SONNET, ModelRole.OPUS, ModelRole.FAST, ModelRole.CHAT):
+            if role in self.agents:
+                console.print(f"[dim]{preferred.value} 未配置，改用 {role.value}[/dim]")
+                return role
+        return preferred
+
+    @staticmethod
+    def _normalize_order(order: Any, names: list[str]) -> list[list[str]]:
+        """Accept nested or flat orders; drop unknown/duplicate names; schedule leftovers last."""
+        if isinstance(order, list) and order and all(isinstance(x, str) for x in order):
+            order = [order]
+        batches: list[list[str]] = []
+        seen: set[str] = set()
+        if isinstance(order, list):
+            for batch in order:
+                if isinstance(batch, str):
+                    batch = [batch]
+                if not isinstance(batch, list):
+                    continue
+                cleaned = []
+                for name in batch:
+                    if isinstance(name, str) and name in names and name not in seen:
+                        seen.add(name)
+                        cleaned.append(name)
+                if cleaned:
+                    batches.append(cleaned)
+        leftovers = [n for n in names if n not in seen]
+        if leftovers:
+            batches.append(leftovers)
+        return batches
+
     async def execute(
         self,
         user_request: str,
@@ -152,17 +187,19 @@ class ParallelCollaborator:
     ) -> str:
         """Execute parallel collaboration workflow."""
         
-        # Initialize state
-        self.state = CollaborationState(user_request, self.working_dir)
-        
-        self._update_progress("架构设计", "正在分析需求...", 0, 3)
-        
+        self.state = CollaborationState(user_request)
+        self._design_error = ""
+
+        if not self.agents:
+            return "没有可用的模型"
+
         ui.print_phase("架构设计", "Pro 分析需求并设计模块结构")
         self.architecture = await self._design_architecture(user_request, context)
         
         if not self.architecture or not self.architecture.modules:
-            ui.print_error("架构设计失败")
-            return "架构设计失败"
+            msg = f"架构设计失败: {self._design_error}" if self._design_error else "架构设计失败"
+            ui.print_error(msg)
+            return msg
         
         modules_info = [
             {"name": m.name, "role": m.role.value, "completed": False, "in_progress": False}
@@ -170,17 +207,12 @@ class ParallelCollaborator:
         ]
         ui.print_module_status(modules_info)
         
-        self._update_progress("并行实现", "准备并行执行...", 1, 3)
-        
         ui.print_phase("并行实现", "各模型并行实现模块")
         await self._parallel_execution(user_request, context)
-        
-        self._update_progress("整合验证", "正在整合模块...", 2, 3)
         
         ui.print_phase("整合验证", "Opus 整合所有模块")
         result = await self._integrate_modules(user_request, context)
         
-        self._update_progress("完成", "任务完成", 3, 3)
         console.print(TodoListRenderer(self.todo_list))
         
         return result
@@ -189,11 +221,11 @@ class ParallelCollaborator:
         self,
         user_request: str,
         context: str,
-    ) -> ArchitecturePlan:
+    ) -> Optional[ArchitecturePlan]:
         """Pro designs the overall architecture."""
-        pro_agent = self.agents.get(ModelRole.PRO)
-        if not pro_agent:
-             pro_agent = next(iter(self.agents.values())) if self.agents else None
+        pro_agent = self._pick_agent(
+            (ModelRole.PRO, ModelRole.OPUS, ModelRole.SONNET, ModelRole.FAST, ModelRole.CHAT)
+        )
         
         if not pro_agent:
              return self._create_default_architecture(user_request)
@@ -276,36 +308,60 @@ class ParallelCollaborator:
         ]
         
         response = await self._call_agent(pro_agent, messages)
+        if response.startswith("Error:"):
+            self._design_error = response
+            console.print(f"架构设计失败: {response}", style="red", markup=False)
+            return None
         
         try:
             # Extract JSON from response
-            json_match = re.search(r'\{[\s\S]+\}', response)
-            if not json_match:
+            json_str = _extract_json(response)
+            if not json_str:
                 raise ValueError("No JSON found in response")
                 
-            plan_dict = json.loads(json_match.group())
+            plan_dict = json.loads(json_str)
+            if not isinstance(plan_dict, dict):
+                raise ValueError("plan is not an object")
             
             modules = []
-            for m in plan_dict["modules"]:
+            used_names: set[str] = set()
+            for m in plan_dict.get("modules") or []:
+                if not isinstance(m, dict):
+                    continue
                 # Convert role string to Enum
-                role_str = m.get("role", "pro")
+                role_str = str(m.get("role") or "pro").lower()
                 try:
-                    role = ModelRole(role_str.lower())
+                    role = ModelRole(role_str)
                 except ValueError:
                     role = ModelRole.PRO
+                role = self._available_role(role)
+                
+                base_name = str(m.get("name") or "unknown")
+                name = base_name
+                suffix = 2
+                while name in used_names:
+                    name = f"{base_name}_{suffix}"
+                    suffix += 1
+                used_names.add(name)
                 
                 modules.append(ModuleSpec(
-                    name=m.get("name", "unknown"),
-                    description=m.get("description", ""),
-                    interface=m.get("interface", ""),
+                    name=name,
+                    description=str(m.get("description") or ""),
+                    interface=str(m.get("interface") or ""),
                     role=role
                 ))
             
+            if not modules:
+                raise ValueError("plan has no modules")
+            
+            interfaces = plan_dict.get("interfaces")
             self.architecture = ArchitecturePlan(
                 modules=modules,
-                interfaces=plan_dict.get("interfaces", {}),
-                execution_order=plan_dict.get("execution_order", []),
-                tech_stack=plan_dict.get("tech_stack", ""),
+                interfaces=interfaces if isinstance(interfaces, dict) else {},
+                execution_order=self._normalize_order(
+                    plan_dict.get("execution_order"), [m.name for m in modules]
+                ),
+                tech_stack=str(plan_dict.get("tech_stack") or ""),
                 domain=self.domain
             )
             
@@ -321,20 +377,23 @@ class ParallelCollaborator:
             return self.architecture
             
         except Exception as e:
-            console.print(f"[red]架构设计失败: {e}[/red]")
+            console.print(f"架构设计失败: {e}", style="red", markup=False)
             # Fallback simple plan
-            return ArchitecturePlan(
+            fallback = ArchitecturePlan(
                 modules=[ModuleSpec(
                     name="core",
                     description="Core implementation",
                     interface="main",
-                    role=ModelRole.SONNET
+                    role=self._available_role(ModelRole.SONNET)
                 )],
                 interfaces={},
                 execution_order=[["core"]],
                 tech_stack="Default",
                 domain=self.domain
             )
+            self.todo_list.clear()
+            self.todo_list.add_task(content="core: Core implementation", id="core")
+            return fallback
     
     def _create_default_architecture(self, user_request: str) -> ArchitecturePlan:
         """Create a default architecture when parsing fails."""
@@ -345,19 +404,19 @@ class ParallelCollaborator:
                 name="core",
                 description="核心功能实现",
                 interface="主要业务逻辑和数据结构",
-                role=ModelRole.PRO,
+                role=self._available_role(ModelRole.PRO),
             ),
             ModuleSpec(
                 name="ui",
                 description="用户界面实现",
                 interface="HTML/CSS/JS界面组件",
-                role=ModelRole.SONNET,
+                role=self._available_role(ModelRole.SONNET),
             ),
             ModuleSpec(
                 name="integration",
                 description="整合与测试",
                 interface="模块集成和最终验证",
-                role=ModelRole.OPUS,
+                role=self._available_role(ModelRole.OPUS),
             ),
         ]
         
@@ -377,9 +436,6 @@ class ParallelCollaborator:
         if not self.architecture:
             return
         
-        total_modules = len(self.architecture.modules)
-        completed_modules = 0
-        
         for i, module in enumerate(self.architecture.modules):
             task_id = f"module_{i}"
             self.tasks[task_id] = ParallelTask(
@@ -391,52 +447,43 @@ class ParallelCollaborator:
         # Setup Monitor
         monitor = ui.create_parallel_monitor("并行执行")
         
-        with Live(monitor, refresh_per_second=10) as live:
+        with ui.live_monitor(monitor, refresh_per_second=10):
             for batch_idx, batch in enumerate(self.architecture.execution_order):
                 monitor.add_log(f"批次 {batch_idx + 1}: 并行执行 {len(batch)} 个模块")
                 
-                self._update_progress(
-                    "并行实现", 
-                    f"批次 {batch_idx + 1}: {', '.join(batch)}", 
-                    completed_modules, 
-                    total_modules
-                )
-                
                 coroutines = []
+                pairs = []
                 for module_name in batch:
                     task = self._find_task_by_module_name(module_name)
                     if task:
                         module = self._find_module_by_name(module_name)
                         if module:
                             monitor.update_task(module.name, "Pending")
+                            pairs.append((task, module))
                             coroutines.append(
                                 self._execute_module(task, module, user_request, context, monitor)
                             )
                 
                 if coroutines:
-                    await asyncio.gather(*coroutines, return_exceptions=True)
+                    results = await asyncio.gather(*coroutines, return_exceptions=True)
+                    for (task, module), outcome in zip(pairs, results):
+                        if isinstance(outcome, BaseException):
+                            task.status = TaskStatus.FAILED
+                            task.issues.append(f"执行异常: {outcome}")
+                            self._update_todo_item(module.name, task.status)
+                            monitor.update_task(module.name, "Failed: Exception")
+                            monitor.add_log(f"{module.name}: 执行异常 {outcome}")
                 
-                completed_modules += len(batch)
-                self._update_progress("并行实现", f"已完成 {completed_modules}/{total_modules} 模块", completed_modules, total_modules)
-    
-    async def _handle_discovery(self, task: ParallelTask, content: str, context: str):
-        """Parse and store discovery."""
+
+    def _handle_discovery(self, task: ParallelTask, content: str):
+        """Parse and store a discovery shared by a worker."""
         match = re.search(r'\[DISCOVERY:\s*(\w+)\](.*?)(?=\[|$)', content, re.DOTALL)
         if match:
             discovery_type = match.group(1).strip()
             discovery_content = match.group(2).strip()
             
-            from .communication import Discovery
-            discovery = Discovery(
-                discoverer=task.role.value,
-                discovery_type=discovery_type,
-                content=discovery_content,
-                relevance=["general"],
-            )
-            
-            if self.state:
-                self.state.share_discovery(discovery)
-                console.print(f"[green]  Discovery shared: {discovery_content[:50]}...[/green]")
+            self.state.discoveries.append(Discovery(task.role.value, discovery_type, discovery_content))
+            console.print(f"  Discovery shared: {discovery_content[:50]}...", style="green", markup=False)
 
     async def _execute_module(
         self,
@@ -461,7 +508,7 @@ class ParallelCollaborator:
         max_lock_retries = 10
         lock_acquired = False
         for _ in range(max_lock_retries):
-            if await self._acquire_lock(task, module):
+            if self.state.acquire(module.name, task.role.value):
                 lock_acquired = True
                 break
             if monitor:
@@ -472,7 +519,7 @@ class ParallelCollaborator:
             task.status = TaskStatus.FAILED
             self._update_todo_item(module.name, task.status)
             task.issues.append(f"无法获取文件锁: {module.name}")
-            console.print(f"[red]Could not acquire lock for {module.name}[/red]")
+            console.print(f"Could not acquire lock for {module.name}", style="red", markup=False)
             return
 
         try:
@@ -480,15 +527,14 @@ class ParallelCollaborator:
             self._update_todo_item(module.name, task.status)
             if monitor:
                 monitor.update_task(module.name, "Starting...")
-            console.print(f"[cyan]╭─ {module.name} ({task.role.value}) ─{'─' * (30 - len(module.name))}[/cyan]")
+            console.print(
+                f"[cyan]╭─ {escape(module.name)} ({escape(task.role.value)}) ─{'─' * max(0, 30 - len(module.name))}[/cyan]"
+            )
             
             interface_info = self._build_interface_info(module)
             
-            # Build shared context info
-            shared_ctx_info = ""
-            if self.state:
-                shared_ctx_info = self.state.shared_context.get_relevant_context(task.role.value, f"Implement {module.name}")
-            
+            shared_ctx_info = self.state.get_relevant_context()
+
             tech_stack_instruction = ""
             if self.architecture and self.architecture.tech_stack:
                 tech_stack_instruction = f"统一技术栈/风格要求: {self.architecture.tech_stack}\n请严格遵守此要求。"
@@ -557,7 +603,6 @@ class ParallelCollaborator:
             
             for i in range(max_iterations):
                 step_msg = f"Step {i+1}/{max_iterations}"
-                console.print(f"[dim]│[/dim] {step_msg}...", end="\r")
                 if monitor:
                     monitor.update_task(module.name, step_msg)
                 
@@ -571,70 +616,65 @@ class ParallelCollaborator:
                 )
                 messages.append(response)
                 
-                if response.content and response.content.startswith("Error:"):
-                    console.print(f"[red]│ {response.content}[/red]")
-                
-                if not response.tool_calls:
-                    if "[REQUEST_HELP" in response.content:
-                        console.print(f"[magenta]│ 请求帮助...[/magenta]")
-                        if monitor:
-                            monitor.update_task(module.name, "Requesting Help")
-                        help_result = await self._handle_help_request(task, response.content, context)
-                        if help_result:
-                            messages.append(Message(role=Role.USER, content=f"帮助结果: {help_result}"))
-                            continue
-                    
-                    if "[DISCOVERY" in response.content:
-                         await self._handle_discovery(task, response.content, context)
+                content = response.content or ""
+                if not response.tool_calls and content.startswith("Error:"):
+                    task.status = TaskStatus.FAILED
+                    task.issues.append(content)
+                    self._update_todo_item(module.name, task.status)
+                    console.print(f"│ {module.name}: {content}", style="red", markup=False)
+                    console.print(f"[cyan]╰─ [red]✗[/red] {escape(module.name)} 失败 (API 错误)[/cyan]")
+                    if monitor:
+                        monitor.update_task(module.name, "Failed: API Error")
+                    return
 
-                    task.code_output = response.content
+                if not response.tool_calls and not content.strip() and tool_calls_count == 0:
+                    task.status = TaskStatus.FAILED
+                    task.issues.append("模型返回空响应且未调用工具")
+                    self._update_todo_item(module.name, task.status)
+                    console.print(f"[cyan]╰─ [red]✗[/red] {escape(module.name)} 失败 (空响应)[/cyan]")
+                    if monitor:
+                        monitor.update_task(module.name, "Failed: Empty Response")
+                    return
+
+                if not response.tool_calls and "[REQUEST_HELP" in content:
+                    console.print("[magenta]│ 请求帮助...[/magenta]")
+                    if monitor:
+                        monitor.update_task(module.name, "Requesting Help")
+                    help_result = await self._handle_help_request(task, content, context)
+                    if help_result:
+                        messages.append(Message(role=Role.USER, content=f"帮助结果: {help_result}"))
+                        continue
+
+                if "[DISCOVERY" in content:
+                    self._handle_discovery(task, content)
+
+                if not response.tool_calls:
+                    task.code_output = content
                     task.status = TaskStatus.COMPLETED
                     task.result = f"{module.name} 实现完成"
                     self._update_todo_item(module.name, task.status)
-                    console.print(f"[cyan]╰─ [green]✓[/green] {module.name} 完成 ({tool_calls_count} 次工具调用)[/cyan]")
+                    console.print(f"[cyan]╰─ [green]✓[/green] {escape(module.name)} 完成 ({tool_calls_count} 次工具调用)[/cyan]")
                     if monitor:
                         monitor.update_task(module.name, "Completed")
                     return
                 
-                # Check for discovery even with tool calls
-                if "[DISCOVERY" in response.content:
-                     await self._handle_discovery(task, response.content, context)
-
                 for tool_call in response.tool_calls:
                     tool_calls_count += 1
-                    tool = self.tool_registry.get(tool_call.name)
-                    if tool:
-                        console.print(f"[dim]│ {tool_call.name}...[/dim]")
-                        if monitor:
-                            monitor.update_task(module.name, f"Tool: {tool_call.name}")
-                        try:
-                            result = await tool.execute(tool_call.arguments, self.working_dir)
-                            status = "[green]✓[/green]" if result.success else "[red]✗[/red]"
-                            console.print(f"[dim]│ {tool_call.name} {status}[/dim]")
-                            tool_content = result.output if result.success else result.error
-                            if len(tool_content) > 8000:
-                                tool_content = tool_content[:8000] + "\n... [内容已截断]"
-                            messages.append(Message(
-                                role=Role.TOOL,
-                                content=tool_content,
-                                tool_call_id=tool_call.id,
-                            ))
-                        except Exception as e:
-                            console.print(f"[dim]│ {tool_call.name} [red]✗[/red] {e}[/dim]")
-                            messages.append(Message(
-                                role=Role.TOOL,
-                                content=f"工具执行错误: {e}",
-                                tool_call_id=tool_call.id,
-                            ))
-            
+                    if monitor:
+                        monitor.update_task(module.name, f"Tool: {tool_call.name}")
+                    result = await self.tool_registry.execute(
+                        tool_call, self.working_dir, role=agent.role.value
+                    )
+                    messages.append(result.to_message(tool_call.id))
+
             task.status = TaskStatus.FAILED
             self._update_todo_item(module.name, task.status)
             task.issues.append("达到最大迭代次数")
-            console.print(f"[cyan]╰─ [red]✗[/red] {module.name} 失败 (达到最大迭代次数)[/cyan]")
+            console.print(f"[cyan]╰─ [red]✗[/red] {escape(module.name)} 失败 (达到最大迭代次数)[/cyan]")
             if monitor:
                 monitor.update_task(module.name, "Failed (Max Steps)")
         finally:
-            self._release_lock(task, module)
+            self.state.release(module.name, task.role.value)
     
     async def _repair_module(
         self,
@@ -644,13 +684,15 @@ class ParallelCollaborator:
         context: str,
     ):
         """Repair a failed module using Opus with reflection."""
-        opus = self.agents.get(ModelRole.OPUS)
-        if not opus:
-            opus = self.agents.get(ModelRole.PRO)
+        opus = self._pick_agent(
+            (ModelRole.OPUS, ModelRole.SONNET, ModelRole.PRO, ModelRole.FAST, ModelRole.CHAT)
+        )
         if not opus:
             return
         
-        console.print(f"[yellow]╭─ 修复 {module.name} (Reflective Repair) ─{'─' * (30 - len(module.name))}[/yellow]")
+        console.print(
+            f"[yellow]╭─ 修复 {escape(module.name)} (Reflective Repair) ─{'─' * max(0, 30 - len(module.name))}[/yellow]"
+        )
         
         # Step 1: Analyze Failure
         analysis_prompt = f"""分析 {module.name} 模块失败的原因。
@@ -673,7 +715,10 @@ class ParallelCollaborator:
         ]
         
         analysis = await self._call_agent(opus, messages, use_live_stream=False)
-        console.print(f"[dim]分析: {analysis[:200]}...[/dim]")
+        if analysis.startswith("Error:"):
+            console.print(f"[yellow]╰─ [red]✗[/red] {escape(module.name)} 修复失败: {escape(analysis)}[/yellow]")
+            return
+        console.print(f"分析: {analysis[:200]}...", style="dim", markup=False)
         
         messages.append(Message(role=Role.ASSISTANT, content=analysis))
         
@@ -693,44 +738,29 @@ class ParallelCollaborator:
         
         max_iterations = 15
         for i in range(max_iterations):
-            console.print(f"[dim]│ 修复执行 ({i+1}/{max_iterations})...[/dim]", end="\r")
+            console.print(f"[dim]│ 修复执行 ({i+1}/{max_iterations})...[/dim]")
             response = await self._call_agent_with_tools(opus, messages, tools)
             messages.append(response)
             
-            if response.content and response.content.startswith("Error:"):
-                console.print(f"[red]│ {response.content}[/red]")
+            if response.content and response.content.startswith("Error:") and not response.tool_calls:
+                console.print(f"│ {response.content}", style="red", markup=False)
+                break
             
             if not response.tool_calls:
                 task.code_output = response.content
                 task.status = TaskStatus.COMPLETED
                 task.result = f"{module.name} 修复成功"
-                console.print(f"[yellow]╰─ [green]✓[/green] {module.name} 修复成功[/yellow]")
+                self._update_todo_item(module.name, task.status)
+                console.print(f"[yellow]╰─ [green]✓[/green] {escape(module.name)} 修复成功[/yellow]")
                 return
             
             for tool_call in response.tool_calls:
-                tool = self.tool_registry.get(tool_call.name)
-                if tool:
-                    ui.print_tool_start(tool_call.name, tool_call.arguments)
-                    try:
-                        result = await tool.execute(tool_call.arguments, self.working_dir)
-                        ui.print_tool_output(result.output if result.success else str(result.error), result.success)
-                        tool_content = result.output if result.success else result.error
-                        if len(tool_content) > 8000:
-                            tool_content = tool_content[:8000] + "\n... [内容已截断]"
-                        messages.append(Message(
-                            role=Role.TOOL,
-                            content=tool_content,
-                            tool_call_id=tool_call.id,
-                        ))
-                    except Exception as e:
-                        ui.print_tool_output(f"错误: {e}", False)
-                        messages.append(Message(
-                            role=Role.TOOL,
-                            content=f"错误: {e}",
-                            tool_call_id=tool_call.id,
-                        ))
-        
-        console.print(f"[yellow]╰─ [red]✗[/red] {module.name} 修复失败[/yellow]")
+                result = await self.tool_registry.execute(
+                    tool_call, self.working_dir, role=opus.role.value
+                )
+                messages.append(result.to_message(tool_call.id))
+
+        console.print(f"[yellow]╰─ [red]✗[/red] {escape(module.name)} 修复失败[/yellow]")
     
     async def _handle_help_request(
         self,
@@ -787,9 +817,9 @@ class ParallelCollaborator:
         context: str,
     ) -> str:
         """Opus integrates all modules."""
-        opus = self.agents.get(ModelRole.OPUS)
-        if not opus:
-            opus = list(self.agents.values())[0] if self.agents else None
+        opus = self._pick_agent(
+            (ModelRole.OPUS, ModelRole.SONNET, ModelRole.PRO, ModelRole.FAST, ModelRole.CHAT)
+        )
         
         if not opus:
             return "没有可用的整合模型"
@@ -807,7 +837,7 @@ class ParallelCollaborator:
             for module in failed_modules:
                 task = self._find_task_by_module_name(module.name)
                 if task:
-                    console.print(f"[cyan]重新实现 {module.name}...[/cyan]")
+                    console.print(f"重新实现 {module.name}...", style="cyan", markup=False)
                     await self._repair_module(task, module, user_request, context)
         
         module_outputs = []
@@ -830,7 +860,12 @@ class ParallelCollaborator:
             tech_stack_instruction = f"\n统一风格/技术栈: {self.architecture.tech_stack}"
 
         if self.domain == "content":
-             prompt = f"""整合所有章节，生成完整的内容文档。
+            chapter_files = (
+                ", ".join(f"{m.name}.md" for m in self.architecture.modules)
+                if self.architecture and self.architecture.modules
+                else "*.md"
+            )
+            prompt = f"""整合所有章节，生成完整的内容文档。
         
 用户需求: {user_request}
 {tech_stack_instruction}
@@ -839,7 +874,7 @@ class ParallelCollaborator:
 {''.join(module_outputs)}
 
 要求:
-1. 读取所有章节文件 ({module.name}.md)
+1. 读取所有章节文件 ({chapter_files})
 2. 将它们合并为一个完整的文档 (如 final_content.md)
 3. 添加必要的过渡、目录和引言
 4. 确保格式统一
@@ -856,7 +891,7 @@ class ParallelCollaborator:
 {''.join(module_outputs)}
 
 接口定义:
-{json.dumps(self.architecture.interfaces if self.architecture else {}, indent=2)}
+{json.dumps(self.architecture.interfaces if self.architecture else {}, indent=2, ensure_ascii=False)}
 
 要求:
 1. 检查各模块是否已创建文件（使用 list_directory 和 read_file）
@@ -876,50 +911,38 @@ class ParallelCollaborator:
         tools = self.tool_registry.get_all_definitions()
         
         stream_buffer: list[str] = []
-        text_widget = Text("")
+        integration_failed = ""
         
         try:
             max_iterations = 30
             for i in range(max_iterations):
-                console.print(f"[dim]  整合: 等待模型响应 ({i+1}/{max_iterations})...[/dim]", end="\r")
+                console.print(f"[dim]  整合: 等待模型响应 ({i+1}/{max_iterations})...[/dim]")
                 response = await self._call_agent_with_tools(opus, messages, tools)
                 messages.append(response)
                 
                 if response.content and response.content.startswith("Error:"):
-                    console.print(f"[red]  整合: {response.content}[/red]")
-                
-                if response.content:
+                    console.print(f"  整合: {response.content}", style="red", markup=False)
+                    if not response.tool_calls:
+                        integration_failed = response.content
+                        break
+                elif response.content:
                     stream_buffer.append(response.content)
                 
                 if not response.tool_calls:
                     break
                 
                 for tool_call in response.tool_calls:
-                    tool = self.tool_registry.get(tool_call.name)
-                    if tool:
-                        ui.print_tool_start(tool_call.name, tool_call.arguments)
-                        try:
-                            result = await tool.execute(tool_call.arguments, self.working_dir)
-                            ui.print_tool_output(result.output if result.success else str(result.error), result.success)
-                            tool_content = result.output if result.success else result.error
-                            if len(tool_content) > 8000:
-                                tool_content = tool_content[:8000] + "\n... [内容已截断]"
-                            messages.append(Message(
-                                role=Role.TOOL,
-                                content=tool_content,
-                                tool_call_id=tool_call.id,
-                            ))
-                        except Exception as e:
-                            ui.print_tool_output(f"错误: {e}", False)
-                            messages.append(Message(
-                                role=Role.TOOL,
-                                content=f"错误: {e}",
-                                tool_call_id=tool_call.id,
-                            ))
+                    result = await self.tool_registry.execute(
+                        tool_call, self.working_dir, role=opus.role.value
+                    )
+                    messages.append(result.to_message(tool_call.id))
         except Exception as e:
-            console.print(f"[red]整合过程出错: {e}[/red]")
+            console.print(f"整合过程出错: {e}", style="red", markup=False)
+            integration_failed = f"Error: {e}"
         
         final_content = "".join(stream_buffer)
+        if integration_failed and not final_content.strip():
+            return integration_failed
         
         summary_prompt = f"""基于以下整合过程，生成简洁的完成报告。
 
@@ -935,7 +958,11 @@ class ParallelCollaborator:
             Message(role=Role.USER, content=summary_prompt)
         ]
         
-        summary = await self._call_agent(opus, messages)
+        summary = await self._call_agent(
+            opus, messages, use_live_stream=False, task_name="完成报告"
+        )
+        if summary.startswith("Error:"):
+            return final_content or summary
         return summary
     
     def _build_interface_info(self, module: ModuleSpec) -> str:
@@ -990,14 +1017,13 @@ class ParallelCollaborator:
                     response = await agent.client.chat_stream(
                         messages=messages,
                         tools=[],
-                        max_tokens=4096,
-                        temperature=0.0,
+                        max_tokens=agent.max_tokens or self.max_tokens,
+                        temperature=self.temperature,
                         on_content=lambda c: session.update_content(c),
                         on_thinking=lambda t: session.update_thinking(t),
                     )
                 return response.content or ""
             else:
-                # Use stream even without UI to handle timeouts better and show activity
                 content_buffer = []
                 last_log_time = 0
                 
@@ -1007,21 +1033,21 @@ class ParallelCollaborator:
                     import time
                     current_time = time.time()
                     if current_time - last_log_time > 5 and task_name:
-                        console.print(f"[dim]  {task_name}: generating... ({len(''.join(content_buffer))} chars)[/dim]", end="\r")
+                        console.print(f"  {task_name}: generating... ({len(''.join(content_buffer))} chars)", style="dim", markup=False, end="\r")
                         last_log_time = current_time
 
                 response = await asyncio.wait_for(
                     agent.client.chat_stream(
                         messages=messages,
                         tools=[],
-                        max_tokens=4096,
-                        temperature=0.0,
+                        max_tokens=agent.max_tokens or self.max_tokens,
+                        temperature=self.temperature,
                         on_content=on_content,
                     ),
                     timeout=timeout
                 )
                 if task_name:
-                    console.print(f"[dim]  {task_name}: completed ({len(response.content or '')} chars)[/dim]")
+                    console.print(f"  {task_name}: completed ({len(response.content or '')} chars)", style="dim", markup=False)
                 return response.content or ""
         except asyncio.TimeoutError:
             return f"Error: API调用超时 ({timeout}秒)"
@@ -1043,7 +1069,6 @@ class ParallelCollaborator:
         
         try:
             if use_live_stream:
-                # ... (live stream logic) ...
                 with ui.create_live_session() as session:
                     def on_tool_update(name, args):
                         session.update_tool(name, args)
@@ -1051,8 +1076,8 @@ class ParallelCollaborator:
                     response = await agent.client.chat_stream(
                         messages=messages,
                         tools=tools,
-                        max_tokens=4096,
-                        temperature=0.0,
+                        max_tokens=agent.max_tokens or self.max_tokens,
+                        temperature=self.temperature,
                         on_content=lambda c: session.update_content(c),
                         on_thinking=lambda t: session.update_thinking(t),
                         on_tool_update=on_tool_update,
@@ -1062,6 +1087,7 @@ class ParallelCollaborator:
                 # Use stream even without UI to handle timeouts better and show activity
                 content_buffer = []
                 last_log_time = 0
+                last_tool = [""]
                 
                 def on_content(chunk):
                     content_buffer.append(chunk)
@@ -1073,23 +1099,26 @@ class ParallelCollaborator:
                         if monitor:
                             monitor.update_task(task_name, msg)
                         else:
-                            console.print(f"[dim]  {task_name}: {msg}[/dim]", end="\r")
+                            console.print(f"  {task_name}: {msg}", style="dim", markup=False, end="\r")
                         last_log_time = current_time
                 
                 def on_tool_update(name, args):
+                    if name == last_tool[0]:
+                        return
+                    last_tool[0] = name
                     msg = f"Calling tool: {name}"
                     if monitor:
                         monitor.update_task(task_name, msg)
                         monitor.add_log(f"{task_name}: {msg}")
                     elif task_name:
-                        console.print(f"[dim]  {task_name}: {msg}[/dim]")
+                        console.print(f"  {task_name}: {msg}", style="dim", markup=False)
 
                 response = await asyncio.wait_for(
                     agent.client.chat_stream(
                         messages=messages,
                         tools=tools,
-                        max_tokens=4096,
-                        temperature=0.0,
+                        max_tokens=agent.max_tokens or self.max_tokens,
+                        temperature=self.temperature,
                         on_content=on_content,
                         on_tool_update=on_tool_update,
                     ),
@@ -1098,10 +1127,9 @@ class ParallelCollaborator:
                 
                 final_msg = f"Completed ({len(response.content or '')} chars)"
                 if monitor:
-                    monitor.update_task(task_name, "Completed")
                     monitor.add_log(f"{task_name}: {final_msg}")
                 elif task_name:
-                    console.print(f"[dim]  {task_name}: {final_msg}[/dim]")
+                    console.print(f"  {task_name}: {final_msg}", style="dim", markup=False)
                     
                 return response
         except asyncio.TimeoutError:

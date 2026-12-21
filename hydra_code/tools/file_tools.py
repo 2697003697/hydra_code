@@ -2,11 +2,8 @@
 File operation tools.
 """
 
-import os
-import json
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from ..clients.base import ToolDefinition
 from .base import Tool, ToolResult
@@ -58,8 +55,10 @@ class ReadFileTool(Tool):
         if not file_path:
             file_path = arguments.get("path", "")
 
-        offset = arguments.get("offset", 1)
-        limit = arguments.get("limit", 500)
+        raw_offset = arguments.get("offset")
+        offset = max(1, int(raw_offset)) if raw_offset is not None else 1
+        raw_limit = arguments.get("limit")
+        limit = max(1, int(raw_limit)) if raw_limit is not None else 500
 
         resolved = _resolve_safe_path(file_path, working_dir)
         if isinstance(resolved, str):
@@ -80,15 +79,13 @@ class ReadFileTool(Tool):
 
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 for i, line in enumerate(f):
+                    total_lines = i + 1
                     if i < start:
                         continue
                     if i >= end:
-                        total_lines = i + 1 + sum(1 for _ in f)
+                        total_lines += sum(1 for _ in f)
                         break
                     selected_lines.append((i, line))
-                    total_lines = i + 1
-                else:
-                    total_lines = len(selected_lines) + start
 
             has_more = end < total_lines
             has_prev = start > 0
@@ -97,7 +94,10 @@ class ReadFileTool(Tool):
             for i, line in selected_lines:
                 output += f"{i + 1:6d}\t{line}"
 
-            info_parts = [f"第 {start + 1}-{start + len(selected_lines)} 行 / 共 {total_lines} 行"]
+            if selected_lines:
+                info_parts = [f"第 {start + 1}-{start + len(selected_lines)} 行 / 共 {total_lines} 行"]
+            else:
+                info_parts = [f"共 {total_lines} 行（offset={offset} 超出范围）"]
             if has_prev:
                 info_parts.append(f"上一页: offset={max(1, offset - limit)}")
             if has_more:
@@ -114,54 +114,6 @@ class ReadFileTool(Tool):
             )
         except Exception as e:
             return ToolResult(success=False, output="", error=str(e))
-
-
-class DownloadFileTool(Tool):
-    name = "download_file"
-    description = "Generate a download link for a file under the working directory."
-
-    def get_definition(self) -> ToolDefinition:
-        return ToolDefinition(
-            name=self.name,
-            description=self.description,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path of the file to download, relative to working directory.",
-                    },
-                    "file_path": {
-                        "type": "string",
-                        "description": "Absolute or relative file path. If absolute, it must be under working directory.",
-                    },
-                },
-                "required": ["path"],
-            },
-        )
-
-    async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        path_input = arguments.get("path") or arguments.get("file_path") or ""
-        path_input = path_input.strip()
-        if not path_input:
-            return ToolResult(success=False, output="", error="Missing path")
-
-        resolved = _resolve_safe_path(path_input, working_dir)
-        if isinstance(resolved, str):
-            return ToolResult(success=False, output="", error=resolved)
-        target = resolved
-
-        if not target.exists():
-            return ToolResult(success=False, output="", error="File not found")
-
-        if not target.is_file():
-            return ToolResult(success=False, output="", error="Not a file")
-
-        base_dir = Path(working_dir).resolve()
-        rel_path = target.relative_to(base_dir).as_posix()
-        url = f"/api/files/download?path={quote(rel_path)}"
-        payload = json.dumps({"path": rel_path, "url": url}, ensure_ascii=False)
-        return ToolResult(success=True, output=f"DOWNLOAD::{payload}")
 
 
 class WriteFileTool(Tool):
@@ -190,7 +142,6 @@ class WriteFileTool(Tool):
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         file_path = arguments.get("file_path", "")
-        content = arguments.get("content", "")
 
         if not file_path:
             file_path = arguments.get("path", "")
@@ -200,6 +151,20 @@ class WriteFileTool(Tool):
                 success=False,
                 output="",
                 error="No file path provided. Please specify a file path, not a directory.",
+            )
+
+        if "content" not in arguments or arguments["content"] is None:
+            return ToolResult(
+                success=False,
+                output="",
+                error="No content provided. Provide 'content' (use '' to create an empty file).",
+            )
+        content = arguments["content"]
+        if not isinstance(content, str):
+            return ToolResult(
+                success=False,
+                output="",
+                error="content must be a string.",
             )
 
         resolved = _resolve_safe_path(file_path, working_dir)
@@ -271,9 +236,11 @@ class EditFileTool(Tool):
         if not old_content:
             old_content = arguments.get("old_str", "")
 
-        new_content = arguments.get("new_content", "")
-        if not new_content:
-            new_content = arguments.get("new_str", "")
+        new_content = arguments.get("new_content")
+        if new_content is None:
+            new_content = arguments.get("new_str")
+        if new_content is None:
+            new_content = ""
 
         if not old_content:
             return ToolResult(
@@ -388,7 +355,7 @@ class ListDirectoryTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        dir_path = arguments.get("path", ".")
+        dir_path = arguments.get("path") or "."
 
         resolved = _resolve_safe_path(dir_path, working_dir)
         if isinstance(resolved, str):
@@ -444,7 +411,7 @@ class SearchFilesTool(Tool):
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         pattern = arguments.get("pattern", "*")
-        search_path = arguments.get("path", ".")
+        search_path = arguments.get("path") or "."
 
         resolved = _resolve_safe_path(search_path, working_dir)
         if isinstance(resolved, str):
@@ -550,7 +517,9 @@ class CreateDirectoryTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        dir_path = arguments.get("directory_path", "")
+        dir_path = arguments.get("directory_path") or ""
+        if not dir_path:
+            return ToolResult(success=False, output="", error="No directory path provided")
 
         resolved = _resolve_safe_path(dir_path, working_dir)
         if isinstance(resolved, str):
@@ -595,8 +564,10 @@ class MoveFileTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        source = arguments.get("source", "")
-        destination = arguments.get("destination", "")
+        source = arguments.get("source") or ""
+        destination = arguments.get("destination") or ""
+        if not source or not destination:
+            return ToolResult(success=False, output="", error="Both source and destination are required")
 
         src_resolved = _resolve_safe_path(source, working_dir)
         if isinstance(src_resolved, str):
@@ -653,8 +624,10 @@ class CopyFileTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        source = arguments.get("source", "")
-        destination = arguments.get("destination", "")
+        source = arguments.get("source") or ""
+        destination = arguments.get("destination") or ""
+        if not source or not destination:
+            return ToolResult(success=False, output="", error="Both source and destination are required")
 
         src_resolved = _resolve_safe_path(source, working_dir)
         if isinstance(src_resolved, str):

@@ -4,15 +4,12 @@ OpenAI兼容API客户端。
 """
 
 import json
-from typing import Any, AsyncIterator, Callable, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 from openai import AsyncOpenAI, AsyncAzureOpenAI
-from rich.console import Console
 
 from .base import BaseClient, Message, Role, ToolCall, ToolDefinition
-
-console = Console()
 
 
 class OpenAICompatibleClient(BaseClient):
@@ -24,7 +21,6 @@ class OpenAICompatibleClient(BaseClient):
         enable_reasoning: bool = True,
         provider: str = "openai",
     ):
-        self.api_key = api_key
         self.base_url = base_url
         self.model_name = model_name
         self.enable_reasoning = enable_reasoning
@@ -34,7 +30,7 @@ class OpenAICompatibleClient(BaseClient):
              self._client = AsyncAzureOpenAI(
                 api_key=api_key,
                 azure_endpoint=base_url,
-                api_version="2024-05-01-preview", # Default version, maybe should be configurable
+                api_version="2024-05-01-preview",
                 http_client=httpx.AsyncClient(timeout=120.0),
             )
         else:
@@ -62,21 +58,51 @@ class OpenAICompatibleClient(BaseClient):
             return None
         return [tool.to_dict() for tool in tools]
 
+    @staticmethod
+    def _unique_call_id(raw_id: Any, idx: int, seen: set[str]) -> str:
+        """Guarantee non-empty, unique tool call IDs within a single assistant message."""
+        base = str(raw_id).strip() if raw_id else f"call_{idx}"
+        call_id = base
+        suffix = idx
+        while call_id in seen:
+            call_id = f"{base}_{suffix}"
+            suffix += 1
+        seen.add(call_id)
+        return call_id
+
     def _parse_tool_calls(self, tool_calls_data: list[Any]) -> list[ToolCall]:
         result = []
-        for tc in tool_calls_data:
-            args = tc.function.arguments
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    args = {}
+        seen_ids: set[str] = set()
+        for idx, tc in enumerate(tool_calls_data):
+            args, parse_error = self._parse_arguments(tc.function.arguments)
             result.append(ToolCall(
-                id=tc.id,
+                id=self._unique_call_id(tc.id, idx, seen_ids),
                 name=tc.function.name,
                 arguments=args,
+                parse_error=parse_error,
             ))
         return result
+
+    @staticmethod
+    def _parse_arguments(raw: Any) -> tuple[dict[str, Any], Optional[str]]:
+        """Parse tool arguments; return (args, error). A bad payload never executes."""
+        if isinstance(raw, dict):
+            return raw, None
+        text = raw or ""
+        if not isinstance(text, str):
+            text = str(text)
+        if not text.strip():
+            return {}, None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            return {}, (
+                f"工具参数不是合法 JSON 对象（已接收 {len(text)} 字符，"
+                "可能因 max_tokens 不足被截断）"
+            )
+        return parsed, None
 
     async def chat(
         self,
@@ -113,6 +139,9 @@ class OpenAICompatibleClient(BaseClient):
         except Exception as e:
             error_msg = str(e)
             raise Exception(error_msg) from None
+
+        if not response.choices:
+            return Message(role=Role.ASSISTANT, content=None)
 
         choice = response.choices[0]
         content = choice.message.content
@@ -169,18 +198,13 @@ class OpenAICompatibleClient(BaseClient):
         content_parts: list[str] = []
         thinking_parts: list[str] = []
         tool_calls_map: dict[int, dict[str, Any]] = {}
-        finish_reason = None
-        has_tool_calls = False
 
         async for chunk in stream:
             if not chunk.choices:
                 continue
 
             delta = chunk.choices[0].delta
-            
-            if hasattr(chunk.choices[0], 'finish_reason') and chunk.choices[0].finish_reason:
-                finish_reason = chunk.choices[0].finish_reason
-            
+
             if hasattr(delta, 'reasoning_content') and delta.reasoning_content:
                 if on_thinking:
                     on_thinking(delta.reasoning_content)
@@ -192,9 +216,13 @@ class OpenAICompatibleClient(BaseClient):
                 content_parts.append(delta.content)
 
             if delta.tool_calls:
-                has_tool_calls = True
                 for tc in delta.tool_calls:
-                    idx = tc.index
+                    if tc.index is not None:
+                        idx = int(tc.index)
+                    elif tc.id and not any(v["id"] == tc.id for v in tool_calls_map.values()):
+                        idx = len(tool_calls_map)
+                    else:
+                        idx = max(tool_calls_map.keys(), default=0)
                     if idx not in tool_calls_map:
                         tool_calls_map[idx] = {
                             "id": "",
@@ -223,26 +251,18 @@ class OpenAICompatibleClient(BaseClient):
         
         # 从 map 中构建最终的 tool_calls 列表
         if tool_calls_map:
+            seen_ids: set[str] = set()
             for idx in sorted(tool_calls_map.keys()):
                 tc_data = tool_calls_map[idx]
-                try:
-                    args = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
-                except json.JSONDecodeError:
-                    args = {} # 或者保留原始字符串？这里为了兼容性还是转为空字典比较安全
+                args, parse_error = self._parse_arguments(tc_data["arguments"])
                 
                 tool_calls.append(ToolCall(
-                    id=tc_data["id"] or f"call_{idx}",
+                    id=self._unique_call_id(tc_data["id"], idx, seen_ids),
                     name=tc_data["name"],
-                    arguments=args
+                    arguments=args,
+                    parse_error=parse_error,
                 ))
 
-        # 之前的非流式回退逻辑在这里可能不再需要，或者需要保留作为双重保险？
-        # 如果流式解析成功，就不需要回退了。
-        # 但之前的逻辑是只要有 tool_calls 就回退，可能是为了确保 JSON 完整性。
-        # 既然我们现在要流式显示工具参数，那么我们必须依赖流式输出。
-        # 如果流式输出 JSON 不完整，那是模型问题。
-        # 我们暂时注释掉回退逻辑，完全依赖流式解析。
-        
         return Message(
             role=Role.ASSISTANT,
             content=content,

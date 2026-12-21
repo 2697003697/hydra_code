@@ -2,7 +2,7 @@
 Hydra Code - A dynamic multi-model AI coding assistant.
 """
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 from .ui import ui, ClaudeStyleUI
 

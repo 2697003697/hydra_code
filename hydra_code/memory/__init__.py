@@ -4,23 +4,38 @@ Implements sliding window, summarization, and key information extraction.
 """
 
 import re
-import json
 import threading
 from dataclasses import dataclass, field
-from typing import Optional
 from datetime import datetime
 from enum import Enum
 
 import tiktoken
 
 _encoder = None
+_encoder_failed = False
 
 
 def _get_encoder():
-    global _encoder
-    if _encoder is None:
-        _encoder = tiktoken.get_encoding("cl100k_base")
+    """Return the tiktoken encoder, or None if it cannot be loaded (cached)."""
+    global _encoder, _encoder_failed
+    if _encoder is None and not _encoder_failed:
+        try:
+            _encoder = tiktoken.get_encoding("cl100k_base")
+        except Exception:
+            _encoder_failed = True
     return _encoder
+
+
+def count_tokens(text: str) -> int:
+    if not text:
+        return 0
+    encoder = _get_encoder()
+    if encoder is not None:
+        try:
+            return len(encoder.encode(text))
+        except Exception:
+            pass
+    return max(1, len(text) // 2)
 
 
 class MessageType(Enum):
@@ -48,31 +63,25 @@ class MemoryMessage:
             self.token_count = self._estimate_tokens()
     
     def _estimate_tokens(self) -> int:
-        try:
-            return len(_get_encoder().encode(self.content))
-        except Exception:
-            return max(1, len(self.content) // 2)
+        return count_tokens(self.content)
 
 
 @dataclass
 class KeyDecision:
     content: str
     timestamp: str
-    related_files: list[str] = field(default_factory=list)
 
 
 @dataclass
 class ConversationMemory:
     max_messages: int = 30
     max_tokens: int = 8000
-    summary_threshold: int = 10
 
     messages: list[MemoryMessage] = field(default_factory=list)
     summaries: list[str] = field(default_factory=list)
     key_decisions: list[KeyDecision] = field(default_factory=list)
     files_created: list[str] = field(default_factory=list)
     files_modified: list[str] = field(default_factory=list)
-    current_task: str = ""
 
     def __post_init__(self):
         self._lock = threading.Lock()
@@ -99,34 +108,7 @@ class ConversationMemory:
         return msg
     
     def _extract_key_info(self, content: str, role: MessageType):
-        create_patterns = [
-            r'创建[了]?\s*(?:文件|项目|模块)\s*([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)',
-            r'新建[了]?\s*(?:文件|项目|模块)\s*([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)',
-            r'write_file.*?([^\s]+\.(?:py|js|ts|html|css|json))',
-        ]
-        
-        for pattern in create_patterns:
-            matches = re.findall(pattern, content, re.IGNORECASE)
-            for match in matches:
-                if isinstance(match, tuple):
-                    match = match[0]
-                if match and match not in self.files_created:
-                    self.files_created.append(match)
-        
-        modify_patterns = [
-            r'修改[了]?\s*(?:文件|代码|函数)\s*([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)',
-            r'更新[了]?\s*(?:文件|代码)\s*([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)',
-            r'edit_file.*?([^\s]+\.(?:py|js|ts|html|css|json))',
-        ]
-        
-        for pattern in modify_patterns:
-            matches = re.findall(pattern, content, re.IGNORECASE)
-            for match in matches:
-                if isinstance(match, tuple):
-                    match = match[0]
-                if match and match not in self.files_modified:
-                    self.files_modified.append(match)
-        
+        # Only the caller can confirm a successful file operation, not message text.
         if role == MessageType.ASSISTANT:
             decision_patterns = [
                 r'(?:决定|方案|解决|实现)[:：]\s*(.+)',
@@ -148,36 +130,54 @@ class ConversationMemory:
         if len(self.messages) > self.max_messages * 2 or total_tokens > self.max_tokens:
             self._compress_old_messages()
 
+    def _message_groups(self, *, keep_pending=False):
+        """Yield (group, required) newest first, keeping each group in message order."""
+        groups = []
+        pending = set()
+        for msg in self.messages:
+            if msg.role == MessageType.TOOL:
+                if msg.tool_call_id in pending:
+                    groups[-1].append(msg)
+                    pending.remove(msg.tool_call_id)
+                continue
+
+            if pending:  # An intervening message closed an incomplete tool turn.
+                groups.pop()
+                pending.clear()
+            if msg.role == MessageType.ASSISTANT and msg.tool_calls:
+                ids = {c.get("id") if isinstance(c, dict) else c.id for c in msg.tool_calls}
+                if not all(ids) or len(ids) != len(msg.tool_calls):
+                    continue
+                pending = ids
+            groups.append([msg])
+
+        # Compression may run after any individual result, before the turn is complete.
+        if pending:
+            unfinished = groups.pop()
+            if keep_pending:
+                yield unfinished, True
+
+        # Pin the newest user request and complete tool turn even over budget.
+        latest = {MessageType.USER, MessageType.TOOL}
+        for group in reversed(groups):
+            role = group[-1].role
+            required = role in latest or any(m.importance >= 8 for m in group)
+            latest.discard(role)
+            yield group, required
+
     def _compress_old_messages(self):
         keep_recent = max(5, self.max_messages // 2)
+        kept, old_messages = [], []
+        for group, required in self._message_groups(keep_pending=True):
+            if required or len(kept) < keep_recent:
+                kept.extend(reversed(group))
+            else:
+                old_messages.extend(reversed(group))
 
-        old_messages = self.messages[:-keep_recent]
-        recent_messages = self.messages[-keep_recent:]
-
-        summary = self._summarize_messages(old_messages)
-
+        self.messages = kept[::-1]
+        summary = self._summarize_messages(old_messages[::-1])
         if summary:
             self.summaries.append(summary)
-
-        important_old = [m for m in old_messages if m.importance >= 8]
-
-        tool_call_ids = {m.tool_call_id for m in old_messages if m.tool_call_id}
-
-        tool_outputs = [
-            m for m in old_messages
-            if m.role == MessageType.TOOL and m.tool_call_id in tool_call_ids
-        ]
-        for m in tool_outputs:
-            if m not in important_old:
-                important_old.append(m)
-
-        for idx, m in enumerate(self.messages):
-            if m in tool_outputs and idx > 0:
-                parent = self.messages[idx - 1]
-                if parent.role == MessageType.ASSISTANT and parent not in important_old:
-                    important_old.append(parent)
-
-        self.messages = important_old + recent_messages
     
     def _summarize_messages(self, messages: list[MemoryMessage]) -> str:
         if not messages:
@@ -205,19 +205,18 @@ class ConversationMemory:
     def get_context_for_model(self, max_tokens: int = 4000) -> list[dict]:
         result = []
         current_tokens = 0
-        encoder = _get_encoder()
 
         if self.summaries:
             summary_text = f"[历史摘要] {self.summaries[-1]}"
             result.append({"role": "system", "content": summary_text})
-            current_tokens += len(encoder.encode(summary_text))
+            current_tokens += count_tokens(summary_text)
 
         if self.key_decisions:
             decisions_text = "[关键决策]\n" + "\n".join([
                 f"- {d.content[:100]}" for d in self.key_decisions[-3:]
             ])
             result.append({"role": "system", "content": decisions_text})
-            current_tokens += len(encoder.encode(decisions_text))
+            current_tokens += count_tokens(decisions_text)
 
         files_context = []
         if self.files_created:
@@ -228,7 +227,7 @@ class ConversationMemory:
         if files_context:
             text = "[文件操作] " + " | ".join(files_context)
             result.append({"role": "system", "content": text})
-            current_tokens += len(encoder.encode(text))
+            current_tokens += count_tokens(text)
 
         remaining_budget = max_tokens - current_tokens
 
@@ -239,43 +238,16 @@ class ConversationMemory:
             MessageType.SYSTEM: "system",
         }
 
-        indexed = list(enumerate(self.messages))
-        selected: list[tuple[int, dict]] = []
+        selected = []
+        for group, required in self._message_groups():
+            cost = sum(m.token_count for m in group)
+            if required or cost <= remaining_budget:
+                selected.append(group)
+                remaining_budget -= cost
 
-        for idx, msg in reversed(indexed):
-            if msg.token_count <= remaining_budget:
-                selected.append((idx, self._msg_to_dict(msg, role_map)))
-                remaining_budget -= msg.token_count
-            elif msg.importance >= 8:
-                selected.append((idx, self._msg_to_dict(msg, role_map)))
-                remaining_budget -= msg.token_count
-
-        selected.reverse()
-
-        selected_msg_dicts = [d for _, d in selected]
-        selected_indices = {idx for idx, _ in selected}
-        remove_indices = set()
-        for i, (msg_idx, msg_dict) in enumerate(selected):
-            if msg_dict["role"] != "tool":
-                continue
-            # A tool message needs its parent assistant to also be in the selected list.
-            # Check if the immediately preceding message in self.messages is an assistant
-            # AND that assistant is also selected.
-            if msg_idx > 0 and (msg_idx - 1) in selected_indices:
-                prev = self.messages[msg_idx - 1]
-                if prev.role == MessageType.ASSISTANT:
-                    continue
-            # Fallback: check if the previous item in the selected list is an assistant
-            if i > 0 and selected_msg_dicts[i - 1]["role"] == "assistant":
-                continue
-            remove_indices.add(i)
-
-        selected_msg_dicts = [d for i, (_, d) in enumerate(selected) if i not in remove_indices]
-
-        while selected_msg_dicts and selected_msg_dicts[0]["role"] == "tool":
-            selected_msg_dicts.pop(0)
-
-        return result + selected_msg_dicts
+        for group in reversed(selected):
+            result.extend(self._msg_to_dict(msg, role_map) for msg in group)
+        return result
 
     def _msg_to_dict(self, msg: MemoryMessage, role_map: dict) -> dict:
         msg_dict = {
@@ -335,10 +307,3 @@ class ConversationMemory:
             "files_created": len(self.files_created),
             "files_modified": len(self.files_modified),
         }
-
-
-def create_memory(max_messages: int = 30, max_tokens: int = 8000) -> ConversationMemory:
-    return ConversationMemory(
-        max_messages=max_messages,
-        max_tokens=max_tokens,
-    )

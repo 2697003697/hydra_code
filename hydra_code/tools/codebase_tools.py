@@ -38,7 +38,7 @@ class SearchCodebaseTool(Tool):
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         pattern = arguments.get("pattern", "")
-        search_path = arguments.get("path", ".")
+        search_path = arguments.get("path") or "."
 
         if not pattern:
             return ToolResult(success=False, output="", error="No pattern provided")

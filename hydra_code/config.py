@@ -3,7 +3,6 @@ Hydra Code 配置管理。
 支持通过 ~/.hydra-code 配置文件管理 API 密钥和角色映射。
 """
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -109,7 +108,6 @@ class Config:
                     model.provider, 
                     config.max_tokens or model.max_tokens # Role specific max_tokens overrides model default
                 )
-            # If model not found, fallback or return incomplete
             return None, None, None, None, None
 
         return config.api_key, config.base_url, config.model_name, config.provider, config.max_tokens
@@ -152,16 +150,27 @@ def load_config() -> Config:
     if not config_path.exists():
         return Config()
 
-    with open(config_path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except yaml.YAMLError as e:
+        import sys
+        print(f"配置文件解析失败 ({config_path}): {e}，将使用默认配置。", file=sys.stderr)
+        return Config()
 
     return parse_config(data)
 
 
 def parse_config(data: dict) -> Config:
+    if not isinstance(data, dict):
+        return Config()
+
     models = {}
-    if "models" in data:
-        for name, model_data in data["models"].items():
+    raw_models = data.get("models")
+    if isinstance(raw_models, dict):
+        for name, model_data in raw_models.items():
+            if not isinstance(model_data, dict):
+                continue
             models[name] = ModelProfile(
                 name=name,
                 provider=model_data.get("provider", "openai"),
@@ -173,16 +182,16 @@ def parse_config(data: dict) -> Config:
             )
 
     role_configs = {}
-    
-    if "roles" in data:
-        for role_name, role_data in data["roles"].items():
+    raw_roles = data.get("roles")
+    if isinstance(raw_roles, dict):
+        for role_name, role_data in raw_roles.items():
             if isinstance(role_data, str):
                 # Format: role: model_name
                 role_configs[role_name.lower()] = RoleConfig(
                     role=role_name.lower(),
                     use_model=role_data
                 )
-            else:
+            elif isinstance(role_data, dict):
                 # Format: role: { ... }
                 role_configs[role_name.lower()] = RoleConfig(
                     role=role_name.lower(),

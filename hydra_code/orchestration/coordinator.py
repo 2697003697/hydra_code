@@ -1,45 +1,24 @@
-"""
-Dynamic collaboration coordinator with structured planning.
-Implements a workflow: Quick Routing → Planning → Parallel Execution → Validation → Summary.
-"""
+"""Route requests to a single model or a leader, or run parallel collaboration."""
 
-import asyncio
+import json
 import re
 import time
-import json
-from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
+from typing import Optional
 
-from rich.console import Console
-from rich.live import Live
-from rich.text import Text
-from rich.panel import Panel
-from rich.columns import Columns
+from rich.markup import escape
 
-from .roles import ModelRole, get_role_definition, get_role_by_name
-from .communication import Discovery
-from .state import CollaborationState, SharedContext
+from .roles import ModelRole
 from .parallel import ParallelCollaborator
-from .sequential import SequentialCollaborator
 from .leader import LeaderCollaborator
-from ..clients import Message, Role, ToolDefinition, create_client
+from ..clients import BaseClient, Message, Role, ToolCall, ToolDefinition, create_client
+from ..codebase import WorkHistory, get_smart_context
 from ..config import Config
 from ..tools import ToolRegistry, get_default_tools
 from .. import stats
-from ..ui import ui
-
-console = Console()
-
-
-class WorkflowPhase(Enum):
-    QUICK_ROUTING = "quick_routing"
-    PLANNING = "planning"
-    EXECUTING = "executing"
-    COLLABORATING = "collaborating"
-    VALIDATING = "validating"
-    SUMMARIZING = "summarizing"
-    COMPLETED = "completed"
+from ..ui import console, ui
 
 
 class TaskComplexity(Enum):
@@ -49,52 +28,10 @@ class TaskComplexity(Enum):
 
 
 @dataclass
-class TaskStep:
-    id: int
-    description: str
-    status: str = "pending"
-    result: str = ""
-    issues: list[str] = field(default_factory=list)
-
-
-@dataclass
-class ExecutionPlan:
-    steps: list[TaskStep]
-    current_step: int = 0
-    
-    def get_current_step(self) -> Optional[TaskStep]:
-        if self.current_step < len(self.steps):
-            return self.steps[self.current_step]
-        return None
-    
-    def advance(self):
-        self.current_step += 1
-    
-    def is_complete(self) -> bool:
-        return self.current_step >= len(self.steps)
-    
-    def get_progress(self) -> float:
-        if not self.steps:
-            return 0.0
-        completed = sum(1 for s in self.steps if s.status == "completed")
-        return completed / len(self.steps) * 100
-    
-    def mark_current_step_completed(self, result: str = "", issues: list[str] = None):
-        step = self.get_current_step()
-        if step:
-            step.status = "completed"
-            step.result = result
-            if issues:
-                step.issues = issues
-            self.advance()
-
-
-@dataclass
 class ModelAgent:
     role: ModelRole
     model_name: str
-    client: Any
-    is_busy: bool = False
+    client: BaseClient
     max_tokens: Optional[int] = None
 
 
@@ -122,192 +59,6 @@ ROUTING_PROMPT = """你是 Fast 模型，负责判断用户请求的复杂度和
 """
 
 
-PLANNING_PROMPT = """你是 Pro 模型，负责制定高层次的任务计划。
-
-## 用户请求
-{user_request}
-
-## 项目上下文
-{context}
-
-请制定高层次的任务计划。每个步骤应该是一个有意义的任务单元，而不是具体的文件操作。
-
-例如：
-- "修复认证模块的token验证问题" ✓
-- "更新路由中间件配置" ✓
-- "添加错误处理机制" ✓
-- "读取文件" ✗ (太具体)
-- "写入代码" ✗ (太具体)
-
-输出 JSON 数组格式：
-```json
-[
-  {{"step": 1, "description": "修复认证模块的token验证问题"}},
-  {{"step": 2, "description": "更新路由中间件配置"}},
-  ...
-]
-```
-
-注意：
-1. 每个步骤应该是一个完整的、有意义的任务
-2. 步骤之间有逻辑依赖关系
-3. 不要太细碎，每个步骤可以包含多个文件操作
-"""
-
-
-COLLABORATION_PROMPT = """你们是 Pro 和 Sonnet 模型，需要合作完成以下任务。
-
-## 任务描述
-{task_description}
-
-## 项目上下文
-{context}
-
-## 已完成的工作
-{completed_work}
-
-## 遇到的问题
-{issues}
-
-请合作完成这个任务：
-
-1. Sonnet 先分析问题，确定需要修改哪些文件
-2. Pro 根据分析结果编写代码
-3. Sonnet 验证代码是否正确
-
-输出 JSON 格式：
-{{
-  "analysis": "问题分析",
-  "files_to_modify": ["文件1", "文件2"],
-  "changes": [
-    {{"file": "文件路径", "action": "create/edit", "content": "完整内容或修改描述"}}
-  ],
-  "validation": "验证结果",
-  "success": true/false,
-  "issues": ["问题1", "问题2"],
-  "next_actions": ["下一步建议"]
-}}
-"""
-
-
-OPUS_HELP_PROMPT = """你是 Opus 模型，拥有最强的能力，需要帮助解决 Pro 和 Sonnet 无法解决的问题。
-
-## 当前任务
-{task_description}
-
-## Pro 和 Sonnet 的工作
-{work_done}
-
-## 他们遇到的问题
-{issues}
-
-## 项目上下文
-{context}
-
-请按以下步骤处理：
-
-### 第一步：问题诊断
-明确指出问题的根本原因，不要模糊描述。
-
-### 第二步：解决方案
-给出具体的、可执行的解决方案。
-
-### 第三步：执行修改
-提供需要修改的文件内容。
-
-输出 JSON 格式：
-{{
-  "problem_diagnosis": {{
-    "root_cause": "问题的根本原因",
-    "affected_files": ["受影响的文件列表"],
-    "error_type": "错误类型（如：语法错误、逻辑错误、配置错误等）"
-  }},
-  "solution": {{
-    "description": "解决方案描述",
-    "steps": ["步骤1", "步骤2", "步骤3"]
-  }},
-  "changes": [
-    {{"file": "文件路径", "action": "create/edit", "content": "完整内容"}}
-  ],
-  "success": true/false,
-  "message": "给用户的说明信息"
-}}
-"""
-
-
-FINAL_VALIDATION_PROMPT = """你是 Opus 模型，负责最终验证整体工作成果。
-
-## 用户原始请求
-{user_request}
-
-## 任务计划
-{plan}
-
-## 完成的工作
-{completed_work}
-
-## 项目上下文
-{context}
-
-请按以下步骤验证：
-
-### 第一步：功能验证
-检查所有功能是否按要求实现。
-
-### 第二步：代码质量验证
-检查代码是否有语法错误、逻辑错误。
-
-### 第三步：运行验证
-检查代码是否可以正常运行。
-
-如果发现问题，必须明确指出：
-1. 具体哪个文件有问题
-2. 问题是什么
-3. 如何修复
-
-输出 JSON 格式：
-{{
-  "validation_result": {{
-    "all_tasks_completed": true/false,
-    "code_quality_ok": true/false,
-    "can_run": true/false
-  }},
-  "issues": [
-    {{
-      "file": "文件路径",
-      "problem": "具体问题描述",
-      "solution": "修复方案",
-      "severity": "critical/warning/info"
-    }}
-  ],
-  "completed": true/false,
-  "need_restart": true/false,
-  "restart_from_step": 1,
-  "message": "给用户的验证结果说明"
-}}
-"""
-
-
-SUMMARY_PROMPT = """你是 Pro 模型，负责生成最终报告。
-
-## 用户原始请求
-{user_request}
-
-## 任务计划
-{plan}
-
-## 完成的工作
-{completed_work}
-
-请生成一份清晰的中文报告，包括：
-1. 任务概述
-2. 完成的工作
-3. 创建/修改的文件列表
-4. 使用说明（如有）
-5. 注意事项（如有）
-"""
-
-
 @dataclass
 class RoutingResult:
     complexity: TaskComplexity
@@ -317,47 +68,81 @@ class RoutingResult:
 
 
 def _extract_json(text: str) -> Optional[str]:
-    m = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', text)
-    if m:
-        return m.group(1)
+    if not text:
+        return None
+    tagged_blocks: list[str] = []
+    plain_blocks: list[str] = []
+    for m in re.finditer(r'```(json)?\s*([\s\S]*?)\s*```', text, re.IGNORECASE):
+        candidate = m.group(2).strip()
+        if m.group(1):
+            tagged_blocks.append(candidate)
+        else:
+            plain_blocks.append(candidate)
+    for candidate in tagged_blocks + plain_blocks:
+        if not candidate:
+            continue
+        try:
+            if isinstance(json.loads(candidate), dict):
+                return candidate
+        except json.JSONDecodeError:
+            continue
+
+    in_string = False
+    escape_next = False
     depth = 0
     start = -1
     for i, c in enumerate(text):
-        if c == '{':
+        if in_string:
+            if escape_next:
+                escape_next = False
+            elif c == '\\':
+                escape_next = True
+            elif c == '"':
+                in_string = False
+            continue
+        if depth > 0 and c == '"':
+            in_string = True
+        elif c == '{':
             if depth == 0:
                 start = i
             depth += 1
-        elif c == '}':
+        elif c == '}' and depth > 0:
             depth -= 1
             if depth == 0 and start >= 0:
-                return text[start:i+1]
+                candidate = text[start:i + 1]
+                try:
+                    if isinstance(json.loads(candidate), dict):
+                        return candidate
+                except json.JSONDecodeError:
+                    pass
+                start = -1
     return None
 
 
 class DynamicCoordinator:
-    def __init__(self, config: Config, working_dir: str, work_history: Any = None):
+    def __init__(self, config: Config, working_dir: str, work_history: Optional[WorkHistory] = None):
         self.config = config
         self.working_dir = working_dir
-        self.work_history = work_history
         self.agents: dict[ModelRole, ModelAgent] = {}
-        self.state: Optional[CollaborationState] = None
-        self.plan: Optional[ExecutionPlan] = None
-        self.phase = WorkflowPhase.QUICK_ROUTING
-        self.tool_registry = ToolRegistry()
-        self.start_time: float = 0
-        self.max_time_seconds: int = 600
-        self.step_results: dict[int, str] = {}
-        self.all_issues: list[str] = []
-        self._workspace_context: str = ""
-        self._smart_context = None
-        self.force_mode: Optional[str] = None
-        
-        self._setup_tools()
-        self._setup_agents()
-    
-    def _setup_tools(self):
+        self.tool_registry = ToolRegistry(auto_approve=config.auto_approve)
         for tool in get_default_tools():
             self.tool_registry.register(tool)
+        self._setup_agents()
+        self.reset_context(work_history)
+
+    def reset_context(self, work_history: Optional[WorkHistory]):
+        self.work_history = work_history
+        self.start_time = 0
+        self._workspace_context = ""
+        self._smart_context = None
+        self.phase = "idle"
+        self.last_result_displayed = False
+        self._last_streamed = False
+
+    def reload_agents(self):
+        """Rebuild model clients from the current config, keeping session state."""
+        self.agents.clear()
+        self._setup_agents()
     
     def _setup_agents(self):
         for role in ModelRole:
@@ -401,12 +186,14 @@ class DynamicCoordinator:
 
             if json_match:
                 result = json.loads(json_match)
-                complexity_str = result.get("complexity", "simple")
-                domain = result.get("domain", "coding")
-                intent = result.get("intent", "new")
-                reason = result.get("reason", "")
+                if not isinstance(result, dict):
+                    raise ValueError("routing result is not an object")
+                complexity_str = str(result.get("complexity") or "simple").strip().lower()
+                domain = str(result.get("domain") or "coding").strip().lower()
+                intent = str(result.get("intent") or "new").strip().lower()
+                reason = str(result.get("reason") or "")
                 
-                console.print(f"[dim]路由分析: {complexity_str} / {domain} / {intent} - {reason}[/dim]")
+                console.print(f"[dim]路由分析: {escape(complexity_str)} / {escape(domain)} / {escape(intent)} - {escape(reason)}[/dim]")
                 
                 try:
                     complexity = TaskComplexity(complexity_str)
@@ -415,98 +202,57 @@ class DynamicCoordinator:
                     
                 return RoutingResult(complexity, domain, intent, reason)
         except Exception as e:
-            console.print(f"[yellow]路由分析失败: {e}[/yellow]")
+            console.print(f"路由分析失败: {e}", style="yellow", markup=False)
             
         return RoutingResult(TaskComplexity.SIMPLE, "coding", "new", "Analysis failed")
-    
-    def _is_timeout(self) -> bool:
-        if self.start_time == 0:
-            return False
-        return (time.time() - self.start_time) > self.max_time_seconds
-    
-    def set_force_mode(self, mode: Optional[str]):
-        self.force_mode = mode
-        if mode:
-            console.print(f"[cyan]已强制设置为 {mode} 模式[/cyan]")
-        else:
-            console.print(f"[cyan]已取消强制模式[/cyan]")
     
     async def collaborate(
         self,
         user_request: str,
-        on_update: Optional[Callable[[str], None]] = None,
         memory_context: str = "",
+        *,
+        parallel: bool = False,
     ) -> str:
-        """
-        Main entry point for collaboration.
-        """
         stats.reset_stats()
         self.start_time = time.time()
-        self.state = CollaborationState(user_request, self.working_dir)
-        self.step_results = {}
-        self.all_issues = []
-        
+        self.last_result_displayed = False
+        self.phase = "parallel" if parallel else "quick_routing"
+        self.tool_registry.begin_turn()
+
         ui.print_thinking("扫描工作区...")
         await self._scan_workspace()
         ui.clear_thinking()
 
-        # 1. Force Mode Handling
-        if self.force_mode:
-            # Explicit Leader Mode
-            if self.force_mode.startswith("leader"):
-                # Parse optional role: "leader:sonnet" or just "leader"
-                parts = self.force_mode.split(":")
-                leader_role_name = parts[1] if len(parts) > 1 else "opus"
-                
-                # Try to map string to ModelRole, default to Opus
-                try:
-                    # Try direct match first
-                    target_role = ModelRole(leader_role_name)
-                except ValueError:
-                    # Try to find by value or name
-                    target_role = ModelRole.OPUS
-                    for r in ModelRole:
-                        if r.value == leader_role_name:
-                            target_role = r
-                            break
+        shared_context = self._workspace_context
+        if memory_context:
+            shared_context += "\n\n## 对话记忆\n" + memory_context
 
-                ui.print_phase("启动协作", f"强制 Leader 模式 (Leader: {target_role.value})")
-                
-                collaborator = LeaderCollaborator(
-                    agents=self.agents,
-                    tool_registry=self.tool_registry,
-                    working_dir=self.working_dir,
-                    leader_role=target_role
-                )
-                return await collaborator.execute(
-                    user_request, 
-                    self._workspace_context, 
-                    domain="coding", 
-                    intent="unknown", 
-                    complexity="complex"
-                )
+        if parallel:
+            ui.print_phase("启动协作", "强制并行模式 (无 Leader)")
+            collaborator = ParallelCollaborator(
+                agents=self.agents,
+                tool_registry=self.tool_registry,
+                working_dir=self.working_dir,
+                domain="coding",
+                max_tokens=self.config.max_tokens,
+                temperature=self.config.temperature,
+            )
+            result = await collaborator.execute(user_request, shared_context)
+            self._show_stats()
+            return result
 
-            # Explicit Parallel Mode (Legacy)
-            elif self.force_mode == "parallel":
-                ui.print_phase("启动协作", "强制并行模式 (无 Leader)")
-                collaborator = ParallelCollaborator(
-                    agents={r: a.client for r, a in self.agents.items()},
-                    tool_registry=self.tool_registry,
-                    working_dir=self.working_dir,
-                    domain="coding"
-                )
-                return await collaborator.execute(user_request, self._workspace_context)
-
-        # 2. Auto Routing (Standard Path)
         ui.print_phase("分析请求", "正在分析任务复杂度...")
         routing = await self._analyze_request(user_request)
         
         # Simple Path -> Single Model
         if routing.complexity == TaskComplexity.SIMPLE:
+            self.phase = "single"
             ui.print_phase("快速响应", f"检测到简单任务 ({routing.domain})")
-            return await self._quick_response(user_request, memory_context)
+            result = await self._quick_response(user_request, memory_context)
+            self._show_stats()
+            return result
         
-        # Moderate/Complex Path -> Leader Mode
+        self.phase = "leader"
         complexity_desc = "中等" if routing.complexity == TaskComplexity.MODERATE else "复杂"
         ui.print_phase("启动协作", f"检测到{complexity_desc}任务 ({routing.domain})，启动 Leader 协作模式")
         
@@ -518,12 +264,14 @@ class DynamicCoordinator:
             agents=self.agents,
             tool_registry=self.tool_registry,
             working_dir=self.working_dir,
-            leader_role=leader_role
+            leader_role=leader_role,
+            max_tokens=self.config.max_tokens,
+            temperature=self.config.temperature,
         )
         
         result = await collaborator.execute(
             user_request, 
-            self._workspace_context, 
+            shared_context, 
             domain=routing.domain,
             intent=routing.intent,
             complexity=routing.complexity.value
@@ -539,7 +287,7 @@ class DynamicCoordinator:
                 "按角色": ", ".join(f"{k}: {v}次" for k, v in s.calls_by_role.items()),
             })
     
-    def _get_agent_with_fallback(self, preferred_roles: list[ModelRole]) -> Any:
+    def _get_agent_with_fallback(self, preferred_roles: list[ModelRole]) -> Optional[ModelAgent]:
         """Get the first available agent from a list of preferred roles."""
         for role in preferred_roles:
             if role in self.agents:
@@ -547,9 +295,7 @@ class DynamicCoordinator:
         
         # Fallback to any available agent
         if self.agents:
-            fallback = next(iter(self.agents.values()))
-            # console.print(f"[dim]Fallback to {fallback.role.value}[/dim]")
-            return fallback
+            return next(iter(self.agents.values()))
         return None
 
     async def _quick_response(self, question: str, memory_context: str = "") -> str:
@@ -571,7 +317,7 @@ class DynamicCoordinator:
 - search_files: 搜索文件
 - run_command: 执行命令
 - search_code: 搜索代码
-- download_file: 下载工作目录内文件
+- fetch_url: 读取网页内容
 
 当前工作目录: {self.working_dir}
 
@@ -588,54 +334,32 @@ class DynamicCoordinator:
         tools = self.tool_registry.get_all_definitions()
         
         max_iterations = 10
-        for i in range(max_iterations):
+        for _ in range(max_iterations):
             response = await self._call_agent_with_tools(agent, messages, tools)
             messages.append(response)
             
             if not response.tool_calls:
-                return response.content
-            
-            # ui.print_thinking(f"执行工具 ({i+1}/{max_iterations})")
+                final = response.content or ""
+                if self._last_streamed and final and not final.startswith("Error:"):
+                    self.last_result_displayed = True
+                return final
             
             for tool_call in response.tool_calls:
-                tool = self.tool_registry.get(tool_call.name)
-                if not tool:
-                    messages.append(Message(
-                        role=Role.TOOL,
-                        content=f"Unknown tool: {tool_call.name}",
-                        tool_call_id=tool_call.id,
-                    ))
-                    continue
-                
-                ui.print_tool_start(tool_call.name, tool_call.arguments)
-                
-                result = await tool.execute(tool_call.arguments, self.working_dir)
-                
-                ui.print_tool_output(result.output if result.success else str(result.error), result.success)
-                
-                if result.success:
+                result = await self.tool_registry.execute(
+                    tool_call, self.working_dir, role=agent.role.value
+                )
+                if result.success and self.work_history:
+                    args = tool_call.arguments
+                    path = args.get("file_path") or args.get("path", "")
                     if tool_call.name == "write_file":
-                        if self.work_history:
-                            self.work_history.add_file_created(tool_call.arguments.get("file_path", ""))
+                        self.work_history.add_file_created(path)
                     elif tool_call.name == "edit_file":
-                        if self.work_history:
-                            self.work_history.add_file_modified(tool_call.arguments.get("file_path", ""))
-                
-                tool_result_content = result.output if result.success else f"Error: {result.error}"
-                if len(tool_result_content) > 8000:
-                    tool_result_content = tool_result_content[:8000] + "\n... [内容已截断]"
-                messages.append(Message(
-                    role=Role.TOOL,
-                    content=tool_result_content,
-                    tool_call_id=tool_call.id,
-                ))
-        
+                        self.work_history.add_file_modified(path)
+                messages.append(result.to_message(tool_call.id))
+
         return "已达到最大迭代次数"
     
     async def _scan_workspace(self) -> str:
-        from ..codebase import get_smart_context
-        from pathlib import Path
-        
         try:
             self._smart_context = get_smart_context(
                 root_path=Path(self.working_dir),
@@ -644,17 +368,17 @@ class DynamicCoordinator:
             self._workspace_context = self._smart_context.get_lightweight_context()
             return self._workspace_context
         except Exception as e:
-            console.print(f"[yellow]扫描工作区失败: {e}[/yellow]")
-            tool = self.tool_registry.get("list_directory")
-            if tool:
-                result = await tool.execute({"path": "."}, self.working_dir)
-                if result.success:
-                    self._workspace_context = result.output[:2000]
-                    return self._workspace_context
+            console.print(f"扫描工作区失败: {e}", style="yellow", markup=False)
+            result = await self.tool_registry.execute(
+                ToolCall("scan", "list_directory", {"path": "."}), self.working_dir, role="system"
+            )
+            if result.success:
+                self._workspace_context = result.output[:2000]
+                return self._workspace_context
         return ""
     
     def _get_project_context(self) -> str:
-        if hasattr(self, '_smart_context') and self._smart_context:
+        if self._smart_context:
             return self._smart_context.get_full_context(max_size=60000)
         
         context_parts = []
@@ -670,23 +394,30 @@ class DynamicCoordinator:
         
         return "\n".join(context_parts)
     
-    async def _call_agent_with_tools(self, agent: Any, messages: list[Message], tools: list[ToolDefinition] = None) -> Message:
-        client = agent.client if hasattr(agent, 'client') else agent
-        role_name = agent.role.value if hasattr(agent, 'role') else "Assistant"
-        
+    async def _call_agent_with_tools(
+        self, agent: ModelAgent, messages: list[Message], tools: list[ToolDefinition]
+    ) -> Message:
+        stats.record_call(role=agent.role.value)
+        self._last_streamed = False
         try:
             with ui.create_live_session() as session:
-                response = await client.chat_stream(
+                def on_content(c: str):
+                    if c:
+                        self._last_streamed = True
+                    session.update_content(c)
+
+                response = await agent.client.chat_stream(
                     messages=messages,
                     tools=tools,
-                    temperature=0.7,
-                    on_content=lambda c: session.update_content(c),
+                    max_tokens=agent.max_tokens or self.config.max_tokens,
+                    temperature=self.config.temperature,
+                    on_content=on_content,
                     on_thinking=lambda t: session.update_thinking(t),
-                    on_tool_call=lambda t, a: session.update_tool(t, a)
+                    on_tool_update=session.update_tool,
                 )
             return response
         except Exception as e:
-            console.print(f"[red]Agent {role_name} error: {e}[/red]")
+            console.print(f"Agent {agent.role.value} error: {e}", style="red", markup=False)
             return Message(role=Role.ASSISTANT, content=f"Error: {e}")
     
     async def _call_agent(self, agent: ModelAgent, messages: list[Message], max_tokens: int = None) -> str:
@@ -707,22 +438,17 @@ class DynamicCoordinator:
             return response.content or ""
             
         except Exception as e:
-            console.print(f"[red]Agent {agent.role.value} error: {e}[/red]")
+            console.print(f"Agent {agent.role.value} error: {e}", style="red", markup=False)
             return f"Error: {e}"
     
     def get_status(self) -> dict:
         return {
-            "phase": self.phase.value,
+            "phase": self.phase,
             "elapsed_time": time.time() - self.start_time if self.start_time else 0,
-            "plan_progress": self.plan.get_progress() if self.plan else 0,
-            "current_step": self.plan.current_step + 1 if self.plan else 0,
-            "total_steps": len(self.plan.steps) if self.plan else 0,
-            "issues": len(self.all_issues),
             "agents": [
                 {
                     "role": a.role.value,
                     "model": a.model_name,
-                    "busy": a.is_busy,
                 }
                 for a in self.agents.values()
             ],
