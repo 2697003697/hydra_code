@@ -2,6 +2,16 @@
 
 所有重要变更将在此文件中记录。
 
+## [0.9.2] - 2026-12-25
+
+### 安全边界、回滚冲突保护与扫描可靠性加固
+
+- **Parallel 失败防掩盖与并发安全错误传播**：`ParallelCollaborator._call_agent` 与 `_call_agent_with_tools` 改为返回 `(响应, 错误信息)` 二元组，移除共享 `self._last_call_error` 并消除残余 `startswith("Error:")` 判断；修复 `_repair_module` 空响应误标 `COMPLETED`；若实现与修复均失败且整合阶段未实际写盘补救，则将仍未完成模块写入 `last_error` 并返回失败。
+- **`/undo` 外部修改冲突检测**：`CheckpointManager` 在工具成功变更后记录磁盘指纹；`/undo` 预检发现文件在变更后被外部改动时取消回滚且不弹栈，支持 `/undo [n] --force`（或 `-f`）显式强制覆盖。
+- **会话存储原子写入与损坏提示**：`save_session()` 改用同目录临时文件 + `fsync` + `os.replace()` 原子替换；新增 `list_sessions_with_report()` 并在 `/sessions` 中提示被跳过的损坏会话文件。
+- **越界符号链接防护**：`SearchFilesTool`、`SearchCodebaseTool`、`SmartContext.scan` 与 `@目录` 展开跳过指向工作区外的符号链接；`CopyFileTool` 复制目录前拦截包含越界符号链接的源目录。
+- **嵌套 `.gitignore` 与 `git ls-files` 快速扫描**：`GitIgnoreMatcher` 支持 `.git/info/exclude`、子目录嵌套 `.gitignore`、父目录忽略不可救回与行尾转义空格；`SmartContext.scan` 在 Git 仓库中优先使用 `git ls-files -z`（UTF-8 原始字节解析），非 Git 环境回退 `os.walk` 并按 `MAX_WALK_SCANNED_FILES`（5000）早停。
+
 ## [0.9.1] - 2026-12-25
 
 ### Leader 与 Parallel 模型间通信修复与加固

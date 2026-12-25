@@ -4,6 +4,7 @@
 """
 
 import json
+import os
 import re
 import uuid
 from datetime import datetime
@@ -202,7 +203,20 @@ def save_session(session_id: str, data: dict[str, Any], max_sessions: int = MAX_
     payload["updated_at"] = datetime.now().isoformat(timespec="seconds")
 
     target = sessions_dir / f"{safe_id}.json"
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path = sessions_dir / f".{safe_id}.{uuid.uuid4().hex[:8]}.tmp"
+    content = json.dumps(payload, ensure_ascii=False, indent=2)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
     files = sorted(sessions_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     for old_file in files[max_sessions:]:
@@ -213,20 +227,26 @@ def save_session(session_id: str, data: dict[str, Any], max_sessions: int = MAX_
     return target
 
 
-def list_sessions(working_dir: Optional[str] = None, limit: int = 20) -> list[dict[str, Any]]:
-    """列出已保存会话的摘要信息（按更新时间倒序）。"""
+def list_sessions_with_report(
+    working_dir: Optional[str] = None,
+    limit: int = 20,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """列出已保存会话的摘要信息，并同时返回被跳过的损坏文件名列表。"""
     sessions_dir = get_sessions_dir()
     if not sessions_dir.exists():
-        return []
+        return [], []
 
     norm_dir = str(Path(working_dir).resolve()).lower() if working_dir else None
     items: list[dict[str, Any]] = []
+    corrupted: list[str] = []
     for path in sorted(sessions_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            corrupted.append(path.name)
             continue
         if not isinstance(data, dict):
+            corrupted.append(path.name)
             continue
         stored_dir = str(data.get("working_dir") or "")
         if norm_dir and stored_dir:
@@ -235,6 +255,8 @@ def list_sessions(working_dir: Optional[str] = None, limit: int = 20) -> list[di
                     continue
             except OSError:
                 continue
+        if len(items) >= limit:
+            continue
         msgs = data.get("messages") or []
         first_user = next(
             (str(m.get("content") or "") for m in msgs if isinstance(m, dict) and m.get("role") == "user"),
@@ -249,8 +271,12 @@ def list_sessions(working_dir: Optional[str] = None, limit: int = 20) -> list[di
             "preview": first_user.replace("\n", " ")[:50],
             "path": str(path),
         })
-        if len(items) >= limit:
-            break
+    return items, corrupted
+
+
+def list_sessions(working_dir: Optional[str] = None, limit: int = 20) -> list[dict[str, Any]]:
+    """列出已保存会话的摘要信息（按更新时间倒序）。"""
+    items, _ = list_sessions_with_report(working_dir=working_dir, limit=limit)
     return items
 
 

@@ -1,6 +1,6 @@
 [project]
 name = "hydra-code"
-version = "0.9.1"
+version = "0.9.2"
 description = "Hydra Code - A Dynamic Multi-Model AI Coding Assistant"
 readme = "README.md"
 requires-python = ">=3.10"

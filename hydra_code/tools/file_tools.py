@@ -56,6 +56,16 @@ def _match_glob(rel_posix: str, regex: re.Pattern[str]) -> bool:
     return bool(regex.match(rel_posix.replace("\\", "/").strip("/")))
 
 
+def is_within_working_dir(path: Path, base: Path) -> bool:
+    """判断路径解析真实位置后是否仍位于工作目录之内。"""
+    try:
+        resolved = path.resolve()
+        resolved_base = base.resolve()
+        return resolved == resolved_base or resolved_base in resolved.parents
+    except OSError:
+        return False
+
+
 def _resolve_safe_path(file_path: str, working_dir: str) -> Path | str:
     """解析文件路径并校验其位于工作目录之内。
     成功返回规范化后的 Path，越界时返回错误说明。"""
@@ -507,7 +517,10 @@ class SearchFilesTool(Tool):
                 root_path = Path(root)
                 kept_dirs = []
                 for d in dirs:
-                    rel_dir_base = (root_path / d).relative_to(base).as_posix()
+                    dir_path = root_path / d
+                    if dir_path.is_symlink() and not is_within_working_dir(dir_path, base):
+                        continue
+                    rel_dir_base = dir_path.relative_to(base).as_posix()
                     if matcher.is_ignored(rel_dir_base, is_dir=True):
                         continue
                     kept_dirs.append(d)
@@ -515,6 +528,8 @@ class SearchFilesTool(Tool):
 
                 for name in files:
                     file_path = root_path / name
+                    if file_path.is_symlink() and not is_within_working_dir(file_path, base):
+                        continue
                     rel_base = file_path.relative_to(base).as_posix()
                     if matcher.is_ignored(rel_base, is_dir=False):
                         continue
@@ -750,6 +765,17 @@ class CopyFileTool(Tool):
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(str(src_path), str(dst_path))
             else:
+                base = Path(working_dir).resolve()
+                for root, dirs, files in os.walk(src_path, followlinks=False):
+                    root_p = Path(root)
+                    for name in (*dirs, *files):
+                        item = root_p / name
+                        if item.is_symlink() and not is_within_working_dir(item, base):
+                            return ToolResult(
+                                success=False,
+                                output="",
+                                error="Path traversal denied: source directory contains symlink outside working directory",
+                            )
                 shutil.copytree(str(src_path), str(dst_path))
             
             return ToolResult(

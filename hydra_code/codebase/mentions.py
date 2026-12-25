@@ -80,6 +80,12 @@ def expand_at_mentions(
             try:
                 children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
                 for child in children:
+                    if child.is_symlink():
+                        try:
+                            if not child.resolve().is_relative_to(root):
+                                continue
+                        except OSError:
+                            continue
                     child_rel = child.relative_to(root).as_posix()
                     if matcher.is_ignored(child_rel, is_dir=child.is_dir()):
                         continue

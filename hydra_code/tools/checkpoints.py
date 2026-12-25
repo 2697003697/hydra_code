@@ -4,6 +4,7 @@
 """
 
 import difflib
+import hashlib
 import os
 import shutil
 import threading
@@ -39,6 +40,8 @@ class TurnCheckpoint:
     mutated_paths: list[Path] = field(default_factory=list)
     # 若删除了目录，保存目录内文件快照以供恢复
     dir_files: dict[Path, list[FileSnapshot]] = field(default_factory=dict)
+    # 工具成功修改后的磁盘状态，供 /undo 识别外部后续改动
+    after_states: dict[Path, tuple[str, Optional[str]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.timestamp:
@@ -94,6 +97,22 @@ def _extract_target_paths(tool_name: str, args: dict[str, Any], working_dir: str
         seen.add(resolved)
         paths.append(resolved)
     return paths
+
+
+def _capture_disk_state(path: Path) -> tuple[str, Optional[str]]:
+    """采样磁盘路径状态 `(missing/dir/file/unknown, sha256)`，用于冲突检测。"""
+    try:
+        if not path.exists():
+            return ("missing", None)
+        if path.is_dir():
+            return ("dir", None)
+        size = path.stat().st_size
+        if size > MAX_SNAPSHOT_FILE_BYTES:
+            return ("unknown", None)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return ("file", digest)
+    except OSError:
+        return ("unknown", None)
 
 
 def _snapshot_single_file(path: Path) -> FileSnapshot:
@@ -185,6 +204,7 @@ class CheckpointManager:
             for path in paths:
                 if path not in turn.mutated_paths:
                     turn.mutated_paths.append(path)
+                turn.after_states[path] = _capture_disk_state(path)
             if not self._history or self._history[-1] is not turn:
                 self._history.append(turn)
                 if len(self._history) > self.max_checkpoints:
@@ -268,7 +288,7 @@ class CheckpointManager:
             results.append((rel, status, diff_lines))
         return results
 
-    def undo(self, steps: int = 1) -> tuple[bool, list[str]]:
+    def undo(self, steps: int = 1, *, force: bool = False) -> tuple[bool, list[str]]:
         """弹出最近 `steps` 个检查点并按逆序恢复磁盘文件状态。"""
         if steps <= 0:
             return False, ["回滚步数必须为正整数。"]
@@ -277,6 +297,26 @@ class CheckpointManager:
             if not self._history:
                 return False, ["当前没有可回滚的文件变更记录。"]
             actual_steps = min(steps, len(self._history))
+            if not force:
+                targets = list(reversed(self._history[-actual_steps:]))
+                expected_states: dict[Path, tuple[str, Optional[str]]] = {}
+                for turn in targets:
+                    for path in reversed(turn.mutated_paths):
+                        if path in expected_states:
+                            continue
+                        state = turn.after_states.get(path)
+                        if state is not None and state[0] != "unknown":
+                            expected_states[path] = state
+                conflicts = [
+                    path for path, expected in expected_states.items()
+                    if _capture_disk_state(path) != expected
+                ]
+                if conflicts:
+                    logs = ["检测到以下文件在变更后已被外部修改，已取消回滚："]
+                    for p in conflicts:
+                        logs.append(f"  ! {p}")
+                    logs.append("如需强制覆盖，请使用 /undo --force（或 /undo <步数> --force）。")
+                    return False, logs
             popped = [self._history.pop() for _ in range(actual_steps)]
             if self._current_turn in popped:
                 self._current_turn = None

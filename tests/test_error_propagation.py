@@ -327,6 +327,78 @@ class ErrorPropagationTests(IsolatedAsyncioTestCase):
         self.assertIsNone(payload["error"])
         self.assertTrue((self.root / "integrated.txt").exists())
 
+        # Worker 失败且修复（API 失败）也失败，整合零写盘却声称成功时仍应判为失败
+        fast_fail_mask, _ = make_agent(ModelRole.FAST, RuntimeError("worker crashed"))
+        opus_repair_api_fail, _ = make_agent(
+            ModelRole.OPUS,
+            reply(json.dumps(plan)),
+            reply("diagnosis"),
+            RuntimeError("repair api down"),
+            reply("整合已完成，一切正常。"),
+        )
+        code, payload, _ = await self.run_cli_json(
+            "parallel",
+            {ModelRole.FAST: fast_fail_mask, ModelRole.OPUS: opus_repair_api_fail},
+            "build",
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertIn("m1", payload["error"])
+
+        # Worker 失败且修复首轮返回空响应时不得误标修复成功
+        fast_fail_empty_rep, _ = make_agent(ModelRole.FAST, RuntimeError("worker crashed"))
+        opus_repair_empty, _ = make_agent(
+            ModelRole.OPUS,
+            reply(json.dumps(plan)),
+            reply("diagnosis"),
+            reply(None),
+            reply("整合已完成。"),
+        )
+        code, payload, _ = await self.run_cli_json(
+            "parallel",
+            {ModelRole.FAST: fast_fail_empty_rep, ModelRole.OPUS: opus_repair_empty},
+            "build",
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertIn("m1", payload["error"])
+
+        # Worker 与修复均失败，但整合阶段真实写盘补救并总结时应视为成功
+        fast_fail_salvage, _ = make_agent(ModelRole.FAST, RuntimeError("worker crashed"))
+        opus_int_salvage, _ = make_agent(
+            ModelRole.OPUS,
+            reply(json.dumps(plan)),
+            reply("diagnosis"),
+            reply(None),
+            reply(None, ToolCall("w_fix", "write_file", {"file_path": "m1.py", "content": "x = 1"})),
+            reply("已在整合阶段补写 m1.py。"),
+        )
+        code, payload, _ = await self.run_cli_json(
+            "parallel",
+            {ModelRole.FAST: fast_fail_salvage, ModelRole.OPUS: opus_int_salvage},
+            "build",
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertIsNone(payload["error"])
+        self.assertTrue((self.root / "m1.py").exists())
+
+        # Worker 正常返回以 Error: 开头的说明文案不应被误判为 API 失败
+        fast_error_text, _ = make_agent(ModelRole.FAST, reply("Error: 旧日志示例说明完成"))
+        opus_int_ok, _ = make_agent(
+            ModelRole.OPUS,
+            reply(json.dumps(plan)),
+            reply("已整合模块说明。"),
+        )
+        code, payload, _ = await self.run_cli_json(
+            "parallel",
+            {ModelRole.FAST: fast_error_text, ModelRole.OPUS: opus_int_ok},
+            "build",
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertIsNone(payload["error"])
+
     async def test_single_model_silent_completion_failures_and_no_stale_error(self):
         # 1. 工具成功执行后次轮空响应 -> 静默完成（成功）
         fast_silent, _ = make_agent(

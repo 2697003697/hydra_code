@@ -293,3 +293,24 @@ flowchart TD
 4. **非交互判定单一真源与回归验证**：
    - `cli._run_once` 使用同一布尔条件 `ok = session.last_error is None` 同步决定进程退出码（`0`/`1`）与 JSON 的 `"ok"`/`"error"` 字段。
    - 新增离线端到端回归测试矩阵 `tests/test_error_propagation.py`，通过 `cli._run_once(..., output_format="json")` 覆盖单模型、Auto、Leader、Parallel 的全部失败入口、原始错误保留、无跨轮残留及静默完成场景。
+
+---
+
+## 19. 基础可靠性、符号链接边界与工作区扫描加固
+
+在 0.9.1 完成单所有权错误传播后，基于新一轮代码审计对若干基础工程隐患做了集中收口，并明确了几项语义与平台权衡：
+
+1. **Parallel 并发安全错误返回与未完成模块防掩盖**：
+   - 将 `_call_agent` 与 `_call_agent_with_tools` 改为直接返回 `(结果, call_error)` 二元组，删除共享实例属性 `self._last_call_error` 及全文件残余 `startswith("Error:")` 判断，避免并发实现模块时发生错误串扰或误杀以 `"Error:"` 开头的合法回复。
+   - 修复 `_repair_module` 在首轮空响应时误标 `TaskStatus.COMPLETED` 的漏洞；`_integrate_modules` 在收敛时校验未完成模块：若仍有模块未完成且整合阶段未发生真实写盘补救，则将失败模块名写入 `self.last_error` 并判为失败。
+2. **中间工具失败与 `ok: true` 语义界定**：
+   - 编程助手执行中常出现试探性工具失败或测试先挂后过。只要模型自行纠错并最终完成任务，整轮流程就应判定成功；因此 `ok: true` 明确表示“本轮模型/协作流程成功收敛完成”，而不是要求中间每次工具调用零失败。
+3. **`/undo` 外部修改冲突保护与原子会话存储**：
+   - `CheckpointManager` 在工具成功写入后采样 `(状态, sha256)` 存入 `after_states`；`/undo` 先在不弹栈的前提下完成全目标预检，一旦发现磁盘内容已被外部改动即中止并提示 `/undo --force`，避免静默覆盖用户后续手工编辑。大文件（2 MB）与大目录（50 文件 / 5 MB）快照上限继续保留以防止内存膨胀。
+   - `session_store.save_session()` 改用同目录临时文件 + `flush` + `os.fsync` + `os.replace` 原子替换；新增 `list_sessions_with_report()`，让 `/sessions` 显式提示损坏文件而非静默丢弃。
+4. **符号链接边界防护与 TOCTOU 取舍**：
+   - 在 `SearchFilesTool`、`SearchCodebaseTool`、`CopyFileTool`、`SmartContext.scan` 与 `@目录` 展开中拦截或跳过解析目标超出工作区的符号链接，堵住遍历泄露与目录复制越界风险。
+   - 对理论上的路径检查与读写之间 TOCTOU 竞态，因本项目定位为本地单用户 CLI（不承诺 OS 沙箱，且 `run_command` 可执行本地命令），同时 Windows 缺少 POSIX `openat(O_NOFOLLOW)` 的无竞态原语，暂不引入高复杂度的平台特化封装。
+5. **嵌套 `.gitignore` 语义与 `git ls-files` 快速扫描**：
+   - `GitIgnoreMatcher` 补齐 `.git/info/exclude`、按目录懒加载嵌套 `.gitignore`、父目录忽略不可被子级 `!` 救回及行尾转义空格处理。
+   - `SmartContext.scan` 在 Git 仓库内优先执行 `git ls-files --cached --others --exclude-standard -z`（读取原始字节按 `\x00` 切分后 UTF-8 解码，避免中文路径乱码与转义），同时获得原生 Git 忽略语义与扫描提速；非 Git 环境或 `git` 不可用时回退至 `os.walk` 并以 `MAX_WALK_SCANNED_FILES = 5000` 早停。

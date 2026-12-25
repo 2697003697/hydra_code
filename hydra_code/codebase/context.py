@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from .ignore import DEFAULT_IGNORE_DIRS, GitIgnoreMatcher
+from .ignore import DEFAULT_IGNORE_DIRS, GitIgnoreMatcher, list_git_workspace_files
 from .repo_map import build_repo_map
+
+MAX_WALK_SCANNED_FILES = 5000
 
 
 @dataclass
@@ -100,43 +102,80 @@ class SmartContext:
         if self._scanned:
             return
 
-        matcher = GitIgnoreMatcher(self.root_path)
-        all_files = []
+        all_files: list[FileInfo] = []
+        git_files = list_git_workspace_files(self.root_path)
 
-        for root, dirs, files in os.walk(self.root_path):
-            root_path = Path(root)
-            kept_dirs = []
-            for d in dirs:
-                if d.startswith(".") or d in IGNORE_DIRS:
-                    continue
-                rel_dir = (root_path / d).relative_to(self.root_path).as_posix()
-                if matcher.is_ignored(rel_dir, is_dir=True):
-                    continue
-                kept_dirs.append(d)
-            dirs[:] = kept_dirs
-
-            for file in files:
-                file_path = root_path / file
+        if git_files is not None:
+            for rel_posix in git_files[:MAX_WALK_SCANNED_FILES]:
+                file_path = self.root_path / rel_posix
                 ext = file_path.suffix.lower()
                 language = LANGUAGE_EXTENSIONS.get(ext, "")
-
                 if not language:
                     continue
-
                 try:
-                    rel_posix = file_path.relative_to(self.root_path).as_posix()
-                    if matcher.is_ignored(rel_posix, is_dir=False):
+                    if file_path.is_symlink() and not file_path.resolve().is_relative_to(self.root_path):
                         continue
-                    rel_path = str(file_path.relative_to(self.root_path))
+                    if not file_path.is_file():
+                        continue
                     size = file_path.stat().st_size
-
+                    rel_path = str(Path(rel_posix))
                     all_files.append(FileInfo(
                         path=rel_path,
                         language=language,
                         size=size,
                     ))
-                except Exception:
+                except OSError:
                     continue
+        else:
+            matcher = GitIgnoreMatcher(self.root_path)
+            inspected = 0
+            stop_walk = False
+            for root, dirs, files in os.walk(self.root_path):
+                if stop_walk:
+                    break
+                root_path = Path(root)
+                kept_dirs = []
+                for d in dirs:
+                    if d.startswith(".") or d in IGNORE_DIRS:
+                        continue
+                    dir_path = root_path / d
+                    if dir_path.is_symlink():
+                        try:
+                            if not dir_path.resolve().is_relative_to(self.root_path):
+                                continue
+                        except OSError:
+                            continue
+                    rel_dir = dir_path.relative_to(self.root_path).as_posix()
+                    if matcher.is_ignored(rel_dir, is_dir=True):
+                        continue
+                    kept_dirs.append(d)
+                dirs[:] = kept_dirs
+
+                for file in files:
+                    inspected += 1
+                    if inspected > MAX_WALK_SCANNED_FILES:
+                        stop_walk = True
+                        break
+                    file_path = root_path / file
+                    ext = file_path.suffix.lower()
+                    language = LANGUAGE_EXTENSIONS.get(ext, "")
+                    if not language:
+                        continue
+                    try:
+                        if file_path.is_symlink() and not file_path.resolve().is_relative_to(self.root_path):
+                            continue
+                        rel_posix = file_path.relative_to(self.root_path).as_posix()
+                        if matcher.is_ignored(rel_posix, is_dir=False):
+                            continue
+                        rel_path = str(file_path.relative_to(self.root_path))
+                        size = file_path.stat().st_size
+                        all_files.append(FileInfo(
+                            path=rel_path,
+                            language=language,
+                            size=size,
+                        ))
+                    except OSError:
+                        continue
 
         all_files.sort(key=lambda x: (PRIORITY_EXTENSIONS.get(Path(x.path).suffix, 10), -x.size))
 

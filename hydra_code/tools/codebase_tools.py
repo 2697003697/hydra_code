@@ -11,7 +11,7 @@ from typing import Any
 from ..clients.base import ToolDefinition
 from ..codebase.ignore import GitIgnoreMatcher, is_binary_file
 from .base import Tool, ToolResult
-from .file_tools import _resolve_safe_path
+from .file_tools import _resolve_safe_path, is_within_working_dir
 
 MAX_SEARCH_FILE_SIZE = 1024 * 1024  # 1 MB
 MAX_SHOWN_MATCHES = 50
@@ -142,7 +142,10 @@ class SearchCodebaseTool(Tool):
                     root_path = Path(root)
                     kept_dirs = []
                     for d in dirs:
-                        rel_dir_base = (root_path / d).relative_to(base).as_posix()
+                        dir_path = root_path / d
+                        if dir_path.is_symlink() and not is_within_working_dir(dir_path, base):
+                            continue
+                        rel_dir_base = dir_path.relative_to(base).as_posix()
                         if matcher.is_ignored(rel_dir_base, is_dir=True):
                             continue
                         kept_dirs.append(d)
@@ -150,6 +153,8 @@ class SearchCodebaseTool(Tool):
 
                     for file_name in files:
                         file_path = root_path / file_name
+                        if file_path.is_symlink() and not is_within_working_dir(file_path, base):
+                            continue
                         rel_base = file_path.relative_to(base).as_posix()
                         if matcher.is_ignored(rel_base, is_dir=False):
                             continue

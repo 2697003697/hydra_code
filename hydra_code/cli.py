@@ -63,7 +63,7 @@ def print_help():
   [cyan]/plan \\[需求][/cyan] - 只读规划模式（无参数切换开关，带需求生成方案并确认执行）
   [cyan]/compact \\[重点][/cyan] - 优先调用经济模型语义压缩对话上下文
   [cyan]/diff[/cyan]        - 查看最近一轮文件变更 Diff
-  [cyan]/undo \\[n][/cyan]    - 回滚最近的文件变更
+  [cyan]/undo \\[n] \\[--force][/cyan] - 回滚最近的文件变更（支持外部修改检测）
   [cyan]/sessions[/cyan]    - 列出已保存的会话
   [cyan]/resume \\[id][/cyan] - 恢复历史会话
   [cyan]/model[/cyan]       - 管理模型配置（list / use）
@@ -267,10 +267,22 @@ def show_latest_diff(session: ChatSession) -> None:
 
 
 def show_saved_sessions(working_dir: Path) -> None:
-    """以表格列出已保存的会话摘要。"""
-    sessions = session_store.list_sessions(working_dir=str(working_dir), limit=20)
+    """以表格列出已保存的会话摘要，并提示被跳过的损坏会话文件。"""
+    sessions, corrupted = session_store.list_sessions_with_report(
+        working_dir=str(working_dir), limit=20
+    )
     if not sessions:
-        sessions = session_store.list_sessions(limit=20)
+        sessions, fallback_corrupted = session_store.list_sessions_with_report(limit=20)
+        if not corrupted:
+            corrupted = fallback_corrupted
+    if corrupted:
+        preview = ", ".join(corrupted[:5])
+        suffix = f" 等 {len(corrupted)} 个" if len(corrupted) > 5 else f"（{len(corrupted)} 个）"
+        console.print(
+            f"提示：检测到损坏的会话文件已跳过{suffix}: {preview}",
+            style="yellow",
+            markup=False,
+        )
     if not sessions:
         console.print("[dim]暂无已保存的历史会话。[/dim]")
         return
@@ -379,13 +391,31 @@ async def run_interactive(
                         show_latest_diff(session)
                     elif command == "/undo":
                         steps = 1
+                        force = False
+                        invalid = False
+                        steps_set = False
                         if len(parts) > 1:
-                            try:
-                                steps = max(1, int(parts[1].strip()))
-                            except ValueError:
-                                console.print("[yellow]用法: /undo [步数]，例如 /undo 1[/yellow]")
-                                continue
-                        ok, logs = session.coordinator.tool_registry.checkpoints.undo(steps)
+                            for tok in parts[1].split():
+                                if tok in ("--force", "-f"):
+                                    force = True
+                                elif not steps_set:
+                                    try:
+                                        steps = max(1, int(tok))
+                                        steps_set = True
+                                    except ValueError:
+                                        invalid = True
+                                        break
+                                else:
+                                    invalid = True
+                                    break
+                        if invalid:
+                            console.print(
+                                "[yellow]用法: /undo [步数] [--force]，例如 /undo 1 或 /undo --force[/yellow]"
+                            )
+                            continue
+                        ok, logs = session.coordinator.tool_registry.checkpoints.undo(
+                            steps, force=force
+                        )
                         style = "green" if ok else "yellow"
                         console.print("\n".join(logs), style=style, markup=False)
                     elif command == "/sessions":

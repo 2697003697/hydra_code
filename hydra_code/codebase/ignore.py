@@ -5,7 +5,9 @@
 
 import fnmatch
 import re
+import subprocess
 from pathlib import Path
+from typing import Optional
 
 DEFAULT_IGNORE_DIRS = frozenset({
     ".git", ".svn", ".hg", "__pycache__", "node_modules",
@@ -97,71 +99,188 @@ class _GitIgnoreRule:
         return name == self.pattern
 
 
+def _strip_trailing_unescaped_spaces(line: str) -> str:
+    """移除行尾未转义的空白字符，保留 `\\ ` 形式的显式空格。"""
+    end = len(line)
+    while end > 0 and line[end - 1] in (" ", "\t"):
+        bs_count = 0
+        j = end - 2
+        while j >= 0 and line[j] == "\\":
+            bs_count += 1
+            j -= 1
+        if bs_count % 2 == 1:
+            break
+        end -= 1
+    return line[:end]
+
+
+def _unescape_gitignore_spaces(pattern: str) -> str:
+    """还原转义空格 `\\ `，保留连续反斜杠语义。"""
+    parts: list[str] = []
+    i = 0
+    length = len(pattern)
+    while i < length:
+        if pattern[i] == "\\" and i + 1 < length and pattern[i + 1] == " ":
+            parts.append(" ")
+            i += 2
+        elif pattern[i] == "\\" and i + 1 < length and pattern[i + 1] == "\\":
+            parts.append(pattern[i:i + 2])
+            i += 2
+        else:
+            parts.append(pattern[i])
+            i += 1
+    return "".join(parts)
+
+
+def _parse_gitignore_line(raw_line: str) -> Optional[_GitIgnoreRule]:
+    line = raw_line.rstrip("\r\n")
+    if not line or line.lstrip().startswith("#"):
+        return None
+    stripped = _strip_trailing_unescaped_spaces(line)
+    if not stripped:
+        return None
+
+    negated = False
+    if stripped.startswith("!"):
+        negated = True
+        stripped = stripped[1:]
+        if not stripped:
+            return None
+    elif stripped.startswith(r"\#") or stripped.startswith(r"\!"):
+        stripped = stripped[1:]
+
+    stripped = _unescape_gitignore_spaces(stripped)
+
+    dir_only = stripped.endswith("/")
+    if dir_only:
+        stripped = stripped.rstrip("/")
+        if not stripped:
+            return None
+
+    anchored = stripped.startswith("/") or "/" in stripped
+    if stripped.startswith("/"):
+        stripped = stripped.lstrip("/")
+    if not stripped:
+        return None
+
+    return _GitIgnoreRule(negated, dir_only, anchored, stripped)
+
+
+def _load_rules_file(file_path: Path) -> list[_GitIgnoreRule]:
+    if not file_path.is_file():
+        return []
+    try:
+        content = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    rules: list[_GitIgnoreRule] = []
+    for raw_line in content.splitlines():
+        rule = _parse_gitignore_line(raw_line)
+        if rule is not None:
+            rules.append(rule)
+    return rules
+
+
+def _has_default_ignored_part(rel_posix: str) -> bool:
+    for part in rel_posix.split("/"):
+        if part in DEFAULT_IGNORE_DIRS or part.endswith(".egg-info"):
+            return True
+    return False
+
+
 class GitIgnoreMatcher:
-    """基于默认忽略目录与根目录 .gitignore 的路径匹配器。"""
+    """支持默认忽略目录、`.git/info/exclude` 与嵌套 `.gitignore` 的路径匹配器。"""
 
     def __init__(self, root_path: Path):
         self.root_path = root_path.resolve()
-        self._rules: list[_GitIgnoreRule] = []
-        self._load_gitignore()
+        self._rules_by_dir: dict[str, list[_GitIgnoreRule]] = {}
+        self._get_scope_rules("")
 
-    def _load_gitignore(self) -> None:
-        gitignore_path = self.root_path / ".gitignore"
-        if not gitignore_path.is_file():
-            return
-        try:
-            content = gitignore_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return
+    def _get_scope_rules(self, scope: str) -> list[_GitIgnoreRule]:
+        cached = self._rules_by_dir.get(scope)
+        if cached is not None:
+            return cached
+        rules: list[_GitIgnoreRule] = []
+        if not scope:
+            exclude_path = self.root_path / ".git" / "info" / "exclude"
+            rules.extend(_load_rules_file(exclude_path))
+            rules.extend(_load_rules_file(self.root_path / ".gitignore"))
+        else:
+            rules.extend(_load_rules_file(self.root_path / scope / ".gitignore"))
+        self._rules_by_dir[scope] = rules
+        return rules
 
-        for raw_line in content.splitlines():
-            line = raw_line.rstrip("\r\n")
-            if not line or line.lstrip().startswith("#"):
+    def _eval_rules(self, target_posix: str, is_dir: bool) -> bool:
+        parts = target_posix.split("/")
+        scopes = [""]
+        for idx in range(len(parts) - 1):
+            scopes.append("/".join(parts[:idx + 1]))
+
+        ignored = False
+        for scope in scopes:
+            rules = self._get_scope_rules(scope)
+            if not rules:
                 continue
-            # 去掉未转义的尾部空格
-            stripped = line.rstrip()
-            if not stripped:
-                continue
-
-            negated = False
-            if stripped.startswith("!"):
-                negated = True
-                stripped = stripped[1:]
-                if not stripped:
-                    continue
-            elif stripped.startswith(r"\#") or stripped.startswith(r"\!"):
-                stripped = stripped[1:]
-
-            dir_only = stripped.endswith("/")
-            if dir_only:
-                stripped = stripped.rstrip("/")
-                if not stripped:
-                    continue
-
-            anchored = stripped.startswith("/") or "/" in stripped
-            if stripped.startswith("/"):
-                stripped = stripped.lstrip("/")
-            if not stripped:
-                continue
-
-            self._rules.append(_GitIgnoreRule(negated, dir_only, anchored, stripped))
+            rel_in_scope = target_posix[len(scope) + 1:] if scope else target_posix
+            for rule in rules:
+                if rule.matches(rel_in_scope, is_dir=is_dir):
+                    ignored = not rule.negated
+        return ignored
 
     def is_ignored(self, rel_posix_path: str, is_dir: bool = False) -> bool:
         """判断相对工作区的 POSIX 路径是否应被忽略。"""
         normalized = rel_posix_path.replace("\\", "/").strip("/")
         if not normalized or normalized == ".":
             return False
+        if _has_default_ignored_part(normalized):
+            return True
 
         parts = normalized.split("/")
-        for part in parts:
-            if part in DEFAULT_IGNORE_DIRS or part.endswith(".egg-info"):
+        # 按 Git 语义，任一父目录被忽略后，其子路径不可再被否定规则救回
+        for idx in range(len(parts) - 1):
+            ancestor = "/".join(parts[:idx + 1])
+            if self._eval_rules(ancestor, is_dir=True):
                 return True
+        return self._eval_rules(normalized, is_dir=is_dir)
 
-        ignored = False
-        for rule in self._rules:
-            if rule.matches(normalized, is_dir=is_dir):
-                ignored = not rule.negated
-        return ignored
+
+def list_git_workspace_files(root_path: Path, *, timeout: float = 2.5) -> Optional[list[str]]:
+    """在 Git 仓库中通过 `git ls-files -z` 获取受忽略规则约束的文件列表；不可用时返回 None。"""
+    resolved = root_path.resolve()
+    if not any((p / ".git").exists() for p in (resolved, *resolved.parents)):
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(resolved),
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+
+    files: list[str] = []
+    for raw in proc.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        rel_posix = raw.decode("utf-8", errors="replace").replace("\\", "/").lstrip("/")
+        if not rel_posix or _has_default_ignored_part(rel_posix):
+            continue
+        files.append(rel_posix)
+    return files
 
 
 def is_binary_file(path: Path, sample_size: int = 8192) -> bool:

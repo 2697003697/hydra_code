@@ -113,7 +113,6 @@ class ParallelCollaborator:
         self.last_result_displayed: bool = False
         self._last_streamed: bool = False
         self.last_error: Optional[str] = None
-        self._last_call_error: Optional[str] = None
 
     def _pick_agent(self, preferred: tuple[ModelRole, ...]) -> Optional[Any]:
         """按优先级返回第一个可用的模型代理。"""
@@ -369,7 +368,6 @@ class ParallelCollaborator:
         self.last_result_displayed = False
         self._last_streamed = False
         self.last_error = None
-        self._last_call_error = None
 
         if not self.agents:
             self.last_error = "没有可用的模型"
@@ -507,10 +505,10 @@ class ParallelCollaborator:
             Message(role=Role.USER, content=prompt)
         ]
         
-        response = await self._call_agent(planner_agent, messages)
-        if response.startswith("Error:"):
-            self._design_error = response
-            console.print(f"架构设计失败: {response}", style="red", markup=False)
+        response, call_error = await self._call_agent(planner_agent, messages)
+        if call_error:
+            self._design_error = call_error
+            console.print(f"架构设计失败: {call_error}", style="red", markup=False)
             return None
         
         try:
@@ -920,7 +918,7 @@ class ParallelCollaborator:
                     req_messages = list(req_messages) + [Message(role=Role.USER, content=pending_nudge)]
                     pending_nudge = None
                 
-                response = await self._call_agent_with_tools(
+                response, call_error = await self._call_agent_with_tools(
                     agent, 
                     req_messages,
                     tools, 
@@ -931,10 +929,10 @@ class ParallelCollaborator:
                 messages.append(response)
                 
                 content = response.content or ""
-                if not response.tool_calls and content.startswith("Error:"):
-                    record.error = content
+                if call_error and not response.tool_calls:
+                    record.error = call_error
                     task.status = TaskStatus.FAILED
-                    task.issues.append(content)
+                    task.issues.append(call_error)
                     self._update_todo_item(module.name, task.status)
                     if monitor:
                         monitor.update_task(module.name, "失败：API 错误")
@@ -1104,9 +1102,9 @@ class ParallelCollaborator:
             Message(role=Role.USER, content=analysis_prompt)
         ]
         
-        analysis = await self._call_agent(opus, messages, use_live_stream=False)
-        if analysis.startswith("Error:"):
-            console.print(f"  ✗ {module.name}: 修复分析失败", style="red", markup=False)
+        analysis, call_error = await self._call_agent(opus, messages, use_live_stream=False)
+        if call_error:
+            console.print(f"  ✗ {module.name}: 修复分析失败（{call_error}）", style="red", markup=False)
             return
         console.print(f"- {module.name}: 诊断完成，开始执行修复", style="dim", markup=False)
         
@@ -1129,6 +1127,7 @@ class ParallelCollaborator:
         repair_record = RunRecord()
         loop_detector = LoopDetector()
         pending_nudge: Optional[str] = None
+        had_tool_calls = False
         max_iterations = 15
         for i in range(max_iterations):
             repair_record.steps_used += 1
@@ -1137,17 +1136,21 @@ class ParallelCollaborator:
             if pending_nudge:
                 req_messages = list(req_messages) + [Message(role=Role.USER, content=pending_nudge)]
                 pending_nudge = None
-            response = await self._call_agent_with_tools(
+            response, call_error = await self._call_agent_with_tools(
                 opus, req_messages, tools, use_live_stream=False
             )
             messages.append(response)
             
-            if response.content and response.content.startswith("Error:") and not response.tool_calls:
-                repair_record.error = response.content
-                console.print(f"  ✗ {module.name}: {response.content}", style="red", markup=False)
+            if call_error and not response.tool_calls:
+                repair_record.error = call_error
+                console.print(f"  ✗ {module.name}: {call_error}", style="red", markup=False)
                 break
             
             if not response.tool_calls:
+                if not (response.content or "").strip() and not had_tool_calls:
+                    repair_record.error = "修复阶段模型返回空响应"
+                    console.print(f"  ✗ {module.name}: {repair_record.error}", style="red", markup=False)
+                    break
                 task.code_output = response.content
                 task.record = repair_record
                 task.status = TaskStatus.COMPLETED
@@ -1156,6 +1159,7 @@ class ParallelCollaborator:
                 console.print(f"  ✓ {module.name}: 修复成功", style="green", markup=False)
                 return
             
+            had_tool_calls = True
             any_succeeded = False
             any_mutated = False
             for tool_call in response.tool_calls:
@@ -1259,10 +1263,12 @@ class ParallelCollaborator:
 
         last_reply = ""
         for _ in range(MAX_HELPER_STEPS):
-            response = await self._call_agent_with_tools(
+            response, call_error = await self._call_agent_with_tools(
                 helper, messages, readonly_defs, use_live_stream=False
             )
             messages.append(response)
+            if call_error and not response.tool_calls:
+                return False, f"Error: 协助调用失败：{call_error}"
             if response.content and response.content.strip():
                 last_reply = response.content.strip()
             if not response.tool_calls:
@@ -1402,6 +1408,7 @@ Worker 汇报:
         integration_failed = ""
         last_streamed = False
         had_tool_calls = False
+        integration_mutated = False
         integration_record = RunRecord()
         
         try:
@@ -1415,14 +1422,14 @@ Worker 汇报:
                 if pending_nudge:
                     req_messages = list(req_messages) + [Message(role=Role.USER, content=pending_nudge)]
                     pending_nudge = None
-                response = await self._call_agent_with_tools(opus, req_messages, tools)
+                response, call_error = await self._call_agent_with_tools(opus, req_messages, tools)
                 messages.append(response)
                 last_streamed = self._last_streamed
                 
-                if self._last_call_error:
-                    console.print(f"  整合: {response.content}", style="red", markup=False)
+                if call_error:
+                    console.print(f"  整合: {call_error}", style="red", markup=False)
                     if not response.tool_calls:
-                        integration_failed = self._last_call_error
+                        integration_failed = call_error
                         break
                 elif response.content:
                     last_reply = response.content
@@ -1439,6 +1446,7 @@ Worker 汇报:
                         any_succeeded = True
                         if tool_call.name in _WRITE_GUARD_TOOLS:
                             any_mutated = True
+                            integration_mutated = True
                     messages.append(result.to_message(tool_call.id))
 
                 action, reason = loop_detector.record_turn(
@@ -1457,9 +1465,19 @@ Worker 汇报:
             console.print(f"整合过程出错: {e}", style="red", markup=False)
             integration_failed = str(e)
         
+        unfinished = []
+        for task in self.tasks.values():
+            if task.status != TaskStatus.COMPLETED:
+                mod = self._find_module_by_task(task)
+                unfinished.append(mod.name if mod else task.id)
+
         final_content = last_reply
         if not integration_failed and not final_content.strip() and not had_tool_calls:
             integration_failed = "整合阶段模型返回了空响应。"
+        elif not integration_failed and unfinished and not integration_mutated:
+            integration_failed = (
+                f"以下模块实现及修复均失败，且整合阶段未进行文件补救：{', '.join(unfinished)}"
+            )
         if integration_failed:
             self.last_error = integration_failed
             if not final_content.strip():
@@ -1514,8 +1532,8 @@ Worker 汇报:
         timeout: int = 600, 
         use_live_stream: bool = True,
         task_name: str = ""
-    ) -> str:
-        """无工具调用模型代理。"""
+    ) -> tuple[str, Optional[str]]:
+        """无工具调用模型代理，返回 (文本内容, 错误信息)。"""
         role_name = agent.role.value if hasattr(agent, 'role') else 'unknown'
         stats.record_call(role=role_name)
         
@@ -1531,7 +1549,7 @@ Worker 汇报:
                         on_thinking=lambda t: session.update_thinking(t),
                     )
                 stats.record_usage(role_name, getattr(response, "usage", None))
-                return response.content or ""
+                return response.content or "", None
             else:
                 response = await asyncio.wait_for(
                     agent.client.chat_stream(
@@ -1545,11 +1563,11 @@ Worker 汇报:
                 stats.record_usage(role_name, getattr(response, "usage", None))
                 if task_name:
                     console.print(f"- {task_name}: 已完成", style="dim", markup=False)
-                return response.content or ""
+                return response.content or "", None
         except asyncio.TimeoutError:
-            return f"Error: API调用超时 ({timeout}秒)"
+            return "", f"API调用超时 ({timeout}秒)"
         except Exception as e:
-            return f"Error: {e}"
+            return "", str(e)
     
     async def _call_agent_with_tools(
         self,
@@ -1560,12 +1578,11 @@ Worker 汇报:
         use_live_stream: bool = True,
         monitor: Any = None,
         task_name: str = "",
-    ) -> Message:
-        """带工具定义调用模型代理。"""
+    ) -> tuple[Message, Optional[str]]:
+        """带工具定义调用模型代理，返回 (消息响应, 错误信息) 以避免并发覆盖。"""
         role_name = agent.role.value if hasattr(agent, 'role') else 'unknown'
         stats.record_call(role=role_name)
         self._last_streamed = False
-        self._last_call_error = None
         
         try:
             if use_live_stream:
@@ -1588,7 +1605,7 @@ Worker 汇报:
                         on_tool_update=on_tool_update,
                     )
                 stats.record_usage(role_name, getattr(response, "usage", None))
-                return response
+                return response, None
             else:
                 # Worker 静默流式执行：仅更新状态标签，不输出具体内容或字数
                 last_state = [""]
@@ -1619,10 +1636,10 @@ Worker 汇报:
                 )
 
                 stats.record_usage(role_name, getattr(response, "usage", None))
-                return response
+                return response, None
         except asyncio.TimeoutError:
-            self._last_call_error = f"API调用超时 ({timeout}秒)"
-            return Message(role=Role.ASSISTANT, content=f"Error: {self._last_call_error}")
+            err = f"API调用超时 ({timeout}秒)"
+            return Message(role=Role.ASSISTANT, content=f"Error: {err}"), err
         except Exception as e:
-            self._last_call_error = str(e)
-            return Message(role=Role.ASSISTANT, content=f"Error: {e}")
+            err = str(e)
+            return Message(role=Role.ASSISTANT, content=f"Error: {err}"), err
