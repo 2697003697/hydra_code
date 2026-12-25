@@ -578,8 +578,9 @@ async def _run_once(
         session.save_to_store()
         if is_json:
             console.quiet = prev_quiet
+            ok = session.last_error is None
             payload = {
-                "ok": session.last_error is None,
+                "ok": ok,
                 "mode": session.mode_label,
                 "response": session.last_response,
                 "error": session.last_error,
@@ -589,7 +590,8 @@ async def _run_once(
                 "files_modified": list(session.work_history.files_modified),
             }
             sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        return 1 if session.last_error else 0
+            return 0 if ok else 1
+        return 0 if session.last_error is None else 1
     except Exception as e:
         if is_json:
             console.quiet = prev_quiet

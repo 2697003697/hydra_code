@@ -4,7 +4,7 @@ Hydra Code 是一个在本地终端运行的 AI 编程助手。它通过 OpenAI 
 
 - **模型与角色解耦**：在 YAML 中维护模型库，多个角色可以引用同一个模型。
 - **工作区工具**：读写文件、搜索代码、执行命令和读取网页内容。
-- **并行模式**：按架构设计分批并行实现各模块，支持基于 `target_files` 冲突自动拆批、文件级加锁、客观执行账单与协作协议，整合阶段直接输出最终报告。
+- **并行模式**：按架构设计分批并行实现各模块，支持基于 `target_files` 冲突自动拆批、文件级加锁、客观执行账单、结构化协作工具（`share_discovery` / `request_help`）与并发写保护，整合阶段直接输出最终报告。
 - **API 统计与重试**：启用 `stream_options.include_usage` 采集真实输入/输出/缓存命中 Token（不兼容时自动降级估算）；对 429/5xx/网络抖动在请求发起阶段自动退避重试。
 - **精确编辑与 Diff 确认**：`edit_file` 默认要求唯一匹配（可设 `replace_all=true` 全部替换）；确认框对 `edit_file` 和覆盖/新建 `write_file` 展示变更预览。
 - **工程体验与安全加固**：三级工具风险授权与高危命令红色预警、`fetch_url` DNS/重定向 SSRF 防护与 2 MB 流式限流、`.gitignore` 统一忽略规则、`HYDRA.md`/`AGENTS.md`/`CLAUDE.md` 自动加载、`/diff` 与 `/undo` 文件快照回滚、`/sessions` 与 `/resume` 会话持久化、`prompt_toolkit` 多行粘贴与 Tab 补全以及非交互管道模式。
@@ -214,7 +214,8 @@ Leader 会根据用户意图调整行为：
 - 命令与文件安全精修：无 shell 元字符的纯只读查询命令（如 `git status`/`git diff`/`python --version`）默认免确认；常规命令选 `a` 仅在本会话放行该命令前缀（如 `pytest *`）；`edit_file`/覆盖写入附带 `read_file` 后指纹乐观锁防盲写。
 - 轻量 AST 符号级 Repo Map：`/context` 与各模式轻量上下文会自动附带 Python AST / 多语言正则顶层符号索引，降低前期探索轮数。
 - 模型单价与费用核算：在 `models`（或内联角色）中按需配置 `input_price_per_1m`、`output_price_per_1m`、`cached_price_per_1m`、`currency` 后，`/stats` 与 `--output-format json` 会自动核算估算费用。
-- 并行模式按模块与 `target_files` 分批执行，自动拆开目标文件重叠的并发模块并按路径加锁；提示词明确提供 `[REQUEST_HELP: role]` 与 `[DISCOVERY: type]` 协作协议。
+- 并行模式按模块与 `target_files` 分批执行，自动拆开目标文件重叠的并发模块并按模块唯一 ID 原子加锁；内置结构化协作工具 `share_discovery`（增量同步发现至下游、修复与整合阶段）与 `request_help`（预读文件 + 只读工具协助），并接入 `LoopDetector` 与并发写范围保护。
+- 非交互错误传播与退出码一致性：纯文本与 `--output-format json` 在单模型、Auto、Leader、Parallel 四种模式下共用同一失败判定；无可用模型、API 异常、环路停滞、达到轮数/步数上限或零动作空响应均返回退出码 `1`，并在 JSON 中标记 `"ok": false` 与保留原始 `error`；工具执行后的静默完成以及失败模块经修复后成功整合则正常返回退出码 `0` / `"ok": true`。
 - 每轮对话完成后自动保存到 `~/.hydra-code-sessions/`（保留最近 30 条），支持 `/sessions` 与 `/resume [编号或ID]` 恢复；`/clear` 清空当前对话历史。
 - `fetch_url` 用于主动读取网页内容。文件工具会校验工作目录边界，不能用它来限制 `run_command` 的操作范围。
 

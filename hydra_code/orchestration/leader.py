@@ -12,6 +12,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Optional
 
 from .loop_guard import (
@@ -21,6 +22,7 @@ from .loop_guard import (
     resolve_max_turns,
 )
 from .roles import ModelRole, ROLE_PROFILES
+from .utils import clip_head_tail, is_within_target_files
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..tools import ToolRegistry, ToolResult
 from ..ui import ui
@@ -64,6 +66,11 @@ _COMPLETION_LINE_RE = re.compile(
 )
 
 
+_WRITE_GUARD_TOOLS = frozenset({
+    "write_file", "edit_file", "delete_file", "move_file", "copy_file", "create_directory",
+})
+
+
 @dataclass
 class RunRecord:
     """Worker 单次运行期间由工具层客观采集的执行事实。"""
@@ -75,6 +82,7 @@ class RunRecord:
     commands: list[tuple[str, str]] = field(default_factory=list)  # (command, status)
     denied_tools: list[str] = field(default_factory=list)
     failed_tools: list[str] = field(default_factory=list)
+    last_error_detail: str = ""
     hit_max_steps: bool = False
     error: str = ""
 
@@ -99,6 +107,7 @@ class SubTask:
     acceptance_criteria: str = ""
     revisions: int = 0
     same_worker_revisions: int = 0
+    last_raw_report: str = ""
     messages: list[Message] = field(default_factory=list)
     history: list[RunRecord] = field(default_factory=list)
 
@@ -199,6 +208,8 @@ def _format_run_ledger(record: RunRecord) -> str:
         lines.append(f"- 用户拒绝: {', '.join(record.denied_tools)}")
     if record.failed_tools:
         lines.append(f"- 失败工具: {', '.join(record.failed_tools)}")
+    if record.last_error_detail:
+        lines.append(f"- 最近失败摘要: {record.last_error_detail}")
     if record.hit_max_steps:
         lines.append("- 状态: 达到最大步数，任务可能未完成")
     elif record.error:
@@ -270,6 +281,7 @@ class LeaderCollaborator:
         self._taken_over = False
         self._take_over_reason = ""
         self._shared_changes: list[str] = []
+        self.last_error: Optional[str] = None
 
     def _compute_workers(self) -> dict[ModelRole, Any]:
         return {r: a for r, a in self.agents.items() if r != self.leader_role}
@@ -490,9 +502,11 @@ class LeaderCollaborator:
         self._taken_over = False
         self._take_over_reason = ""
         self._shared_changes = []
+        self.last_error = None
 
         leader_agent = self._pick_leader()
         if not leader_agent:
+            self.last_error = "没有可用的模型。"
             return "错误：没有可用的模型。"
         self.workers = self._compute_workers()
 
@@ -625,7 +639,9 @@ class LeaderCollaborator:
                     response = await self._call_agent(leader_agent, prepared_messages, tools, monitor)
                 except Exception as e:
                     monitor.add_log(f"Leader 出错：{e}")
-                    return with_last(f"Leader ({self.leader_role.value}) 调用失败: {e}")
+                    err = f"Leader ({self.leader_role.value}) 调用失败: {e}"
+                    self.last_error = err
+                    return with_last(err)
 
                 if response.content and response.content.strip():
                     last_text = response.content
@@ -653,7 +669,14 @@ class LeaderCollaborator:
                         messages.append(response)
                     if idle_rounds >= MAX_IDLE_ROUNDS:
                         monitor.add_log("Leader 连续未产生动作，已停止")
-                        return last_text or "Leader 未给出结果。"
+                        has_completed_task = any(
+                            t.status in ("completed", "reviewed")
+                            for t in self.tasks.values()
+                        )
+                        if not last_text and not has_completed_task and not self._shared_changes:
+                            self.last_error = "Leader 未给出结果。"
+                            return self.last_error
+                        return last_text or "已完成已委派任务。"
                     monitor.add_log("Leader 仅回复文本，提示继续执行...")
                     if not messages or messages[-1].role != Role.USER:
                         messages.append(Message(role=Role.USER, content=CONTINUE_PROMPT))
@@ -729,14 +752,20 @@ class LeaderCollaborator:
                             else:
                                 monitor.set_phase("用户中止任务")
                                 monitor.add_log("检测到循环/停滞，用户选择中止")
-                                return with_last(f"检测到循环或停滞（{reason}），用户已中止任务。")
+                                err = f"检测到循环或停滞（{reason}），用户已中止任务。"
+                                self.last_error = err
+                                return with_last(err)
                         else:
                             monitor.set_phase("已停止（检测到循环/停滞）")
                             monitor.add_log(f"循环停滞已自动停止：{reason}")
-                            return with_last(f"检测到循环或停滞（{reason}），已自动停止。")
+                            err = f"检测到循环或停滞（{reason}），已自动停止。"
+                            self.last_error = err
+                            return with_last(err)
 
             monitor.set_phase("已结束（达到最大轮数）")
-        return with_last(f"Leader 已达到最大轮数 ({self.max_steps})，任务可能未完成。")
+        err = f"Leader 已达到最大轮数 ({self.max_steps})，任务可能未完成。"
+        self.last_error = err
+        return with_last(err)
 
     async def _process_leader_tool_calls(
         self,
@@ -782,7 +811,10 @@ class LeaderCollaborator:
                 monitor.add_log(f"并行执行 {len(prepared)} 个委派任务")
 
                 outcomes = await asyncio.gather(
-                    *(self._execute_worker_task(task.id, monitor) for _, task in prepared),
+                    *(
+                        self._execute_worker_task(task.id, monitor, enforce_target_files=True)
+                        for _, task in prepared
+                    ),
                     return_exceptions=True,
                 )
                 for (d, task), outcome in zip(prepared, outcomes):
@@ -1028,6 +1060,7 @@ class LeaderCollaborator:
                 monitor,
                 handoff_note=feedback or "前序 Worker 未通过审查，请接力完成并验证。",
                 prev_record=prev_record,
+                prev_report=clip_head_tail(task.last_raw_report, 1500),
             )
             header = (
                 f"Task {task_id} rejected and escalated from {old_role} to {escalated_to.value} "
@@ -1070,7 +1103,7 @@ class LeaderCollaborator:
     def _build_shared_changes_text(self) -> str:
         if not self._shared_changes:
             return "无"
-        return "\n".join(f"- {item}" for item in self._shared_changes[-20:])
+        return "\n".join(f"- {item}" for item in self._shared_changes[-30:])
 
     def _build_worker_messages(
         self,
@@ -1078,12 +1111,15 @@ class LeaderCollaborator:
         *,
         handoff_note: str = "",
         prev_record: Optional[RunRecord] = None,
+        prev_report: str = "",
     ) -> list[Message]:
         target_text = ", ".join(task.target_files) if task.target_files else "未限定（请仅修改必要文件）"
         criteria_text = task.acceptance_criteria or "确保代码正确并按需要验证"
         extra_sections = []
         if prev_record is not None:
             extra_sections.append(f"前序尝试执行账单：\n{_format_run_ledger(prev_record)}")
+        if prev_report:
+            extra_sections.append(f"前序 Worker 排查汇报：\n{prev_report}")
         if handoff_note:
             extra_sections.append(f"Leader 移交与审查意见：\n{handoff_note}")
         extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
@@ -1113,16 +1149,76 @@ Leader 分配给你一个任务：
     def _format_worker_return(self, task: SubTask, record: RunRecord, raw_text: str) -> str:
         ledger = _format_run_ledger(record)
         report = (raw_text or "").strip() or "（无正文汇报）"
-        if len(report) > WORKER_REPORT_LIMIT:
-            report = report[:WORKER_REPORT_LIMIT] + "\n...[Worker 汇报已截断]"
+        report = clip_head_tail(report, WORKER_REPORT_LIMIT)
         return f"{ledger}\n\n[Worker 汇报]\n{report}"
+
+    @staticmethod
+    def _extract_error_tail(text: str, max_chars: int = 300) -> str:
+        single = " ".join((text or "").replace("\r", " ").replace("\n", " ").split())
+        if len(single) <= max_chars:
+            return single
+        return "..." + single[-max_chars:]
+
+    def _check_write_scope(
+        self,
+        tool_call: ToolCall,
+        allowed_write_files: Optional[list[str]],
+    ) -> Optional[str]:
+        if not allowed_write_files or tool_call.name not in _WRITE_GUARD_TOOLS:
+            return None
+        args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+        candidates: list[str] = []
+        if tool_call.name == "move_file":
+            for key in ("source", "destination"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val.strip())
+        elif tool_call.name == "copy_file":
+            val = args.get("destination")
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+        else:
+            for key in ("file_path", "path", "directory_path"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val.strip())
+                    break
+
+        root = Path(self.working_dir).resolve()
+        for raw in candidates:
+            target = Path(raw)
+            if target.is_absolute():
+                try:
+                    rel = target.resolve().relative_to(root).as_posix()
+                except (OSError, ValueError):
+                    return (
+                        f"并发写保护：路径 '{raw}' 超出工作区或当前任务 target_files 范围 "
+                        f"({', '.join(allowed_write_files)})。请勿越界修改，直接在汇报中上报 Leader。"
+                    )
+            else:
+                rel = raw
+            if not is_within_target_files(rel, allowed_write_files):
+                return (
+                    f"并发写保护：路径 '{raw}' 不在当前任务声明的 target_files 范围内 "
+                    f"({', '.join(allowed_write_files)})。请勿越界修改共享文件，直接在汇报中上报 Leader。"
+                )
+        return None
 
     async def _run_workspace_tool(
         self,
         tool_call: ToolCall,
         role: str,
         record: Optional[RunRecord] = None,
+        *,
+        allowed_write_files: Optional[list[str]] = None,
     ) -> ToolResult:
+        scope_err = self._check_write_scope(tool_call, allowed_write_files)
+        if scope_err:
+            if record is not None:
+                _append_unique(record.failed_tools, f"{tool_call.name}(越界)")
+                record.last_error_detail = self._extract_error_tail(scope_err)
+            return ToolResult(False, "", scope_err)
+
         result = await self.tool_registry.execute(
             tool_call, self.working_dir, role=role
         )
@@ -1141,6 +1237,7 @@ Leader 分配给你一个任务：
                     _append_unique(record.denied_tools, tool_call.name)
                 elif not result.success:
                     _append_unique(record.failed_tools, f"run_command({short_cmd})")
+                    record.last_error_detail = self._extract_error_tail(result.error or result.output)
             _append_unique(self._shared_changes, f"[{role}] 命令 `{short_cmd}` ({status})")
             if result.success and self.work_history is not None and cmd:
                 self.work_history.add_command(cmd)
@@ -1175,6 +1272,7 @@ Leader 分配给你一个任务：
                     _append_unique(record.denied_tools, f"{tool_call.name}({path})" if path else tool_call.name)
                 else:
                     _append_unique(record.failed_tools, f"{tool_call.name}({path})" if path else tool_call.name)
+                    record.last_error_detail = self._extract_error_tail(result.error or result.output)
 
         return result
 
@@ -1186,6 +1284,8 @@ Leader 分配给你一个任务：
         revision_feedback: str = "",
         handoff_note: str = "",
         prev_record: Optional[RunRecord] = None,
+        prev_report: str = "",
+        enforce_target_files: bool = False,
     ) -> str:
         """执行新建、返工或升级后的 Worker 子任务，并返回客观账单与精炼汇报。"""
         task = self.tasks[task_id]
@@ -1221,10 +1321,12 @@ Leader 分配给你一个任务：
                 task,
                 handoff_note=handoff_note or revision_feedback,
                 prev_record=prev_record,
+                prev_report=prev_report,
             )
             task.messages = messages
 
         tools = self.tool_registry.get_all_definitions()
+        allowed_writes = task.target_files if (enforce_target_files and task.target_files) else None
         last_content = ""
 
         for _ in range(MAX_WORKER_STEPS):
@@ -1241,6 +1343,7 @@ Leader 分配给你一个任务：
             except Exception as e:
                 task.status = "failed"
                 record.error = str(e)
+                task.last_raw_report = last_content or f"Worker error: {e}"
                 task.history.append(record)
                 if monitor:
                     monitor.update_task(task_id, "failed", detail="调用异常")
@@ -1252,15 +1355,21 @@ Leader 分配给你一个任务：
                 last_content = response.content
 
             if not response.tool_calls:
+                raw_done = response.content or "Task completed (no content)"
                 if response.content and response.content.strip():
                     messages.append(response)
                 task.status = "completed"
+                task.last_raw_report = raw_done
                 task.history.append(record)
+                first_line = next((line.strip() for line in raw_done.splitlines() if line.strip()), "")
+                if first_line:
+                    _append_unique(
+                        self._shared_changes,
+                        f"[{worker_agent.role.value}] 完成 {task.id}: {first_line[:120]}",
+                    )
                 if monitor:
                     monitor.update_task(task_id, "completed", detail="")
-                formatted = self._format_worker_return(
-                    task, record, response.content or "Task completed (no content)"
-                )
+                formatted = self._format_worker_return(task, record, raw_done)
                 task.result = formatted
                 return formatted
 
@@ -1269,17 +1378,21 @@ Leader 分配给你一个任务：
                 if monitor:
                     monitor.update_task(task_id, "running", detail=f"执行 {tool_call.name}")
                 result = await self._run_workspace_tool(
-                    tool_call, worker_agent.role.value, record=record
+                    tool_call,
+                    worker_agent.role.value,
+                    record=record,
+                    allowed_write_files=allowed_writes,
                 )
                 messages.append(result.to_message(tool_call.id))
 
         task.status = "failed"
         record.hit_max_steps = True
+        note = "（Worker 达到最大步数，任务可能未完成）"
+        raw_text = f"{last_content}\n{note}" if last_content else note
+        task.last_raw_report = raw_text
         task.history.append(record)
         if monitor:
             monitor.update_task(task_id, "failed", detail="达到步数上限")
-        note = "（Worker 达到最大步数，任务可能未完成）"
-        raw_text = f"{last_content}\n{note}" if last_content else note
         formatted = self._format_worker_return(task, record, raw_text)
         task.result = formatted
         return formatted

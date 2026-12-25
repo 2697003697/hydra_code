@@ -160,6 +160,16 @@ class DynamicCoordinator:
         self.phase = "idle"
         self.last_result_displayed = False
         self._last_streamed = False
+        self._last_delegate: Optional[Any] = None
+        self._own_error: Optional[str] = None
+        self._call_error: Optional[str] = None
+
+    @property
+    def last_error(self) -> Optional[str]:
+        """无损透传当前委派协作者或简单路径自身的原始错误，避免重复维护与覆盖。"""
+        if self._last_delegate is not None:
+            return getattr(self._last_delegate, "last_error", None)
+        return self._own_error
 
     @staticmethod
     async def _close_clients(clients: list[Any]) -> None:
@@ -294,6 +304,8 @@ class DynamicCoordinator:
         stats.reset_stats()
         self.start_time = time.time()
         self.last_result_displayed = False
+        self._last_delegate = None
+        self._own_error = None
         self.phase = "parallel" if parallel else "quick_routing"
         self.tool_registry.begin_turn(user_request[:60])
 
@@ -318,6 +330,7 @@ class DynamicCoordinator:
                 work_history=self.work_history,
                 memory=memory,
             )
+            self._last_delegate = collaborator
             result = await collaborator.execute(user_request, shared_context)
             self.last_result_displayed = collaborator.last_result_displayed
             return result
@@ -339,6 +352,7 @@ class DynamicCoordinator:
                 work_history=self.work_history,
                 memory=memory,
             )
+            self._last_delegate = collaborator
             result = await collaborator.execute(user_request, shared_context)
             self.last_result_displayed = collaborator.last_result_displayed
             return result
@@ -377,6 +391,7 @@ class DynamicCoordinator:
             max_steps=raw_max_turns,
             interactive=eff_interactive,
         )
+        self._last_delegate = collaborator
 
         return await collaborator.execute(
             user_request,
@@ -407,11 +422,14 @@ class DynamicCoordinator:
         max_turns: Optional[int] = None,
         interactive: Optional[bool] = None,
     ) -> str:
+        self._last_delegate = None
+        self._own_error = None
         # 简单任务优先顺序：Fast（轻量）-> Pro（均衡）-> Sonnet（强编码）-> Opus（旗舰）
         agent = self._get_agent_with_fallback([ModelRole.FAST, ModelRole.PRO, ModelRole.SONNET, ModelRole.OPUS])
 
         if not agent:
-            return "没有可用的模型来回答问题"
+            self._own_error = "没有可用的模型来回答问题"
+            return self._own_error
 
         lightweight_context = self._workspace_context or f"工作目录: {self.working_dir}"
         history_msgs = _select_recent_messages(recent_messages)
@@ -455,6 +473,8 @@ class DynamicCoordinator:
         pending_nudge: Optional[str] = None
         wrapping_up = False
         step = 0
+        had_tool_calls = False
+        last_reply_text = ""
         mutating_tools = frozenset({
             "write_file", "edit_file", "delete_file", "move_file", "copy_file", "create_directory",
         })
@@ -469,16 +489,25 @@ class DynamicCoordinator:
                 request_messages = messages
 
             response = await self._call_agent_with_tools(agent, request_messages, request_tools)
+            if self._call_error:
+                self._own_error = f"模型 {agent.role.value} 调用出错：{self._call_error}"
+                return response.content or self._own_error
             if not (response.content or response.tool_calls):
-                return "模型返回了空响应，请重试。"
+                if had_tool_calls or last_reply_text:
+                    return last_reply_text or "已完成工具执行。"
+                self._own_error = "模型返回了空响应，请重试。"
+                return self._own_error
             messages.append(response)
+            if response.content and response.content.strip():
+                last_reply_text = response.content
 
             if wrapping_up or not response.tool_calls:
                 final = response.content or ""
-                if self._last_streamed and final and not final.startswith("Error:"):
+                if self._last_streamed and final:
                     self.last_result_displayed = True
                 return final
 
+            had_tool_calls = True
             any_succeeded = False
             any_mutated = False
             for tool_call in response.tool_calls:
@@ -535,11 +564,17 @@ class DynamicCoordinator:
                             "请停止继续调用工具，直接用文字总结当前已完成内容、发现的问题与后续建议。"
                         )
                     else:
-                        return f"检测到循环或停滞（{reason}），用户已中止任务。"
+                        err = f"检测到循环或停滞（{reason}），用户已中止任务。"
+                        self._own_error = err
+                        return err
                 else:
-                    return f"检测到循环或停滞（{reason}），已自动停止。"
+                    err = f"检测到循环或停滞（{reason}），已自动停止。"
+                    self._own_error = err
+                    return err
 
-        return f"已达到最大轮数 ({max_limit})，任务可能未完成。"
+        err = f"已达到最大轮数 ({max_limit})，任务可能未完成。"
+        self._own_error = err
+        return err
     
     async def _scan_workspace(self) -> str:
         try:
@@ -568,6 +603,7 @@ class DynamicCoordinator:
     ) -> Message:
         stats.record_call(role=agent.role.value)
         self._last_streamed = False
+        self._call_error = None
         try:
             with ui.create_live_session() as session:
                 def on_content(c: str):
@@ -587,6 +623,7 @@ class DynamicCoordinator:
             stats.record_usage(agent.role.value, getattr(response, "usage", None))
             return response
         except Exception as e:
+            self._call_error = str(e)
             console.print(f"模型 {agent.role.value} 调用出错：{e}", style="red", markup=False)
             return Message(role=Role.ASSISTANT, content=f"Error: {e}")
     

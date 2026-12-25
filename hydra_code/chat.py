@@ -263,11 +263,10 @@ class ChatSession:
         )
 
         self.last_response = result or ""
+        self.last_error = self.coordinator.last_error
         console.print()
         if result and not self.coordinator.last_result_displayed:
             console.print(Markdown(result))
-        if isinstance(result, str) and result.startswith("Error:"):
-            self.last_error = result
 
         self.memory.add_message(MessageType.ASSISTANT, result or "")
 
@@ -313,6 +312,7 @@ class ChatSession:
         )
         result_content = await leader.execute(user_input, context_str)
         self.last_response = result_content or ""
+        self.last_error = leader.last_error
 
         console.print()
         console.print(Markdown(result_content))
@@ -344,6 +344,7 @@ class ChatSession:
         previous_plan: str = "",
     ) -> str:
         """在临时只读规划门禁下调研工作区并生成结构化中文执行方案。"""
+        self.last_error = None
         agent = self._select_plan_agent()
         if agent is None:
             self.last_error = "没有可用于规划的模型，请检查配置。"
@@ -663,6 +664,7 @@ class ChatSession:
         wrapping_up = False
         hit_limit = False
         step = 0
+        had_tool_calls = False
         last_reply_text = ""
 
         while max_turns is None or step < max_turns:
@@ -705,7 +707,9 @@ class ChatSession:
                 stats.record_usage(role, getattr(response, "usage", None))
 
                 if not (response.tool_calls or stream_buffer or response.content):
-                    console.print("[yellow]模型返回了空响应，已停止。[/yellow]")
+                    if not had_tool_calls and not last_reply_text:
+                        self.last_error = "模型返回了空响应，已停止。"
+                        console.print("[yellow]模型返回了空响应，已停止。[/yellow]")
                     break
 
                 self.memory.add_message(
@@ -723,6 +727,7 @@ class ChatSession:
                 if wrapping_up or not response.tool_calls:
                     break
 
+                had_tool_calls = True
                 any_succeeded, any_mutated = await self._process_tool_calls(response.tool_calls)
                 action, reason = loop_detector.record_turn(
                     response.tool_calls,
@@ -755,6 +760,7 @@ class ChatSession:
                                 "请停止继续调用工具，直接用文字总结当前已完成内容、发现的问题与后续建议。"
                             )
                         else:
+                            self.last_error = f"检测到循环或停滞（{reason}），用户已中止任务。"
                             console.print("[yellow]已中止当前任务。[/yellow]")
                             break
                     else:
@@ -773,7 +779,8 @@ class ChatSession:
             hit_limit = True
 
         if hit_limit and max_turns is not None:
-            console.print(f"[yellow]已达到最大轮数 ({max_turns})，任务可能未完成。[/yellow]")
+            self.last_error = f"已达到最大轮数 ({max_turns})，任务可能未完成。"
+            console.print(f"[yellow]{self.last_error}[/yellow]")
         if last_reply_text and not self.last_response:
             self.last_response = last_reply_text
         non_sys_chars = sum(self._message_size(m) for m in self.messages if m.role != Role.SYSTEM)

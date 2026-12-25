@@ -190,7 +190,7 @@ flowchart TD
 ### Parallel 模式升级
 - **文件所有权自动分批与加锁**：`ModuleSpec` 增加 `target_files`，规划后通过 `_split_conflicting_batches()` 将存在路径/父子目录重叠的模块自动拆到后续批次；执行期按排序后的规范化路径集合加锁（防死锁），彻底修复旧版“锁模块名不锁文件”的漏洞。
 - **复用 `RunRecord` 客观执行账单**：将 Leader 模式的客观账单、上下文 60k 极高阈值保底与 `work_history`/`memory` 同步机制直接复用到 Parallel 的实现、修复与整合三阶段。
-- **显式协作协议与领域推断**：提示词明确写出 `[DISCOVERY: interface]` 与 `[REQUEST_HELP: role]` 标签语法（并支持 `chat` 角色）；强制 `/parallel` 时基于请求轻量推断 `coding` / `content` 领域。
+- **显式协作协议与领域推断**：早期通过 `[DISCOVERY]` / `[REQUEST_HELP]` 文本标签协作（0.9.x 已升级为第 17 节的结构化协作工具 `share_discovery` / `request_help`）；强制 `/parallel` 时基于请求轻量推断 `coding` / `content` 领域。
 - **消除多余的二次 Opus 总结调用**：要求整合阶段完成验证后直接输出最终报告，省去一次仅看 `final_content[:3000]` 的重复高价调用，并配合 `_last_streamed` 防止重复打印。
 
 ---
@@ -260,3 +260,36 @@ flowchart TD
    - 拆分“本轮统计”与“本会话累计统计”（`/clear` 清零）；`models`/内联角色支持可选 `input_price_per_1m`、`output_price_per_1m`、`cached_price_per_1m`、`currency`（未配置时不估算费用，避免虚构数字）；非交互 `--output-format json` 抑制装饰输出并返回单条纯净 JSON（含响应、分角色 Token、估算费用、耗时与文件变更清单），可直接支撑毕业设计批量自动化对比实验。
 6. **轻量 AST 符号级 Repo Map（`codebase/repo_map.py`）**：
    - Python 使用标准库 `ast` 零依赖提取顶层类（含核心方法）与函数签名，JS/TS/Go/Rust/Java 等使用轻量正则提取声明，受控预算（前 25 个源码文件、≤3,500 字）注入 `SmartContext.get_lightweight_context()`，减少首轮探索轮数。
+
+---
+
+## 17. 多代理通信协议加固（从文本标签到结构化工具化通信）
+
+针对代码审计发现的 Parallel 同角色锁穿透、文本标签正则截断、Helper“盲人求助”及 Leader 并发越界与信息失真问题，对两种协作模式的通信机制做了系统加固：
+
+1. **资源锁归属与线程安全（Parallel）**：
+   - 修正 `CollaborationState` 资源锁持有者为唯一 `f"{task.id}:{module.name}"`（不再用角色名，防止同角色并发模块互相穿透或提前释放对方锁），并引入原子 `acquire_all()` / `release_all()` 避免部分持锁死锁；`discoveries` 与 `shared_changes` 读写全面加锁。
+2. **结构化工具替代文本标签协议（Parallel）**：
+   - 废弃易被代码方括号（如 `list[str]`）截断的 `[DISCOVERY:]` / `[REQUEST_HELP:]` 正则解析，改为向 Worker 注入 `share_discovery(kind, summary)` 与 `request_help(target_role, question, relevant_files?)`（在编排层直接分发，不经工具确认门禁误拦）。
+   - `share_discovery` 支持同轮多条、运行期增量同步到其他模块的 `Role.TOOL` 上下文，并完整透传给 `_repair_module()` 与 `_integrate_modules()`；`request_help` 自动预读相关文件、附带客观账单与共享发现，并向 Helper 开放纯本地只读工具（限制最多 `2` 次/模块、`4` 步/次，禁止自问）。
+   - 在 Parallel 的实现、修复与整合三个循环接入 `LoopDetector`，并将硬编码的 `"Pro"`/`"Opus"` 阶段标题改为动态实际角色名。
+3. **并发写范围硬保护与通信保真度（Leader & Parallel）**：
+   - 同轮并发子任务（均声明不重叠 `target_files`）执行期间，工具层校验写/改/删/移/复制目标路径是否位于声明范围内，越界即阻断并提示上报（串行委派保持灵活）。
+   - `RunRecord` 新增 `last_error_detail` 记录最近失败工具/命令尾部摘要；Worker 汇报及 Parallel 跨模块参考统一采用头尾保留截断（`clip_head_tail`），确保结尾结论与报错栈不被裁掉。
+   - Leader `review_task(escalate_to=...)` 移交时附带前序 Worker 排查汇报片段，完成任务时向 `_shared_changes` 补充核心结果摘要，减少接棒模型与后续 Worker 的重复探索。
+
+---
+
+## 18. 单所有权错误传播与非交互成功/失败边界统一
+
+1. **问题背景**：
+   - 此前 Leader 路径在返回错误文本时未设置 `last_error`，导致非交互 CLI 退出码仍为 `0` 且 `--output-format json` 返回 `"ok": true`；同时 `ChatSession` 曾依赖 `result.startswith("Error:")` 做文本前缀嗅探，既会漏判中文报错，又会误判合法以 `"Error:"` 开头的解释型答复，直接影响脚本、CI 与自动化评测的可信度。
+2. **单所有权错误归属（避免双份状态与覆盖根因）**：
+   - 各叶子执行器（`LeaderCollaborator`、`ParallelCollaborator`、单模型主循环、`DynamicCoordinator._quick_response`）各自独占错误状态；`DynamicCoordinator.last_error` 设计为只读 `@property`，当存在 `_last_delegate` 时无损透传其 `last_error`，否则返回 `_own_error`。
+   - `ChatSession.process_message` 每轮开头重置 `self.last_error = None` 防止跨轮残留，结束时直接承接底层结构化错误并彻底废除文本前缀猜测。
+3. **任务失败与静默收尾的明确边界**：
+   - **判为失败**：无可用模型、API/架构设计/整合异常、环路停滞或用户中止、达到最大轮数或整合步数上限（`ParallelCollaborator.MAX_INTEGRATION_STEPS = 30`）、以及零动作空响应（包括收紧后的两处边界：Leader 委派子任务全部失败后连续空响应、Parallel 整合阶段未调用工具且无正文的空响应）。
+   - **判为成功**：工具成功执行后次轮模型无额外文字的静默完成、正当以 `"Error:"` 开头的答复、以及 Parallel 单模块失败但经 `_repair_module` 修复并整合成功。
+4. **非交互判定单一真源与回归验证**：
+   - `cli._run_once` 使用同一布尔条件 `ok = session.last_error is None` 同步决定进程退出码（`0`/`1`）与 JSON 的 `"ok"`/`"error"` 字段。
+   - 新增离线端到端回归测试矩阵 `tests/test_error_propagation.py`，通过 `cli._run_once(..., output_format="json")` 覆盖单模型、Auto、Leader、Parallel 的全部失败入口、原始错误保留、无跨轮残留及静默完成场景。

@@ -5,8 +5,8 @@
 
 import asyncio
 import json
-import re
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Optional
 from enum import Enum
 
@@ -25,14 +25,23 @@ from .leader import (
     _normalize_target_files,
     _paths_conflict,
 )
+from .loop_guard import LoopDetector, build_loop_warning_message
 from .roles import ModelRole, ROLE_PROFILES
-from .state import CollaborationState, Discovery
-from .utils import extract_json as _extract_json
-from ..clients import Message, Role, ToolCall
-from ..tools import ToolRegistry, ToolResult
+from .state import CollaborationState
+from .utils import clip_head_tail, extract_json as _extract_json, is_within_target_files
+from ..clients import Message, Role, ToolCall, ToolDefinition
+from ..codebase.ignore import is_binary_file
+from ..tools import READ_ONLY_TOOLS, ToolRegistry, ToolResult
 from .. import stats
 from ..todo import TodoList, TaskStatus as TodoStatus
 from ..ui import console, ui, TodoListRenderer
+
+MAX_HELP_CALLS_PER_MODULE = 2
+MAX_HELPER_STEPS = 4
+_WRITE_GUARD_TOOLS = frozenset({
+    "write_file", "edit_file", "delete_file", "move_file", "copy_file", "create_directory",
+})
+_COLLAB_TOOL_NAMES = frozenset({"share_discovery", "request_help"})
 
 
 class TaskStatus(Enum):
@@ -74,6 +83,8 @@ class ArchitecturePlan:
 
 class ParallelCollaborator:
     """设计、并行执行并整合模块计划。"""
+
+    MAX_INTEGRATION_STEPS = 30
     
     def __init__(
         self,
@@ -101,6 +112,8 @@ class ParallelCollaborator:
         self._design_error: str = ""
         self.last_result_displayed: bool = False
         self._last_streamed: bool = False
+        self.last_error: Optional[str] = None
+        self._last_call_error: Optional[str] = None
 
     def _pick_agent(self, preferred: tuple[ModelRole, ...]) -> Optional[Any]:
         """按优先级返回第一个可用的模型代理。"""
@@ -220,12 +233,73 @@ class ParallelCollaborator:
                 result[i] = replace(msg, content=new_content, reasoning_content=None)
         return result
 
+    @staticmethod
+    def _extract_error_tail(text: str, max_chars: int = 300) -> str:
+        single = " ".join((text or "").replace("\r", " ").replace("\n", " ").split())
+        if len(single) <= max_chars:
+            return single
+        return "..." + single[-max_chars:]
+
+    def _check_write_scope(
+        self,
+        tool_call: ToolCall,
+        allowed_write_files: Optional[list[str]],
+    ) -> Optional[str]:
+        if not allowed_write_files or tool_call.name not in _WRITE_GUARD_TOOLS:
+            return None
+        args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+        candidates: list[str] = []
+        if tool_call.name == "move_file":
+            for key in ("source", "destination"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val.strip())
+        elif tool_call.name == "copy_file":
+            val = args.get("destination")
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+        else:
+            for key in ("file_path", "path", "directory_path"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val.strip())
+                    break
+
+        root = Path(self.working_dir).resolve()
+        for raw in candidates:
+            target = Path(raw)
+            if target.is_absolute():
+                try:
+                    rel = target.resolve().relative_to(root).as_posix()
+                except (OSError, ValueError):
+                    return (
+                        f"并发写保护：路径 '{raw}' 超出工作区或声明的 target_files 范围 "
+                        f"({', '.join(allowed_write_files)})。请勿修改其他模块文件，可通过 share_discovery 上报。"
+                    )
+            else:
+                rel = raw
+            if not is_within_target_files(rel, allowed_write_files):
+                return (
+                    f"并发写保护：路径 '{raw}' 不在当前模块声明的 target_files 范围内 "
+                    f"({', '.join(allowed_write_files)})。请勿越界修改共享文件，可通过 share_discovery 记录待整合处理。"
+                )
+        return None
+
     async def _run_tool(
         self,
         tool_call: ToolCall,
         role: str,
         record: Optional[RunRecord] = None,
+        *,
+        allowed_write_files: Optional[list[str]] = None,
     ) -> ToolResult:
+        scope_err = self._check_write_scope(tool_call, allowed_write_files)
+        if scope_err:
+            if record is not None:
+                _append_unique(record.failed_tools, f"{tool_call.name}(越界)")
+                record.last_error_detail = self._extract_error_tail(scope_err)
+            return ToolResult(False, "", scope_err)
+
         result = await self.tool_registry.execute(
             tool_call, self.working_dir, role=role
         )
@@ -243,12 +317,16 @@ class ParallelCollaborator:
                     _append_unique(record.denied_tools, tool_call.name)
                 elif not result.success:
                     _append_unique(record.failed_tools, f"run_command({short_cmd})")
-            if result.success and self.work_history is not None and cmd:
-                self.work_history.add_command(cmd)
+                    record.last_error_detail = self._extract_error_tail(result.error or result.output)
+            if result.success:
+                self.state.record_change(f"[{role}] 命令 `{short_cmd}` (ok)")
+                if self.work_history is not None and cmd:
+                    self.work_history.add_command(cmd)
         elif result.success:
             if tool_call.name == "write_file" and path:
                 if record is not None:
                     _append_unique(record.files_created, path)
+                self.state.record_change(f"[{role}] 创建/写入 {path}")
                 if self.work_history is not None:
                     self.work_history.add_file_created(path)
                 if self.memory is not None and hasattr(self.memory, "files_created"):
@@ -256,6 +334,7 @@ class ParallelCollaborator:
             elif tool_call.name == "edit_file" and path:
                 if record is not None:
                     _append_unique(record.files_modified, path)
+                self.state.record_change(f"[{role}] 修改 {path}")
                 if self.work_history is not None:
                     self.work_history.add_file_modified(path)
                 if self.memory is not None and hasattr(self.memory, "files_modified"):
@@ -263,15 +342,18 @@ class ParallelCollaborator:
             elif tool_call.name == "delete_file" and path:
                 if record is not None:
                     _append_unique(record.files_deleted, path)
+                self.state.record_change(f"[{role}] 删除 {path}")
             elif tool_call.name in ("move_file", "copy_file") and path:
                 if record is not None:
                     _append_unique(record.files_modified, path)
+                self.state.record_change(f"[{role}] {tool_call.name} {path}")
         elif record is not None:
             label = f"{tool_call.name}({path})" if path else tool_call.name
             if denied:
                 _append_unique(record.denied_tools, label)
             else:
                 _append_unique(record.failed_tools, label)
+                record.last_error_detail = self._extract_error_tail(result.error or result.output)
 
         return result
 
@@ -286,15 +368,21 @@ class ParallelCollaborator:
         self._design_error = ""
         self.last_result_displayed = False
         self._last_streamed = False
+        self.last_error = None
+        self._last_call_error = None
 
         if not self.agents:
+            self.last_error = "没有可用的模型"
             return "没有可用的模型"
 
-        ui.print_phase("架构设计", "Pro 分析需求并设计模块结构")
+        planner = self._pick_agent((ModelRole.OPUS, ModelRole.SONNET, ModelRole.PRO, ModelRole.FAST))
+        planner_label = planner.role.value if planner else "规划模型"
+        ui.print_phase("架构设计", f"{planner_label} 分析需求并设计模块结构")
         self.architecture = await self._design_architecture(user_request, context)
         
         if not self.architecture or not self.architecture.modules:
             msg = f"架构设计失败: {self._design_error}" if self._design_error else "架构设计失败"
+            self.last_error = msg
             ui.print_error(msg)
             return msg
         
@@ -307,7 +395,9 @@ class ParallelCollaborator:
         ui.print_phase("并行实现", "各模型并行实现模块")
         await self._parallel_execution(user_request, context)
         
-        ui.print_phase("整合验证", "Opus 整合所有模块")
+        integrator = self._pick_agent((ModelRole.OPUS, ModelRole.SONNET, ModelRole.PRO, ModelRole.FAST))
+        integrator_label = integrator.role.value if integrator else "整合模型"
+        ui.print_phase("整合验证", f"{integrator_label} 整合所有模块")
         result = await self._integrate_modules(user_request, context)
         
         console.print(TodoListRenderer(self.todo_list))
@@ -565,6 +655,7 @@ class ParallelCollaborator:
                 
                 coroutines = []
                 pairs = []
+                is_parallel_batch = len(batch) > 1
                 for module_name in batch:
                     task = self._find_task_by_module_name(module_name)
                     if task:
@@ -573,7 +664,14 @@ class ParallelCollaborator:
                             monitor.update_task(module.name, "等待中")
                             pairs.append((task, module))
                             coroutines.append(
-                                self._execute_module(task, module, user_request, context, monitor)
+                                self._execute_module(
+                                    task,
+                                    module,
+                                    user_request,
+                                    context,
+                                    monitor,
+                                    enforce_target_files=is_parallel_batch and bool(module.target_files),
+                                )
                             )
                 
                 if coroutines:
@@ -587,18 +685,60 @@ class ParallelCollaborator:
                             monitor.add_log(f"{module.name}: 执行异常 {outcome}")
                 
 
-    def _handle_discovery(self, task: ParallelTask, content: str, monitor: Any = None):
-        """解析并保存执行者共享的发现信息（仅记录状态，不刷出具体正文）。"""
-        match = re.search(r'\[DISCOVERY:\s*(\w+)\](.*?)(?=\[|$)', content, re.DOTALL)
-        if match:
-            discovery_type = match.group(1).strip()
-            discovery_content = match.group(2).strip()
-
-            self.state.discoveries.append(Discovery(task.role.value, discovery_type, discovery_content))
-            if monitor:
-                monitor.add_log(f"{task.name if hasattr(task, 'name') else task.role.value}: 已共享 {discovery_type} 发现")
-            else:
-                console.print(f"- {task.role.value} 已共享 {discovery_type} 发现", style="dim", markup=False)
+    def _build_worker_collab_tools(self, task_role: ModelRole) -> list[ToolDefinition]:
+        tools = [
+            ToolDefinition(
+                name="share_discovery",
+                description=(
+                    "Share a structured interface contract, constraint, or blocker with peer/downstream modules "
+                    "and the integrator. Prefer this tool over embedding special text tags."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "description": "Category such as interface, constraint, warning, or blocker.",
+                        },
+                        "summary": {
+                            "type": "string",
+                            "description": "Concise factual details (safe to include code/brackets).",
+                        },
+                    },
+                    "required": ["kind", "summary"],
+                },
+            )
+        ]
+        other_roles = [r.value for r in self.agents if r != task_role]
+        if other_roles:
+            tools.append(ToolDefinition(
+                name="request_help",
+                description=(
+                    f"Ask another model role for read-only technical help (max {MAX_HELP_CALLS_PER_MODULE} calls per module). "
+                    "The helper automatically receives relevant files and local read-only tools."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "target_role": {
+                            "type": "string",
+                            "enum": other_roles,
+                            "description": "Role of the peer/expert model to consult.",
+                        },
+                        "question": {
+                            "type": "string",
+                            "description": "Specific technical question or blocker.",
+                        },
+                        "relevant_files": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional workspace-relative files to preload for the helper.",
+                        },
+                    },
+                    "required": ["target_role", "question"],
+                },
+            ))
+        return tools
 
     async def _execute_module(
         self,
@@ -607,8 +747,10 @@ class ParallelCollaborator:
         user_request: str,
         context: str,
         monitor: Any = None,
+        *,
+        enforce_target_files: bool = False,
     ):
-        """带工具支持地执行单个模块。"""
+        """带工具与结构化协作协议地执行单个模块。"""
         agent = self.agents.get(task.role)
         if not agent:
             task.status = TaskStatus.FAILED
@@ -621,33 +763,24 @@ class ParallelCollaborator:
                 console.print(f"  ✗ {module.name}: 找不到 {task.role.value} 模型", style="red", markup=False)
             return
         
-        # 按字典序获取文件锁（未声明 target_files 时退回按模块名加锁）
+        # 使用 task.id + module.name 作为唯一锁归属，避免同角色并发模块互相穿透或误释放锁
+        owner_id = f"{task.id}:{module.name}"
         lock_keys = (
             sorted({_norm_rel_path(p) for p in module.target_files})
             if module.target_files
             else [module.name]
         )
         max_lock_retries = 10
-        acquired_keys: list[str] = []
         lock_acquired = False
-        for key in lock_keys:
-            got = False
-            for _ in range(max_lock_retries):
-                if self.state.acquire(key, task.role.value):
-                    got = True
-                    acquired_keys.append(key)
-                    break
-                if monitor:
-                    monitor.update_task(module.name, f"等待文件锁：{key}...")
-                await asyncio.sleep(1)
-            if not got:
+        for _ in range(max_lock_retries):
+            if self.state.acquire_all(lock_keys, owner_id):
+                lock_acquired = True
                 break
-        else:
-            lock_acquired = True
-            
+            if monitor:
+                monitor.update_task(module.name, f"等待文件锁：{', '.join(lock_keys[:2])}...")
+            await asyncio.sleep(1)
+
         if not lock_acquired:
-            for key in acquired_keys:
-                self.state.release(key, task.role.value)
             task.status = TaskStatus.FAILED
             self._update_todo_item(module.name, task.status)
             task.issues.append(f"无法获取文件锁: {', '.join(lock_keys)}")
@@ -660,6 +793,8 @@ class ParallelCollaborator:
 
         record = RunRecord()
         task.record = record
+        allowed_writes = module.target_files if (enforce_target_files and module.target_files) else None
+        owner_label = f"{module.name} ({task.role.value})"
         try:
             task.status = TaskStatus.IN_PROGRESS
             self._update_todo_item(module.name, task.status)
@@ -670,7 +805,6 @@ class ParallelCollaborator:
                 console.print(f"  > {module.name} ({task.role.value}) 开始执行", style="cyan", markup=False)
             
             interface_info = self._build_interface_info(module)
-            
             shared_ctx_info = self.state.get_relevant_context()
 
             tech_stack_instruction = ""
@@ -678,11 +812,13 @@ class ParallelCollaborator:
                 tech_stack_instruction = f"统一技术栈/风格要求: {self.architecture.tech_stack}\n请严格遵守此要求。"
             target_files_text = ", ".join(module.target_files) if module.target_files else "未限定（请仅修改本模块文件）"
             other_roles = [r.value for r in self.agents if r != task.role]
-            collab_protocol = "- 发现可供后续批次参考的重要接口或约定时，在回复中写：[DISCOVERY: interface] 具体内容"
+            collab_protocol = (
+                "- 发现可供其他模块、修复或整合阶段参考的接口/约束/风险时，调用工具 share_discovery(kind, summary)。"
+            )
             if other_roles:
                 collab_protocol += (
-                    f"\n- 遇到阻碍需要协助时，仅输出（勿同时调用工具）：[REQUEST_HELP: 角色名] 具体问题"
-                    f"（可用角色: {', '.join(other_roles)}）"
+                    f"\n- 遇到阻碍需要专家协助时，调用工具 request_help(target_role, question, relevant_files)"
+                    f"（每模块最多 {MAX_HELP_CALLS_PER_MODULE} 次；可用角色: {', '.join(other_roles)}）。"
                 )
     
             if self.domain == "content":
@@ -701,7 +837,7 @@ class ParallelCollaborator:
                 共享协作状态 (注意避免文件冲突):
                 {shared_ctx_info}
                 
-                可选协作协议:
+                协作工具协议:
                 {collab_protocol}
                 
                 要求:
@@ -734,7 +870,7 @@ class ParallelCollaborator:
                 共享协作状态 (注意避免文件冲突):
                 {shared_ctx_info}
                 
-                可选协作协议:
+                协作工具协议:
                 {collab_protocol}
                 
                 要求:
@@ -745,24 +881,48 @@ class ParallelCollaborator:
                 请使用工具完成代码实现。"""
     
                 messages = [
-                    Message(role=Role.SYSTEM, content=f"你是 {task.role.value} 模型，负责实现 {module.name} 模块。你可以使用所有工具。"),
+                    Message(role=Role.SYSTEM, content=f"你是 {task.role.value} 模型，负责实现 {module.name} 模块。你可以使用工作区工具与协作工具。"),
                     Message(role=Role.USER, content=prompt)
                 ]
             
-            tools = self.tool_registry.get_all_definitions()
-            
+            tools = self.tool_registry.get_all_definitions() + self._build_worker_collab_tools(task.role)
             max_iterations = 15
             tool_calls_count = 0
+            help_calls_used = 0
+            seen_discovery_idx = self.state.discovery_count()
+            loop_detector = LoopDetector()
+            pending_nudge: Optional[str] = None
             
             for i in range(max_iterations):
+                # 增量同步运行期间其他模块新发布的发现
+                if i > 0:
+                    new_disc = self.state.get_discoveries(since=seen_discovery_idx)
+                    if new_disc:
+                        seen_discovery_idx += len(new_disc)
+                        peer_disc = [d for d in new_disc if d.discoverer != owner_label]
+                        if peer_disc:
+                            sync_block = "\n".join(
+                                ["\n\n[新共享发现]"]
+                                + [f"- [{d.discoverer} | {d.discovery_type}] {d.content[:400]}" for d in peer_disc]
+                            )
+                            if messages and messages[-1].role == Role.TOOL:
+                                messages[-1] = replace(messages[-1], content=(messages[-1].content or "") + sync_block)
+                            else:
+                                pending_nudge = (pending_nudge + "\n" + sync_block) if pending_nudge else sync_block.strip()
+
                 record.steps_used += 1
                 step_msg = f"步骤 {i+1}/{max_iterations}"
                 if monitor:
                     monitor.update_task(module.name, step_msg)
+
+                req_messages = self._guard_messages(messages)
+                if pending_nudge:
+                    req_messages = list(req_messages) + [Message(role=Role.USER, content=pending_nudge)]
+                    pending_nudge = None
                 
                 response = await self._call_agent_with_tools(
                     agent, 
-                    self._guard_messages(messages), 
+                    req_messages,
                     tools, 
                     use_live_stream=False,
                     monitor=monitor,
@@ -795,17 +955,6 @@ class ParallelCollaborator:
                         console.print(f"  ✗ {module.name}: 空响应", style="red", markup=False)
                     return
 
-                if not response.tool_calls and "[REQUEST_HELP" in content:
-                    if monitor:
-                        monitor.update_task(module.name, "请求协助中")
-                    help_result = await self._handle_help_request(task, content, context, monitor=monitor)
-                    if help_result:
-                        messages.append(Message(role=Role.USER, content=f"帮助结果: {help_result}"))
-                        continue
-
-                if "[DISCOVERY" in content:
-                    self._handle_discovery(task, content, monitor=monitor)
-
                 if not response.tool_calls:
                     task.code_output = content
                     task.status = TaskStatus.COMPLETED
@@ -817,13 +966,82 @@ class ParallelCollaborator:
                     else:
                         console.print(f"  ✓ {module.name}: 已完成（{tool_calls_count} 次工具调用）", style="green", markup=False)
                     return
-                
+
+                any_succeeded = False
+                any_mutated = False
                 for tool_call in response.tool_calls:
                     tool_calls_count += 1
+                    args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+                    if tool_call.name in _COLLAB_TOOL_NAMES and tool_call.parse_error:
+                        messages.append(Message(
+                            Role.TOOL,
+                            f"Error: {tool_call.parse_error}。协作工具未执行，请重试。",
+                            tool_call_id=tool_call.id,
+                        ))
+                        continue
+                    if tool_call.name == "share_discovery":
+                        kind = str(args.get("kind") or "info").strip()
+                        summary = str(args.get("summary") or "").strip()
+                        if not summary:
+                            messages.append(Message(Role.TOOL, "Error: summary is required.", tool_call_id=tool_call.id))
+                        else:
+                            self.state.add_discovery(owner_label, kind, summary)
+                            any_succeeded = True
+                            if monitor:
+                                monitor.add_log(f"{module.name}: 已共享 {kind} 发现")
+                            messages.append(Message(
+                                Role.TOOL,
+                                f"已共享发现（{kind}），后续模块与整合阶段将收到此信息。",
+                                tool_call_id=tool_call.id,
+                            ))
+                    elif tool_call.name == "request_help":
+                        if help_calls_used >= MAX_HELP_CALLS_PER_MODULE:
+                            messages.append(Message(
+                                Role.TOOL,
+                                f"Error: 已达到单模块求助上限 ({MAX_HELP_CALLS_PER_MODULE})，请自行推进或通过 share_discovery 记录阻塞。",
+                                tool_call_id=tool_call.id,
+                            ))
+                        else:
+                            if monitor:
+                                monitor.update_task(module.name, "请求协助中")
+                            ok_help, help_text = await self._handle_help_tool(
+                                task, module, args, context, record, monitor=monitor
+                            )
+                            if ok_help:
+                                help_calls_used += 1
+                                any_succeeded = True
+                            messages.append(Message(Role.TOOL, help_text, tool_call_id=tool_call.id))
+                    else:
+                        if monitor:
+                            monitor.update_task(module.name, f"执行 {tool_call.name}")
+                        result = await self._run_tool(
+                            tool_call,
+                            agent.role.value,
+                            record=record,
+                            allowed_write_files=allowed_writes,
+                        )
+                        if result.success:
+                            any_succeeded = True
+                            if tool_call.name in _WRITE_GUARD_TOOLS:
+                                any_mutated = True
+                        messages.append(result.to_message(tool_call.id))
+
+                action, reason = loop_detector.record_turn(
+                    response.tool_calls,
+                    any_succeeded=any_succeeded,
+                    any_mutated=any_mutated,
+                )
+                if action == "warn":
+                    pending_nudge = build_loop_warning_message(reason, allow_ask_user=False)
+                elif action == "halt":
+                    record.error = f"检测到循环或停滞：{reason}"
+                    task.status = TaskStatus.FAILED
+                    task.issues.append(record.error)
+                    self._update_todo_item(module.name, task.status)
                     if monitor:
-                        monitor.update_task(module.name, f"执行 {tool_call.name}")
-                    result = await self._run_tool(tool_call, agent.role.value, record=record)
-                    messages.append(result.to_message(tool_call.id))
+                        monitor.update_task(module.name, "失败：循环停滞")
+                        monitor.add_log(f"{module.name}: 循环停滞已停止")
+                    return
 
             record.hit_max_steps = True
             task.status = TaskStatus.FAILED
@@ -835,8 +1053,7 @@ class ParallelCollaborator:
             else:
                 console.print(f"  ✗ {module.name}: 达到最大步数", style="red", markup=False)
         finally:
-            for key in acquired_keys:
-                self.state.release(key, task.role.value)
+            self.state.release_all(lock_keys, owner_id)
     
     async def _repair_module(
         self,
@@ -856,6 +1073,9 @@ class ParallelCollaborator:
         
         # 第一步：分析失败原因
         prev_ledger = _format_run_ledger(task.record) if task.record else "（无执行账单）"
+        discoveries_text = self.state.format_discoveries() or "（无）"
+        changes_list = self.state.get_changes()
+        changes_text = "\n".join(f"- {c}" for c in changes_list[-20:]) if changes_list else "（无）"
         analysis_prompt = f"""分析 {module.name} 模块失败的原因。
         
         用户需求: {user_request}
@@ -867,6 +1087,12 @@ class ParallelCollaborator:
         
         之前的错误日志:
         {chr(10).join(task.issues) if task.issues else '达到最大迭代次数'}
+
+        本轮已完成变更:
+        {changes_text}
+
+        各模块已共享发现:
+        {discoveries_text}
         
         上下文:
         {context}
@@ -891,7 +1117,7 @@ class ParallelCollaborator:
         
         要求:
         1. 使用工具创建或修改必要的文件。
-        2. 确保符合接口定义。
+        2. 确保符合接口定义与已共享发现。
         3. 解决分析中指出的问题。
         
         请直接行动。"""
@@ -901,12 +1127,18 @@ class ParallelCollaborator:
         tools = self.tool_registry.get_all_definitions()
         
         repair_record = RunRecord()
+        loop_detector = LoopDetector()
+        pending_nudge: Optional[str] = None
         max_iterations = 15
         for i in range(max_iterations):
             repair_record.steps_used += 1
             console.print(f"- {module.name}: 修复步骤 {i+1}/{max_iterations}", style="dim", markup=False)
+            req_messages = self._guard_messages(messages)
+            if pending_nudge:
+                req_messages = list(req_messages) + [Message(role=Role.USER, content=pending_nudge)]
+                pending_nudge = None
             response = await self._call_agent_with_tools(
-                opus, self._guard_messages(messages), tools, use_live_stream=False
+                opus, req_messages, tools, use_live_stream=False
             )
             messages.append(response)
             
@@ -924,61 +1156,129 @@ class ParallelCollaborator:
                 console.print(f"  ✓ {module.name}: 修复成功", style="green", markup=False)
                 return
             
+            any_succeeded = False
+            any_mutated = False
             for tool_call in response.tool_calls:
                 result = await self._run_tool(tool_call, opus.role.value, record=repair_record)
+                if result.success:
+                    any_succeeded = True
+                    if tool_call.name in _WRITE_GUARD_TOOLS:
+                        any_mutated = True
                 messages.append(result.to_message(tool_call.id))
 
-        repair_record.hit_max_steps = repair_record.steps_used >= max_iterations
+            action, reason = loop_detector.record_turn(
+                response.tool_calls,
+                any_succeeded=any_succeeded,
+                any_mutated=any_mutated,
+            )
+            if action == "warn":
+                pending_nudge = build_loop_warning_message(reason, allow_ask_user=False)
+            elif action == "halt":
+                repair_record.error = f"修复陷入循环或停滞：{reason}"
+                break
+
+        repair_record.hit_max_steps = repair_record.steps_used >= max_iterations and not repair_record.error
         task.record = repair_record
         console.print(f"  ✗ {module.name}: 修复失败", style="red", markup=False)
     
-    async def _handle_help_request(
+    def _preload_helper_files(self, raw_files: Any) -> str:
+        if not isinstance(raw_files, list) or not raw_files:
+            return ""
+        root = Path(self.working_dir).resolve()
+        blocks: list[str] = []
+        for raw in raw_files[:4]:
+            rel_str = str(raw or "").strip()
+            if not rel_str:
+                continue
+            try:
+                target = (root / rel_str.replace("\\", "/")).resolve()
+            except OSError:
+                continue
+            if not target.is_relative_to(root) or not target.is_file() or is_binary_file(target):
+                continue
+            try:
+                text = target.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            rel = target.relative_to(root).as_posix()
+            blocks.append(f'<file path="{rel}">\n{clip_head_tail(text, 3000)}\n</file>')
+        return "\n\n".join(blocks)
+
+    async def _handle_help_tool(
         self,
         task: ParallelTask,
-        content: str,
+        module: ModuleSpec,
+        args: dict[str, Any],
         context: str,
+        record: RunRecord,
         monitor: Any = None,
-    ) -> Optional[str]:
-        """处理模型间的动态协助请求。"""
-        # 解析协助请求标签
-        match = re.search(r'\[REQUEST_HELP:\s*(\w+)\s*\](.*?)(?=\[|$)', content, re.DOTALL)
-        if not match:
-            return None
-        
-        helper_role_str = match.group(1).lower()
-        help_content = match.group(2).strip()
-        
-        # 映射角色名称
+    ) -> tuple[bool, str]:
+        """处理结构化 request_help 工具调用：预读相关文件并向 Helper 开放只读工具。"""
+        question = str(args.get("question") or "").strip()
+        if not question:
+            return False, "Error: question is required."
+
+        target_raw = str(args.get("target_role") or "").strip().lower()
         role_map = {r.value: r for r in ModelRole}
-        
-        helper_role = role_map.get(helper_role_str)
-        if not helper_role:
-            return None
-        
+        helper_role = role_map.get(target_raw)
+        if helper_role is None:
+            return False, f"Error: 无效的 target_role '{target_raw}'。"
+        if helper_role == task.role:
+            return False, "Error: 不能向自己的角色发起 request_help，请选择其他可用角色。"
         helper = self.agents.get(helper_role)
         if not helper:
-            return f"请求的 {helper_role_str} 模型不可用"
-        
+            return False, f"Error: 请求的 {target_raw} 模型不可用。"
+
         if monitor:
-            monitor.add_log(f"{task.role.value} 请求 {helper_role.value} 协助")
+            monitor.add_log(f"{module.name} 请求 {helper_role.value} 只读协助")
         else:
-            console.print(f"- {task.role.value} 请求 {helper_role.value} 协助", style="dim", markup=False)
-        
-        prompt = f"""你的同事在实现模块时遇到了困难，请帮助解决。
+            console.print(f"- {module.name} 请求 {helper_role.value} 只读协助", style="dim", markup=False)
 
-求助内容: {help_content}
+        preloaded = self._preload_helper_files(args.get("relevant_files"))
+        discoveries_text = self.state.format_discoveries() or "（无）"
+        ledger_text = _format_run_ledger(record)
+        extra_files = f"\n\n相关文件预览:\n{preloaded}" if preloaded else ""
 
-上下文: {context}
-
-请提供具体的解决方案或代码建议。"""
-
+        prompt = (
+            f"你的同事（{module.name} / {task.role.value}）在实现模块时遇到阻碍，请基于事实协助解决。\n"
+            f"你可以使用本地只读工具（read_file/search_code/list_directory 等）进一步核查，禁止修改文件。\n\n"
+            f"求助问题: {question}\n\n"
+            f"求助者当前客观账单:\n{ledger_text}\n\n"
+            f"已共享发现:\n{discoveries_text}"
+            f"{extra_files}\n\n"
+            f"工作区上下文:\n{context}\n\n"
+            "请给出具体、可执行的解决方案或代码建议。"
+        )
         messages = [
-            Message(role=Role.SYSTEM, content=f"你是 {helper_role.value} 模型，正在帮助同事解决问题。"),
-            Message(role=Role.USER, content=prompt)
+            Message(role=Role.SYSTEM, content=f"你是 {helper_role.value} 专家，提供有事实依据的只读技术协助。"),
+            Message(role=Role.USER, content=prompt),
         ]
-        
-        response = await self._call_agent(helper, messages, use_live_stream=False)
-        return response
+        readonly_defs = [
+            d for d in self.tool_registry.get_all_definitions() if d.name in READ_ONLY_TOOLS
+        ]
+
+        last_reply = ""
+        for _ in range(MAX_HELPER_STEPS):
+            response = await self._call_agent_with_tools(
+                helper, messages, readonly_defs, use_live_stream=False
+            )
+            messages.append(response)
+            if response.content and response.content.strip():
+                last_reply = response.content.strip()
+            if not response.tool_calls:
+                return True, f"[{helper_role.value} 协助回复]\n{last_reply or '（无正文建议）'}"
+            for tc in response.tool_calls:
+                if tc.name not in READ_ONLY_TOOLS:
+                    messages.append(Message(
+                        Role.TOOL,
+                        f"Error: 协助模式仅允许本地只读工具，禁止执行 '{tc.name}'。",
+                        tool_call_id=tc.id,
+                    ))
+                    continue
+                result = await self.tool_registry.execute(tc, self.working_dir, role=helper_role.value)
+                messages.append(result.to_message(tc.id))
+
+        return True, f"[{helper_role.value} 协助回复]\n{last_reply or '（已完成只读排查但未产出最终总结）'}"
     
     async def _integrate_modules(
         self,
@@ -991,6 +1291,7 @@ class ParallelCollaborator:
         )
         
         if not opus:
+            self.last_error = "没有可用的整合模型"
             return "没有可用的整合模型"
         
         failed_modules = []
@@ -1020,10 +1321,14 @@ class ParallelCollaborator:
 接口: {module.interface}
 实现状态: {task.status.value}
 {ledger_text}
-Worker 汇报 (前 800 字符):
-{task.code_output[:800] if task.code_output else "(无输出)"}
+Worker 汇报:
+{clip_head_tail(task.code_output, 1200) if task.code_output else "(无输出)"}
 """)
         
+        discoveries_text = self.state.format_discoveries() or "（无）"
+        changes_list = self.state.get_changes()
+        changes_text = "\n".join(f"- {c}" for c in changes_list[-30:]) if changes_list else "（无）"
+
         tech_stack_instruction = ""
         if self.architecture and self.architecture.tech_stack:
             tech_stack_instruction = f"\n统一风格/技术栈: {self.architecture.tech_stack}"
@@ -1038,6 +1343,12 @@ Worker 汇报 (前 800 字符):
         
 用户需求: {user_request}
 {tech_stack_instruction}
+
+本轮已完成变更:
+{changes_text}
+
+各模块已共享发现:
+{discoveries_text}
 
 各章节摘要:
 {''.join(module_outputs)}
@@ -1054,6 +1365,12 @@ Worker 汇报 (前 800 字符):
         
 用户需求: {user_request}
 {tech_stack_instruction}
+
+本轮已完成变更:
+{changes_text}
+
+各模块已共享发现:
+{discoveries_text}
 
 各模块实现摘要:
 {''.join(module_outputs)}
@@ -1084,21 +1401,28 @@ Worker 汇报 (前 800 字符):
         last_reply = ""
         integration_failed = ""
         last_streamed = False
+        had_tool_calls = False
         integration_record = RunRecord()
         
         try:
-            max_iterations = 30
+            max_iterations = self.MAX_INTEGRATION_STEPS
+            loop_detector = LoopDetector()
+            pending_nudge: Optional[str] = None
             for i in range(max_iterations):
                 integration_record.steps_used += 1
                 console.print(f"- 整合步骤 {i+1}/{max_iterations}", style="dim", markup=False)
-                response = await self._call_agent_with_tools(opus, self._guard_messages(messages), tools)
+                req_messages = self._guard_messages(messages)
+                if pending_nudge:
+                    req_messages = list(req_messages) + [Message(role=Role.USER, content=pending_nudge)]
+                    pending_nudge = None
+                response = await self._call_agent_with_tools(opus, req_messages, tools)
                 messages.append(response)
                 last_streamed = self._last_streamed
                 
-                if response.content and response.content.startswith("Error:"):
+                if self._last_call_error:
                     console.print(f"  整合: {response.content}", style="red", markup=False)
                     if not response.tool_calls:
-                        integration_failed = response.content
+                        integration_failed = self._last_call_error
                         break
                 elif response.content:
                     last_reply = response.content
@@ -1106,19 +1430,43 @@ Worker 汇报 (前 800 字符):
                 if not response.tool_calls:
                     break
                 
+                had_tool_calls = True
+                any_succeeded = False
+                any_mutated = False
                 for tool_call in response.tool_calls:
                     result = await self._run_tool(tool_call, opus.role.value, record=integration_record)
+                    if result.success:
+                        any_succeeded = True
+                        if tool_call.name in _WRITE_GUARD_TOOLS:
+                            any_mutated = True
                     messages.append(result.to_message(tool_call.id))
+
+                action, reason = loop_detector.record_turn(
+                    response.tool_calls,
+                    any_succeeded=any_succeeded,
+                    any_mutated=any_mutated,
+                )
+                if action == "warn":
+                    pending_nudge = build_loop_warning_message(reason, allow_ask_user=False)
+                elif action == "halt":
+                    integration_failed = f"整合阶段检测到循环或停滞（{reason}），已停止。"
+                    break
+            else:
+                integration_failed = f"整合阶段已达到最大步数 ({max_iterations})，任务可能未完成。"
         except Exception as e:
             console.print(f"整合过程出错: {e}", style="red", markup=False)
-            integration_failed = f"Error: {e}"
+            integration_failed = str(e)
         
         final_content = last_reply
-        if integration_failed and not final_content.strip():
-            self.last_result_displayed = False
-            return integration_failed
+        if not integration_failed and not final_content.strip() and not had_tool_calls:
+            integration_failed = "整合阶段模型返回了空响应。"
+        if integration_failed:
+            self.last_error = integration_failed
+            if not final_content.strip():
+                self.last_result_displayed = False
+                return integration_failed
         self.last_result_displayed = bool(
-            last_streamed and final_content and not final_content.startswith("Error:")
+            last_streamed and final_content and not integration_failed
         )
         return final_content or "整合已完成。"
     
@@ -1137,7 +1485,7 @@ Worker 汇报 (前 800 字符):
                 if task and task.record:
                     info.append(_format_run_ledger(task.record))
                 if task and task.code_output:
-                    info.append(f"实现参考:\n{task.code_output[:800]}")
+                    info.append(f"实现参考:\n{clip_head_tail(task.code_output, 1000)}")
         
         return "\n".join(info) if info else "无其他模块接口"
     
@@ -1217,6 +1565,7 @@ Worker 汇报 (前 800 字符):
         role_name = agent.role.value if hasattr(agent, 'role') else 'unknown'
         stats.record_call(role=role_name)
         self._last_streamed = False
+        self._last_call_error = None
         
         try:
             if use_live_stream:
@@ -1272,6 +1621,8 @@ Worker 汇报 (前 800 字符):
                 stats.record_usage(role_name, getattr(response, "usage", None))
                 return response
         except asyncio.TimeoutError:
-            return Message(role=Role.ASSISTANT, content=f"Error: API调用超时 ({timeout}秒)")
+            self._last_call_error = f"API调用超时 ({timeout}秒)"
+            return Message(role=Role.ASSISTANT, content=f"Error: {self._last_call_error}")
         except Exception as e:
+            self._last_call_error = str(e)
             return Message(role=Role.ASSISTANT, content=f"Error: {e}")

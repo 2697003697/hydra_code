@@ -2,6 +2,21 @@
 
 所有重要变更将在此文件中记录。
 
+## [0.9.1] - 2026-12-25
+
+### Leader 与 Parallel 模型间通信修复与加固
+
+- **Parallel 锁归属与线程安全修复**：资源锁归属由角色名改为唯一 `f"{task.id}:{module.name}"`，新增原子 `acquire_all()`/`release_all()` 避免同角色并发穿透、误释放与死锁；`CollaborationState` 的 `discoveries` 与 `shared_changes` 全面加锁。
+- **结构化协作工具替代文本标签**：废弃脆弱的 `[DISCOVERY:]` / `[REQUEST_HELP:]` 正则解析，改为向 Parallel Worker 注入 `share_discovery` 与 `request_help` 工具（编排层直接分发）；支持方括号安全内容、运行期增量同步发现及透传至修复/整合阶段；`request_help` 自动预读 `relevant_files` 并向 Helper 开放只读工具（上限 2 次/模块、4 步/次，禁止自问）。
+- **并发写保护与 `LoopDetector` 覆盖**：Leader 同轮并发委派与 Parallel 多模块并发批次启用 `target_files` 写范围保护（串行委派保持灵活）；Parallel 实现、修复与整合三阶段接入 `LoopDetector`，阶段标题改为动态实际角色名。
+- **通信保真度与升级交接增强**：`RunRecord` 新增 `last_error_detail` 尾部摘要；Worker 汇报与跨模块参考统一改为头尾保留截断（`clip_head_tail`）；Leader `escalate_to` 升级移交附带前序 Worker 排查汇报，完成时向 `_shared_changes` 写入简短结果摘要。
+
+### 单所有权错误传播与全模式退出码统一
+
+- **单所有权错误传播链路**：`LeaderCollaborator` 与 `ParallelCollaborator` 显式维护 `last_error`，`DynamicCoordinator.last_error` 通过只读 `@property` 无损透传当前委托对象或 `_own_error`（避免重复维护或覆盖原始原因）；`ChatSession` 每轮清零 `last_error` 并移除脆弱的 `startswith("Error:")` 文本前缀猜测。
+- **失败与静默收尾边界收紧**：明确区分真实失败（无模型、API/架构设计/整合异常、环路停滞、达到轮数或 `ParallelCollaborator.MAX_INTEGRATION_STEPS` 步数上限、零动作空响应——含 Leader 子任务全失败后连续空响应与 Parallel 整合阶段零动作空响应）与合法完成（工具执行后无额外文字的静默完成、正当以 `Error:` 开头的答复、失败模块经修复后成功整合）。
+- **CLI 退出码与 JSON `ok` 统一及回归覆盖**：`cli._run_once` 使用单一 `ok = session.last_error is None` 同步驱动退出码（`0`/`1`）与 `--output-format json` 的 `"ok"`/`"error"` 字段；新增 `tests/test_error_propagation.py` 覆盖单模型、Auto、Leader、Parallel 全失败入口与静默完成端到端用例。
+
 ## [0.9.0] - 2026-12-25
 
 ### 上下文增强、只读规划、细粒度权限与评测可观测性
