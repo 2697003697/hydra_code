@@ -4,10 +4,15 @@ Hydra Code 的主 CLI 入口点。
 
 import argparse
 import asyncio
+import json
 import sys
+import time
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 from rich.box import ROUNDED
+from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
@@ -54,7 +59,9 @@ def print_help():
   [cyan]/parallel[/cyan]    - 多模型分批并行协作
   [cyan]/leader \\[role][/cyan] - Leader 主从协作（默认：opus，支持按需澄清与环路检测）
   [cyan]/auto[/cyan]        - 自动路由协作
-  [cyan]/stats[/cyan]       - API 调用与 Token 统计
+  [cyan]/stats[/cyan]       - API 调用、Token 与费用统计（本轮 + 会话累计）
+  [cyan]/plan \\[需求][/cyan] - 只读规划模式（无参数切换开关，带需求生成方案并确认执行）
+  [cyan]/compact \\[重点][/cyan] - 优先调用经济模型语义压缩对话上下文
   [cyan]/diff[/cyan]        - 查看最近一轮文件变更 Diff
   [cyan]/undo \\[n][/cyan]    - 回滚最近的文件变更
   [cyan]/sessions[/cyan]    - 列出已保存的会话
@@ -69,8 +76,8 @@ def print_help():
   hydra 或模式命令加 [cyan]-y/--yes[/cyan] 开启全量自动确认，仅本次会话有效。
 
 [bold]输入与补全:[/bold]
-  支持多行粘贴（不拆包）、[cyan]Alt+Enter / Ctrl+J[/cyan] 换行、[cyan]Tab[/cyan] 补全命令与 [cyan]@文件[/cyan]。
-  非交互管道模式：例如 [cyan]git diff | hydra "审查改动"[/cyan]。
+  支持多行粘贴（不拆包）、[cyan]Alt+Enter / Ctrl+J[/cyan] 换行、[cyan]Tab[/cyan] 补全命令与 [cyan]@文件[/cyan]（提交时自动预读注入）。
+  非交互管道模式：例如 [cyan]git diff | hydra "审查改动"[/cyan]；评测导出：[cyan]hydra --output-format json "任务"[/cyan]。
 
 [bold]角色与模式说明:[/bold]
   [yellow]Fast[/yellow]    - 轻量经济档：路由分类、简单问答、搜索、小改动与测试
@@ -296,6 +303,7 @@ async def run_interactive(
     max_turns: int | None = None,
 ):
     """运行交互式命令行会话。"""
+    stats.reset_session_stats()
     working_dir = working_dir or (Path(config.working_directory) if config.working_directory else Path.cwd())
     session = _create_session(config, working_dir, auto_approve, max_turns=max_turns, interactive=None)
 
@@ -321,11 +329,16 @@ async def run_interactive(
                 console.print()
                 if prompt_session is not None:
                     raw_input = await prompt_session.prompt_async(
-                        build_prompt_message(session.mode_label, session.auto_approve)
+                        build_prompt_message(session.mode_label, session.auto_approve, session.plan_mode)
                     )
                     user_input = raw_input.strip()
                 else:
-                    tag = f"[{session.mode_label} | 自动确认]" if session.auto_approve else f"[{session.mode_label}]"
+                    tag_parts = [session.mode_label]
+                    if session.plan_mode:
+                        tag_parts.append("规划")
+                    if session.auto_approve:
+                        tag_parts.append("自动确认")
+                    tag = f"[{' | '.join(tag_parts)}]"
                     user_input = Prompt.ask(f"[cyan]{tag}[/cyan] [bold green]>[/bold green]").strip()
 
                 if not user_input:
@@ -407,8 +420,9 @@ async def run_interactive(
 
                             console.print(f"[green]角色 '{role_name}' 已切换为模型 '{model_name}'。[/green]")
 
-                            # 就地重建模型客户端，保留当前模式、历史和自动确认状态
+                            # 就地重建模型客户端，保留当前模式、历史和自动确认状态，并同步单价
                             session.coordinator.reload_agents()
+                            stats.configure_pricing(config.get_all_role_pricing())
                         else:
                             console.print("[yellow]用法: /model list 或 /model use <role> <model_name>[/yellow]")
                     elif command == "/yes":
@@ -464,15 +478,57 @@ async def run_interactive(
 
                         session.set_mode(mode, leader_role=leader_role)
                     elif command == "/stats":
-                        s = stats.get_stats()
                         console.print(Panel(
-                            Text(s.get_summary()),
+                            Text(stats.get_combined_summary()),
                             title=Text("API 调用统计", style="bold cyan"),
                             title_align="left",
                             border_style="cyan",
                             box=ROUNDED,
                             padding=(0, 1),
                         ))
+                    elif command == "/compact":
+                        focus = parts[1].strip() if len(parts) > 1 else ""
+                        ok, msg = await session.compact_conversation(focus)
+                        console.print(msg, style="green" if ok else "yellow", markup=False)
+                    elif command == "/plan":
+                        plan_req = parts[1].strip() if len(parts) > 1 else ""
+                        if not plan_req:
+                            session.plan_mode = not session.plan_mode
+                            state_msg = (
+                                "已进入只读规划模式（仅开放本地只读工具，再次输入 /plan 退出）"
+                                if session.plan_mode
+                                else "已退出只读规划模式，恢复执行工具"
+                            )
+                            console.print(f"[green]{state_msg}[/green]")
+                        else:
+                            stats.reset_stats()
+                            session.coordinator.tool_registry.begin_turn(plan_req[:60])
+                            ui.print_turn_header("只读规划模式 (/plan)")
+                            feedback = ""
+                            prev_plan = ""
+                            while True:
+                                plan_text = await session.generate_plan(
+                                    plan_req,
+                                    revision_feedback=feedback,
+                                    previous_plan=prev_plan,
+                                )
+                                console.print()
+                                console.print(Markdown(plan_text))
+                                choice, feedback = await ui.confirm_plan_execution(plan_text)
+                                if choice == "execute":
+                                    session.plan_mode = False
+                                    exec_prompt = (
+                                        f"{plan_req}\n\n"
+                                        f"请严格按以下已批准方案执行并完成验证：\n{plan_text}"
+                                    )
+                                    await session.process_message(exec_prompt)
+                                    session.save_to_store()
+                                    break
+                                if choice == "revise":
+                                    prev_plan = plan_text
+                                    continue
+                                console.print("[dim]已取消执行该方案。[/dim]")
+                                break
                     else:
                         console.print(f"[red]未知命令: {command}[/red]")
                         console.print("[dim]输入 /help 查看可用命令[/dim]")
@@ -504,17 +560,55 @@ async def _run_once(
     prompt: str,
     *,
     max_turns: int | None = None,
+    output_format: str = "text",
 ) -> int:
-    """执行单次非交互请求并在出错时返回非零退出码。"""
+    """执行单次非交互请求并在出错时返回非零退出码；支持 JSON 结构化输出。"""
+    stats.reset_session_stats()
+    started_at = time.time()
     session = _create_session(config, working_dir, auto_approve, max_turns=max_turns, interactive=False)
+    is_json = output_format == "json"
+    prev_quiet = console.quiet
     try:
-        await session.process_message(prompt)
+        if is_json:
+            console.quiet = True
+            with redirect_stdout(StringIO()):
+                await session.process_message(prompt)
+        else:
+            await session.process_message(prompt)
         session.save_to_store()
+        if is_json:
+            console.quiet = prev_quiet
+            payload = {
+                "ok": session.last_error is None,
+                "mode": session.mode_label,
+                "response": session.last_response,
+                "error": session.last_error,
+                "elapsed_seconds": round(time.time() - started_at, 3),
+                "stats": stats.get_session_stats().to_dict(),
+                "files_created": list(session.work_history.files_created),
+                "files_modified": list(session.work_history.files_modified),
+            }
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         return 1 if session.last_error else 0
     except Exception as e:
-        console.print(f"错误：{e}", style="red", markup=False)
+        if is_json:
+            console.quiet = prev_quiet
+            payload = {
+                "ok": False,
+                "mode": session.mode_label,
+                "response": session.last_response,
+                "error": str(e),
+                "elapsed_seconds": round(time.time() - started_at, 3),
+                "stats": stats.get_session_stats().to_dict(),
+                "files_created": list(session.work_history.files_created),
+                "files_modified": list(session.work_history.files_modified),
+            }
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        else:
+            console.print(f"错误：{e}", style="red", markup=False)
         return 1
     finally:
+        console.quiet = prev_quiet
         await session.aclose()
 
 
@@ -550,6 +644,12 @@ def main():
         type=int,
         default=None,
         help="仅本次会话设置最大轮数（0 表示交互不限、非交互默认 50；正整数为硬上限）",
+    )
+    parser.add_argument(
+        "--output-format",
+        choices=["text", "json"],
+        default="text",
+        help="非交互模式输出格式（text 或 json，json 便于自动化评测）",
     )
     parser.add_argument(
         "--roles",
@@ -609,10 +709,18 @@ def main():
         prompt = f"{prompt}\n\n---\n{stdin_text}" if prompt else stdin_text
 
     if prompt:
-        exit_code = asyncio.run(_run_once(config, working_dir, args.yes, prompt, max_turns=args.max_turns))
+        if args.output_format == "json":
+            exit_code = asyncio.run(
+                _run_once(config, working_dir, args.yes, prompt, max_turns=args.max_turns, output_format="json")
+            )
+        else:
+            exit_code = asyncio.run(_run_once(config, working_dir, args.yes, prompt, max_turns=args.max_turns))
         if exit_code != 0:
             sys.exit(exit_code)
     else:
+        if args.output_format == "json":
+            console.print("[red]--output-format json 仅支持非交互模式（请提供 prompt 或管道输入）。[/red]")
+            sys.exit(2)
         asyncio.run(run_interactive(config, auto_approve=args.yes, working_dir=working_dir, max_turns=args.max_turns))
 
 

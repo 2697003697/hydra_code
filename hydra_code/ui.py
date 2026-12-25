@@ -627,6 +627,10 @@ class HydraUI:
             )
             if has_tokens and hasattr(stats_obj, "format_total_tokens"):
                 parts.append(f"Tokens: {stats_obj.format_total_tokens()}")
+            if hasattr(stats_obj, "format_cost"):
+                cost_str = stats_obj.format_cost()
+                if cost_str:
+                    parts.append(f"费用 {cost_str}")
         if extra:
             parts.append(_sanitize_console_text(extra))
         console.print(Text("- " + " | ".join(parts), style="dim"))
@@ -818,10 +822,60 @@ class HydraUI:
             return "abort", ""
         return "guide", raw
 
+    async def confirm_plan_execution(self, plan_text: str) -> tuple[str, str]:
+        """展示规划完成确认框，返回 `(execute|revise|cancel, 修订意见)`。"""
+        live = self._monitor
+        if live:
+            live.transient = True
+            live.stop()
+        try:
+            with console:
+                return await asyncio.to_thread(self._prompt_plan_decision, plan_text)
+        except (EOFError, OSError, RuntimeError, ValueError):
+            return "cancel", ""
+        finally:
+            if live:
+                self._monitor = Live(
+                    live.get_renderable(),
+                    console=live.console,
+                    refresh_per_second=live.refresh_per_second,
+                )
+                self._monitor.start(refresh=True)
+
+    def _prompt_plan_decision(self, plan_text: str) -> tuple[str, str]:
+        preview = _sanitize_console_text(_visible((plan_text or "").strip()))
+        body = Text()
+        body.append("已生成只读调研方案，请选择下一步操作：\n", style="bold")
+        if preview:
+            first_line = next((line.strip() for line in preview.splitlines() if line.strip()), "")
+            if first_line:
+                body.append(f"方案摘要：{_clip_line(first_line, max_chars=80)}\n", style="dim")
+        body.append("  回车 / y - 退出规划态并立即执行该方案\n", style="green")
+        body.append("  n / q    - 取消并返回主提示符\n", style="dim")
+        body.append("  直接输入修改意见并回车 - 保持只读态继续修订方案", style="cyan")
+        body.overflow = "fold"
+        console.print(Panel(
+            body,
+            title=Text("执行计划确认", style="bold cyan"),
+            title_align="left",
+            border_style="cyan",
+            box=ROUNDED,
+            padding=(0, 1),
+        ))
+        console.print(Text("是否按此方案立即执行？[Y=执行 / 输入修改意见继续规划 / n=取消]: ", style="bold cyan"), end="")
+        raw = console.input("").strip()
+        lowered = raw.lower()
+        if lowered in ("", "y", "yes"):
+            return "execute", ""
+        if lowered in ("n", "no", "q", "quit", "cancel"):
+            return "cancel", ""
+        return "revise", raw
+
     def _ask_tool(self, role: str, name: str, args: dict, working_dir: str) -> bool | str:
-        from .tools.base import assess_tool_risk
+        from .tools.base import assess_tool_risk, get_session_allow_scope
 
         risk_level, risk_reason = assess_tool_risk(name, args, working_dir)
+        _, scope_label = get_session_allow_scope(name, args)
         lines = [f"请求角色：{role}", f"执行工具：{name}", f"工作目录：{working_dir}"]
         preview_lines: list[tuple[str, str]] = []
         if name == "run_command":
@@ -894,8 +948,9 @@ class HydraUI:
             box=ROUNDED,
             padding=(0, 1),
         ))
+        allow_hint = f"本会话允许{scope_label}" if name == "run_command" else "本会话允许此类"
         return self.print_confirm(
-            "是否允许执行？（回车=本次，a=本会话允许此类，n=拒绝）",
+            f"是否允许执行？（回车=本次，a={allow_hint}，n=拒绝）",
             default=True,
             allow_session=True,
         )

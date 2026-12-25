@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from .ignore import DEFAULT_IGNORE_DIRS, GitIgnoreMatcher
+from .repo_map import build_repo_map
 
 
 @dataclass
@@ -93,6 +94,7 @@ class SmartContext:
         self.files: list[FileInfo] = []
         self.file_index: dict[str, FileInfo] = {}
         self._scanned = False
+        self._repo_map: Optional[str] = None
 
     def scan(self, max_files: int = 200):
         if self._scanned:
@@ -157,6 +159,13 @@ class SmartContext:
 
         if len(self.files) > 30:
             lines.append(f"... 还有 {len(self.files) - 30} 个文件")
+
+        if self._repo_map is None:
+            self._repo_map = build_repo_map(self.root_path, self.files)
+        if self._repo_map:
+            lines.append("")
+            lines.append("## 代码符号索引")
+            lines.append(self._repo_map)
 
         if self.work_history:
             history = self.work_history.get_summary()

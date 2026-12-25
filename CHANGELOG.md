@@ -2,6 +2,17 @@
 
 所有重要变更将在此文件中记录。
 
+## [0.9.0] - 2026-12-25
+
+### 上下文增强、只读规划、细粒度权限与评测可观测性
+
+- **`@文件` 预读注入**：新增 `hydra_code/codebase/mentions.py`，提交消息时解析 `@相对路径`（支持文件与目录），执行工作区边界校验、`.gitignore` 过滤、二进制跳过与字符预算控制后直接注入 `<attached_context>`（邮箱与装饰器不误触发）。
+- **显式只读规划模式 `/plan`**：支持 `/plan` 切换会话级规划态与 `/plan <需求>` 调研出方案并弹出执行/修订/取消确认框；`ToolRegistry.plan_mode` 与 Leader 双重硬禁用写、删、改与命令执行工具，仅保留本地只读工具与 `ask_user`。
+- **命令级细粒度权限与文件乐观锁**：`is_readonly_command()` 自动放行无 shell 元字符的纯只读查询命令（如 `git status`/`git diff`/`python --version`）；常规 `run_command` 选择 `a` 改为按命令前缀放行（如 `pytest *`、`python -m unittest *`）；`ToolRegistry` 记录 `(mtime_ns, size, sha256)` 乐观锁指纹，拒绝在外部改动后盲写并提示重读。
+- **`/compact` 主动语义压缩**：优先调用最经济角色（`fast → pro → sonnet → opus`）将长历史压缩为结构化中文摘要（支持指定保留重点），失败或无模型时回退本地规则摘要；单模型接近上下文 `80%` 预算时在回合脚标提示。
+- **会话累计费用统计与 `--output-format json`**：`config.py` 支持可选每百万 Token 单价（`input_price_per_1m` / `output_price_per_1m` / `cached_price_per_1m` / `currency`）；`stats.py` 拆分本轮与会话累计统计并支持缓存命中分档计费；CLI 新增 `--output-format text|json` 方便自动化评测。
+- **轻量 AST 符号级 Repo Map**：新增 `hydra_code/codebase/repo_map.py`，Python 基于标准库 `ast` 零依赖提取类/方法/函数签名，JS/TS/Go/Rust/Java 采用轻量正则提取顶层声明，注入 `SmartContext.get_lightweight_context()` 与 `/context`。
+
 ## [0.8.0] - 2026-12-21
 
 ### Leader 架构升级与设计文档

@@ -71,6 +71,19 @@ def _parse_temperature(value: Any, default: float = 0.0) -> float:
     return parsed
 
 
+def _parse_optional_non_negative_float(value: Any) -> Optional[float]:
+    """安全解析可选的非负浮点数配置值（用于模型单价）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
 @dataclass
 class RoleConfig:
     """角色配置。"""
@@ -82,6 +95,10 @@ class RoleConfig:
     max_tokens: Optional[int] = None
     # 引用 models 中定义的模型配置名称
     use_model: Optional[str] = None
+    input_price_per_1m: Optional[float] = None
+    output_price_per_1m: Optional[float] = None
+    cached_price_per_1m: Optional[float] = None
+    currency: str = "USD"
 
 
 @dataclass
@@ -94,6 +111,10 @@ class ModelProfile:
     model_name: Optional[str] = None
     max_tokens: Optional[int] = None
     description: Optional[str] = None
+    input_price_per_1m: Optional[float] = None
+    output_price_per_1m: Optional[float] = None
+    cached_price_per_1m: Optional[float] = None
+    currency: str = "USD"
 
 
 VALID_ROLES: tuple[str, ...] = ("fast", "pro", "sonnet", "opus")
@@ -166,6 +187,32 @@ class Config:
                 return model.description
         return ""
 
+    def get_role_pricing(self, role: str) -> Optional[dict[str, Any]]:
+        """返回角色对应的每百万 Token 单价配置；未配置时返回 None。"""
+        cfg = self.role_configs.get(role.lower())
+        if not cfg:
+            return None
+        source: Any = self.models.get(cfg.use_model) if cfg.use_model else cfg
+        if source is None:
+            return None
+        if source.input_price_per_1m is None and source.output_price_per_1m is None:
+            return None
+        return {
+            "input_price_per_1m": source.input_price_per_1m or 0.0,
+            "output_price_per_1m": source.output_price_per_1m or 0.0,
+            "cached_price_per_1m": source.cached_price_per_1m,
+            "currency": (source.currency or "USD").strip() or "USD",
+        }
+
+    def get_all_role_pricing(self) -> dict[str, dict[str, Any]]:
+        """返回所有已配置单价的角色映射。"""
+        result: dict[str, dict[str, Any]] = {}
+        for role in VALID_ROLES:
+            pricing = self.get_role_pricing(role)
+            if pricing is not None:
+                result[role] = pricing
+        return result
+
     def has_role_configured(self, role: str) -> bool:
         """判断指定角色是否具备完整的 API 配置。"""
         config = self.role_configs.get(role.lower())
@@ -226,6 +273,10 @@ def parse_config(data: dict) -> Config:
                 model_name=model_data.get("model_name"),
                 max_tokens=_parse_optional_positive_int(model_data.get("max_tokens")),
                 description=model_data.get("description"),
+                input_price_per_1m=_parse_optional_non_negative_float(model_data.get("input_price_per_1m")),
+                output_price_per_1m=_parse_optional_non_negative_float(model_data.get("output_price_per_1m")),
+                cached_price_per_1m=_parse_optional_non_negative_float(model_data.get("cached_price_per_1m")),
+                currency=str(model_data.get("currency") or "USD").strip() or "USD",
             )
 
     role_configs: dict[str, RoleConfig] = {}
@@ -250,6 +301,10 @@ def parse_config(data: dict) -> Config:
                     base_url=role_data.get("base_url"),
                     model_name=role_data.get("model_name"),
                     max_tokens=_parse_optional_positive_int(role_data.get("max_tokens")),
+                    input_price_per_1m=_parse_optional_non_negative_float(role_data.get("input_price_per_1m")),
+                    output_price_per_1m=_parse_optional_non_negative_float(role_data.get("output_price_per_1m")),
+                    cached_price_per_1m=_parse_optional_non_negative_float(role_data.get("cached_price_per_1m")),
+                    currency=str(role_data.get("currency") or "USD").strip() or "USD",
                 )
 
     raw_mode = data.get("default_work_mode") or "fast"
@@ -301,6 +356,18 @@ def save_config(config: Config) -> None:
                 model_data["max_tokens"] = model.max_tokens
             if model.description:
                 model_data["description"] = model.description
+            if model.input_price_per_1m is not None:
+                model_data["input_price_per_1m"] = model.input_price_per_1m
+            if model.output_price_per_1m is not None:
+                model_data["output_price_per_1m"] = model.output_price_per_1m
+            if model.cached_price_per_1m is not None:
+                model_data["cached_price_per_1m"] = model.cached_price_per_1m
+            if (
+                model.input_price_per_1m is not None
+                or model.output_price_per_1m is not None
+                or model.cached_price_per_1m is not None
+            ):
+                model_data["currency"] = (model.currency or "USD").strip() or "USD"
             data["models"][name] = model_data
 
     for role_name, role_config in config.role_configs.items():
@@ -318,6 +385,18 @@ def save_config(config: Config) -> None:
                 role_data["model_name"] = role_config.model_name
             if role_config.max_tokens:
                 role_data["max_tokens"] = role_config.max_tokens
+            if role_config.input_price_per_1m is not None:
+                role_data["input_price_per_1m"] = role_config.input_price_per_1m
+            if role_config.output_price_per_1m is not None:
+                role_data["output_price_per_1m"] = role_config.output_price_per_1m
+            if role_config.cached_price_per_1m is not None:
+                role_data["cached_price_per_1m"] = role_config.cached_price_per_1m
+            if (
+                role_config.input_price_per_1m is not None
+                or role_config.output_price_per_1m is not None
+                or role_config.cached_price_per_1m is not None
+            ):
+                role_data["currency"] = (role_config.currency or "USD").strip() or "USD"
             if not role_data:
                 continue
             if role_config.provider != "openai":
@@ -365,6 +444,11 @@ models:
     model_name: "deepseek-chat"
     description: "DeepSeek 官方 OpenAI 兼容接口"
     max_tokens: 4096
+    # 可选：每百万 Token 单价（配置后 /stats 与 --output-format json 会核算估算费用）
+    # input_price_per_1m: 0.27
+    # output_price_per_1m: 1.10
+    # cached_price_per_1m: 0.07
+    # currency: "USD"
 
   qwen-plus:
     provider: "openai"

@@ -15,9 +15,9 @@ from rich.table import Table
 from rich.text import Text
 
 from . import stats
-from .clients import Message, Role, ToolCall
+from .clients import Message, Role, ToolCall, ToolDefinition
 from .config import Config
-from .codebase import WorkHistory, get_smart_context, load_project_instructions
+from .codebase import WorkHistory, expand_at_mentions, get_smart_context, load_project_instructions
 from .memory import ConversationMemory, MessageType
 from .orchestration import DynamicCoordinator, LeaderCollaborator, ModelRole
 from .orchestration.loop_guard import (
@@ -27,11 +27,13 @@ from .orchestration.loop_guard import (
     resolve_max_turns,
 )
 from . import session_store
+from .tools import READ_ONLY_TOOLS
 from .ui import console, ui
 
 HISTORY_CHAR_BUDGET = 24000
 TOOL_RESULT_LIMIT = 2000
 KEEP_FULL_TOOL_RESULTS = 6
+COMPACT_TRANSCRIPT_LIMIT = 32000
 _MUTATING_TOOLS = frozenset({
     "write_file",
     "edit_file",
@@ -97,10 +99,19 @@ class ChatSession:
     work_history: WorkHistory = field(default_factory=WorkHistory)
     memory: ConversationMemory = field(default_factory=ConversationMemory)
     last_error: Optional[str] = field(init=False, default=None)
+    last_response: str = field(init=False, default="")
     loaded_instruction_files: list[str] = field(init=False, default_factory=list)
     session_id: str = field(default_factory=session_store.generate_session_id)
     max_turns: Optional[int] = None
     interactive: Optional[bool] = None
+
+    @property
+    def plan_mode(self) -> bool:
+        return self.coordinator.tool_registry.plan_mode
+
+    @plan_mode.setter
+    def plan_mode(self, enabled: bool) -> None:
+        self.coordinator.tool_registry.plan_mode = enabled is True
 
     def _is_interactive(self) -> bool:
         return is_interactive_terminal() if self.interactive is None else bool(self.interactive)
@@ -122,6 +133,7 @@ class ChatSession:
                 self.mode = ModelRole.FAST.value
         elif self.config.default_work_mode in ("auto", "leader", "parallel"):
             self.mode = self.config.default_work_mode
+        stats.configure_pricing(self.config.get_all_role_pricing())
         self._setup_system_prompt()
 
     @property
@@ -211,17 +223,29 @@ class ChatSession:
 
     async def process_message(self, user_input: str):
         self.last_error = None
+        self.last_response = ""
+        expanded_input, attached = expand_at_mentions(user_input, self.working_dir)
+        if attached:
+            summary = ", ".join(f"{path} ({meta})" for path, meta in attached)
+            console.print(Text(f"- 已附加上下文: {summary}", style="dim"))
+
         self.memory.add_message(MessageType.USER, user_input)
-        self.messages.append(Message(role=Role.USER, content=user_input))
+        self.messages.append(Message(role=Role.USER, content=expanded_input))
+
+        if self.plan_mode:
+            stats.reset_stats()
+            self.coordinator.tool_registry.begin_turn(user_input[:60])
+            await self._process_plan(expanded_input)
+            return
 
         if self.mode in ("auto", "parallel"):
-            await self._process_dynamic_collaboration(user_input)
+            await self._process_dynamic_collaboration(expanded_input)
             return
 
         stats.reset_stats()
         self.coordinator.tool_registry.begin_turn(user_input[:60])
         if self.mode == "leader":
-            await self._process_leader(user_input)
+            await self._process_leader(expanded_input)
         else:
             await self._process_single_model()
 
@@ -238,6 +262,7 @@ class ChatSession:
             interactive=self._is_interactive(),
         )
 
+        self.last_response = result or ""
         console.print()
         if result and not self.coordinator.last_result_displayed:
             console.print(Markdown(result))
@@ -287,6 +312,7 @@ class ChatSession:
             interactive=self._is_interactive(),
         )
         result_content = await leader.execute(user_input, context_str)
+        self.last_response = result_content or ""
 
         console.print()
         console.print(Markdown(result_content))
@@ -298,6 +324,325 @@ class ChatSession:
             role=Role.ASSISTANT,
             content=result_content,
         ))
+
+    def _select_plan_agent(self):
+        if self.mode in ("fast", "pro", "sonnet", "opus"):
+            agent = self.coordinator.agents.get(ModelRole(self.mode))
+            if agent is not None:
+                return agent
+        for role in (ModelRole.OPUS, ModelRole.SONNET, ModelRole.PRO, ModelRole.FAST):
+            agent = self.coordinator.agents.get(role)
+            if agent is not None:
+                return agent
+        return None
+
+    async def generate_plan(
+        self,
+        task_text: str,
+        *,
+        revision_feedback: str = "",
+        previous_plan: str = "",
+    ) -> str:
+        """在临时只读规划门禁下调研工作区并生成结构化中文执行方案。"""
+        agent = self._select_plan_agent()
+        if agent is None:
+            self.last_error = "没有可用于规划的模型，请检查配置。"
+            return f"错误：{self.last_error}"
+
+        expanded_task, _ = expand_at_mentions(task_text, self.working_dir)
+        ctx = get_smart_context(Path(self.working_dir), self.work_history)
+        context_str = ctx.get_lightweight_context()
+        instructions, loaded_files = load_project_instructions(Path(self.working_dir))
+        self.loaded_instruction_files = loaded_files
+        if instructions:
+            context_str += "\n\n" + instructions
+        memory_context = self.memory.get_compact_history()
+        if memory_context:
+            context_str += "\n\n## 对话记忆\n" + memory_context
+
+        plan_system = (
+            "你正处于【只读规划模式 (/plan)】。\n"
+            "只能调用本地只读工具（read_file、list_directory、search_files、search_code、get_file_info）和 ask_user 调研需求。\n"
+            "严禁尝试修改文件或运行命令。\n"
+            "请充分调研后，输出结构化中文执行方案，包含：\n"
+            "1. 任务目标与边界\n"
+            "2. 涉及文件清单\n"
+            "3. 设计要点与分步实施计划\n"
+            "4. 风险点与验证步骤\n\n"
+            f"工作目录：{self.working_dir}\n\n{context_str}"
+        )
+
+        user_prompt = expanded_task
+        if previous_plan and revision_feedback:
+            user_prompt = (
+                f"原始需求：{expanded_task}\n\n"
+                f"上一版方案：\n{previous_plan}\n\n"
+                f"请根据以下修改意见修订方案（仍保持只读调研）：\n{revision_feedback}"
+            )
+
+        messages: list[Message] = [
+            Message(role=Role.SYSTEM, content=plan_system),
+            Message(role=Role.USER, content=user_prompt),
+        ]
+
+        ask_user_tool = ToolDefinition(
+            name="ask_user",
+            description="Ask the user to clarify critical ambiguities before finalizing the plan.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "Concise clarification question."},
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional recommended choices.",
+                    },
+                    "default_assumption": {
+                        "type": "string",
+                        "description": "Default assumption if the user presses Enter.",
+                    },
+                },
+                "required": ["question"],
+            },
+        )
+
+        registry = self.coordinator.tool_registry
+        prev_plan_mode = registry.plan_mode
+        registry.plan_mode = True
+        interactive = self._is_interactive()
+        max_limit = resolve_max_turns(self._raw_max_turns(), interactive=interactive)
+        loop_detector = LoopDetector()
+        pending_nudge: Optional[str] = None
+        last_plan_text = ""
+        step = 0
+
+        try:
+            while max_limit is None or step < max_limit:
+                step += 1
+                tools = registry.get_all_definitions() + [ask_user_tool]
+                req_messages = (
+                    list(messages) + [Message(role=Role.USER, content=pending_nudge)]
+                    if pending_nudge
+                    else messages
+                )
+                pending_nudge = None
+
+                stats.record_call(role=agent.role.value)
+                try:
+                    with ui.create_live_session() as session:
+                        response = await agent.client.chat_stream(
+                            messages=req_messages,
+                            tools=tools,
+                            max_tokens=agent.max_tokens or self.config.max_tokens,
+                            temperature=self.config.temperature,
+                            on_content=session.update_content,
+                            on_thinking=session.update_thinking,
+                            on_tool_update=session.update_tool,
+                        )
+                    stats.record_usage(agent.role.value, getattr(response, "usage", None))
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    return f"错误：规划调用失败（{exc}）"
+
+                if response.content and response.content.strip():
+                    last_plan_text = response.content
+
+                if not response.tool_calls:
+                    final_plan = response.content or last_plan_text or "未生成有效方案。"
+                    self.last_response = final_plan
+                    return final_plan
+
+                messages.append(response)
+                asked_user = False
+                any_succeeded = False
+
+                for tc in response.tool_calls:
+                    args = tc.arguments if isinstance(tc.arguments, dict) else {}
+                    if tc.name == "ask_user":
+                        question = str(args.get("question") or "").strip()
+                        if not question:
+                            messages.append(Message(Role.TOOL, "Error: question is required.", tool_call_id=tc.id))
+                            continue
+                        raw_options = args.get("options")
+                        options = (
+                            [str(o).strip() for o in raw_options if o is not None and str(o).strip()]
+                            if isinstance(raw_options, list)
+                            else []
+                        )
+                        default_assumption = str(args.get("default_assumption") or "").strip()
+                        if not interactive:
+                            answer = (
+                                f"当前为非交互模式，请按默认方案规划：{default_assumption}"
+                                if default_assumption
+                                else "当前为非交互模式，请按最合理的默认方案规划。"
+                            )
+                        else:
+                            answer = await ui.ask_user(
+                                agent.role.value,
+                                question,
+                                options=options or None,
+                                default_assumption=default_assumption,
+                            )
+                            asked_user = True
+                        any_succeeded = True
+                        messages.append(Message(Role.TOOL, f"用户回复：{answer}", tool_call_id=tc.id))
+                    elif tc.name not in READ_ONLY_TOOLS:
+                        messages.append(Message(
+                            Role.TOOL,
+                            f"Error: 当前处于只读规划模式 (/plan)，禁止执行 '{tc.name}'。",
+                            tool_call_id=tc.id,
+                        ))
+                    else:
+                        result = await registry.execute(tc, self.working_dir, role=agent.role.value)
+                        if result.success:
+                            any_succeeded = True
+                        messages.append(result.to_message(tc.id))
+
+                if asked_user:
+                    loop_detector.reset_after_user_guidance()
+                else:
+                    action, reason = loop_detector.record_turn(
+                        response.tool_calls,
+                        any_succeeded=any_succeeded,
+                        any_mutated=False,
+                    )
+                    if action == "warn":
+                        pending_nudge = build_loop_warning_message(reason, allow_ask_user=True)
+                    elif action == "halt":
+                        break
+        finally:
+            registry.plan_mode = prev_plan_mode
+
+        final_plan = last_plan_text or "规划轮次已结束，请补充更具体的要求或直接切换执行。"
+        self.last_response = final_plan
+        return final_plan
+
+    async def _process_plan(self, task_text: str) -> str:
+        ui.print_turn_header("只读规划模式 (/plan)")
+        started_at = time.time()
+        plan_text = await self.generate_plan(task_text)
+        console.print()
+        console.print(Markdown(plan_text))
+        ui.print_turn_footer(time.time() - started_at, stats.get_stats(), extra="只读规划")
+        self.memory.add_message(MessageType.ASSISTANT, plan_text)
+        self.messages.append(Message(role=Role.ASSISTANT, content=plan_text))
+        return plan_text
+
+    def _build_local_compaction_summary(self, non_sys: list[Message], focus: str = "") -> str:
+        user_reqs = [
+            (m.content or "").strip().replace("\n", " ")[:120]
+            for m in non_sys
+            if m.role == Role.USER and (m.content or "").strip()
+        ]
+        last_assistant = next(
+            ((m.content or "").strip()[:400] for m in reversed(non_sys) if m.role == Role.ASSISTANT and (m.content or "").strip()),
+            "（无）",
+        )
+        lines = ["### 任务目标与近期请求"]
+        if user_reqs:
+            for req in user_reqs[-5:]:
+                lines.append(f"- {req}")
+        else:
+            lines.append("- （无明确用户请求记录）")
+        if focus:
+            lines.append(f"- 保留重点：{focus}")
+        files_summary = self.work_history.get_summary().strip()
+        if files_summary:
+            lines.append("\n### 已变更文件")
+            lines.append(files_summary)
+        if self.memory.key_decisions:
+            lines.append("\n### 关键决策")
+            for dec in self.memory.key_decisions[-6:]:
+                lines.append(f"- {dec.content[:140]}")
+        lines.append("\n### 最近进展")
+        lines.append(last_assistant)
+        return "\n".join(lines)
+
+    async def compact_conversation(self, focus: str = "") -> tuple[bool, str]:
+        """优先调用最经济的模型对历史对话执行结构化中文语义压缩。"""
+        non_sys = [m for m in self.messages if m.role != Role.SYSTEM]
+        if len(non_sys) < 2:
+            return False, "当前对话内容较少，无需压缩。"
+
+        before_chars = sum(self._message_size(m) for m in non_sys)
+        transcript_parts: list[str] = []
+        used = 0
+        for msg in non_sys:
+            if msg.role == Role.TOOL:
+                body = (msg.content or "")[:800]
+                if len(msg.content or "") > 800:
+                    body += "...[截断]"
+                line = f"[工具结果] {body}"
+            elif msg.role == Role.ASSISTANT:
+                parts: list[str] = []
+                if msg.content and msg.content.strip():
+                    parts.append(msg.content.strip()[:2000])
+                if msg.tool_calls:
+                    names = ", ".join(tc.name for tc in msg.tool_calls)
+                    parts.append(f"(调用工具: {names})")
+                line = "[助手] " + " ".join(parts)
+            else:
+                line = f"[用户] {(msg.content or '').strip()[:2000]}"
+
+            if used + len(line) + 1 > COMPACT_TRANSCRIPT_LIMIT:
+                transcript_parts.append("...[更早记录已略过]")
+                break
+            transcript_parts.append(line)
+            used += len(line) + 1
+
+        transcript = "\n".join(transcript_parts)
+        focus_hint = f"\n重点保留以下信息：{focus}" if focus.strip() else ""
+        compact_prompt = (
+            "请将以下编程助手历史对话压缩为简洁、准确、结构化的中文工作摘要，"
+            "必须保留：1) 任务目标与约束；2) 已创建/修改的文件及关键变更；"
+            "3) 已确定的设计决策；4) 当前进展、失败教训与待办事项。"
+            "禁止编造未发生的修改。"
+            f"{focus_hint}\n\n对话记录：\n{transcript}"
+        )
+
+        # 按最经济梯队优先选择压缩模型
+        agent = None
+        for role in (ModelRole.FAST, ModelRole.PRO, ModelRole.SONNET, ModelRole.OPUS):
+            candidate = self.coordinator.agents.get(role)
+            if candidate is not None:
+                agent = candidate
+                break
+
+        summary = ""
+        used_label = "本地规则"
+        if agent is not None:
+            try:
+                stats.record_call(role=agent.role.value)
+                response = await agent.client.chat_stream(
+                    messages=[
+                        Message(role=Role.SYSTEM, content="你是精炼的技术会话压缩助手，只输出结构化中文摘要。"),
+                        Message(role=Role.USER, content=compact_prompt),
+                    ],
+                    tools=[],
+                    max_tokens=min(agent.max_tokens or self.config.max_tokens, 2048),
+                    temperature=0.0,
+                )
+                stats.record_usage(agent.role.value, getattr(response, "usage", None))
+                if response.content and response.content.strip():
+                    summary = response.content.strip()
+                    used_label = f"{agent.role.value} 模型"
+            except Exception:
+                summary = ""
+
+        if not summary:
+            summary = self._build_local_compaction_summary(non_sys, focus=focus.strip())
+
+        if not self.messages or self.messages[0].role != Role.SYSTEM:
+            self._setup_system_prompt()
+        system_msg = self.messages[0]
+        self.messages = [
+            system_msg,
+            Message(role=Role.USER, content=f"[历史对话已压缩摘要]\n{summary}"),
+            Message(role=Role.ASSISTANT, content="已了解上述历史上下文与关键决策，请继续指示。"),
+        ]
+        self.memory.summaries.append(summary)
+        self.memory.messages.clear()
+        return True, f"已使用 {used_label} 压缩 {len(non_sys)} 条消息（{before_chars} 字 -> {len(summary)} 字）。"
 
     async def _process_single_model(self):
         role = self.mode
@@ -318,6 +663,7 @@ class ChatSession:
         wrapping_up = False
         hit_limit = False
         step = 0
+        last_reply_text = ""
 
         while max_turns is None or step < max_turns:
             step += 1
@@ -369,6 +715,10 @@ class ChatSession:
                 )
 
                 self.messages.append(response)
+                reply_text = response.content or "".join(stream_buffer)
+                if reply_text:
+                    last_reply_text = reply_text
+                    self.last_response = reply_text
 
                 if wrapping_up or not response.tool_calls:
                     break
@@ -424,7 +774,11 @@ class ChatSession:
 
         if hit_limit and max_turns is not None:
             console.print(f"[yellow]已达到最大轮数 ({max_turns})，任务可能未完成。[/yellow]")
-        ui.print_turn_footer(time.time() - started_at, stats.get_stats())
+        if last_reply_text and not self.last_response:
+            self.last_response = last_reply_text
+        non_sys_chars = sum(self._message_size(m) for m in self.messages if m.role != Role.SYSTEM)
+        footer_extra = "上下文较长，可 /compact 压缩" if non_sys_chars >= int(HISTORY_CHAR_BUDGET * 0.8) else ""
+        ui.print_turn_footer(time.time() - started_at, stats.get_stats(), extra=footer_extra)
 
     def _sanitize_messages(self, messages: list[Message]) -> list[Message]:
         """丢弃未闭合的 tool_calls 轮次以及孤立的工具结果消息。"""
@@ -568,6 +922,7 @@ class ChatSession:
         self.memory.clear()
         self.work_history = WorkHistory()
         self.coordinator.reset_context(self.work_history)
+        stats.reset_session_stats()
         self._setup_system_prompt()
 
     def get_collaboration_status(self) -> dict:

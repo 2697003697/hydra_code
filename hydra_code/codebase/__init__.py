@@ -14,6 +14,8 @@ from .context import (
 )
 from .ignore import DEFAULT_IGNORE_DIRS, GitIgnoreMatcher, is_binary_file
 from .instructions import load_project_instructions
+from .mentions import expand_at_mentions
+from .repo_map import build_repo_map, extract_file_symbols
 
 __all__ = [
     "SmartContext",
@@ -27,4 +29,7 @@ __all__ = [
     "GitIgnoreMatcher",
     "is_binary_file",
     "load_project_instructions",
+    "expand_at_mentions",
+    "build_repo_map",
+    "extract_file_symbols",
 ]

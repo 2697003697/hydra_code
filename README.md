@@ -98,11 +98,14 @@ hydra -d ./demo "解释这个项目的目录结构"
 # 非交互模式显式限制最大轮数（0 表示交互不限、非交互默认 50）
 hydra --max-turns 30 "修复失败的测试"
 
+# 非交互结构化 JSON 评测输出（含响应、分角色 Token、费用与文件变更）
+hydra --output-format json "解释 @README.md"
+
 # 非交互管道模式（出错时返回退出码 1）
 git diff | hydra "审查这些改动"
 ```
 
-进入交互会话后，输入 `/fast`、`/pro`、`/sonnet` 或 `/opus` 切换到指定角色的单模型模式。支持多行粘贴不拆包、`Alt+Enter` / `Ctrl+J` 换行、Tab 补全 `/` 命令与 `@文件`。使用 `/help` 查看全部命令（含 `/diff`、`/undo`、`/sessions`、`/resume`）。
+进入交互会话后，输入 `/fast`、`/pro`、`/sonnet` 或 `/opus` 切换到指定角色的单模型模式。支持多行粘贴不拆包、`Alt+Enter` / `Ctrl+J` 换行、Tab 补全 `/` 命令与 `@文件`（提交消息时自动预读并注入文件内容）。使用 `/help` 查看全部命令（含 `/plan`、`/compact`、`/diff`、`/undo`、`/sessions`、`/resume`）。
 
 ### 工具确认（三级风险策略）
 
@@ -195,7 +198,9 @@ Leader 会根据用户意图调整行为：
 | `/context` | 显示代码库上下文 |
 | `/status` | 显示协作状态 |
 | `/memory` | 查看本次会话的记忆统计 |
-| `/stats` | 查看 API 调用与 Token 统计 |
+| `/stats` | 查看 API 调用、Token 与估算费用（本轮 + 会话累计） |
+| `/plan [需求]` | 只读规划模式（无参数切换开关，带需求先调研出方案再确认执行） |
+| `/compact [重点]` | 优先调用经济模型将长对话压缩为结构化中文摘要 |
 | `/diff` | 查看最近一轮文件变更 Diff |
 | `/undo [n]` | 回滚最近 `n` 轮文件变更（默认 1） |
 | `/sessions` | 列出已保存的历史会话 |
@@ -206,6 +211,9 @@ Leader 会根据用户意图调整行为：
 ## 协作与上下文
 
 - Leader 通过结构化 `delegate_task` 分派子任务、通过 `review_task` 审查并驱动返工/升级、通过 `take_over` 按需解锁写与命令工具，并通过 `finish_task` 提交最终总结。
+- 命令与文件安全精修：无 shell 元字符的纯只读查询命令（如 `git status`/`git diff`/`python --version`）默认免确认；常规命令选 `a` 仅在本会话放行该命令前缀（如 `pytest *`）；`edit_file`/覆盖写入附带 `read_file` 后指纹乐观锁防盲写。
+- 轻量 AST 符号级 Repo Map：`/context` 与各模式轻量上下文会自动附带 Python AST / 多语言正则顶层符号索引，降低前期探索轮数。
+- 模型单价与费用核算：在 `models`（或内联角色）中按需配置 `input_price_per_1m`、`output_price_per_1m`、`cached_price_per_1m`、`currency` 后，`/stats` 与 `--output-format json` 会自动核算估算费用。
 - 并行模式按模块与 `target_files` 分批执行，自动拆开目标文件重叠的并发模块并按路径加锁；提示词明确提供 `[REQUEST_HELP: role]` 与 `[DISCOVERY: type]` 协作协议。
 - 每轮对话完成后自动保存到 `~/.hydra-code-sessions/`（保留最近 30 条），支持 `/sessions` 与 `/resume [编号或ID]` 恢复；`/clear` 清空当前对话历史。
 - `fetch_url` 用于主动读取网页内容。文件工具会校验工作目录边界，不能用它来限制 `run_command` 的操作范围。

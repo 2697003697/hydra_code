@@ -239,3 +239,24 @@ flowchart TD
 - **痛点**：早期 Leader 没有对外提问入口，且主循环会把纯文本提问当作 `idle_rounds` 强行注入 `CONTINUE_PROMPT` 推回干活，导致需求存在明显歧义时仍盲目开工。
 - **权限边界**：`ask_user(question, options?, default_assumption?)` **仅向 Leader 开放，绝不下发给 Worker**，避免并发 Worker 抢占终端并守住“Leader 统一对外决策与沟通、Worker 专注执行”的分层定位；单模型模式本身直接通过文本对话与用户交互，无需额外包装该工具。
 - **按需澄清约束**：提示词明确要求“先查后问（能用只读工具查明的项目现状不得询问）、按需提问（仅关键歧义才问，明确需求直接干）、一次问清（合并问题并附带 `default_assumption`）”；调用时复用 `confirm_tool` 的监控面板暂停/恢复机制，非交互模式跳过等待并直接按默认方案推进。
+
+---
+
+## 16. 上下文增强、只读规划门禁、细粒度权限与评测可观测性（0.9.0）
+
+围绕日常体验短板与毕设量化评估需求，0.9.0 进一步补齐了六项主流工程能力：
+
+1. **`@文件` 预读注入（`codebase/mentions.py`）**：
+   - 将 `@路径` 从纯 Tab 补全升级为提交时预读：经工作区边界校验（`is_relative_to`）、忽略规则与二进制嗅探后，按单文件 `12,000` 字 / 总计 `24,000` 字预算注入 `<attached_context>`，消除“用户指明了文件还要再多跑一轮 `read_file`”的往返与 Token 浪费。
+2. **显式只读规划模式 `/plan`（Plan-then-Act）**：
+   - 与 Leader 内部的按需澄清互补：`/plan` 在工具层硬禁用写、删、改与命令执行工具（`ToolRegistry.plan_mode` 与 Leader `_build_leader_tools()` 双重门禁），仅保留本地只读工具与 `ask_user`；`/plan <需求>` 在产出方案后支持“回车执行 / 输入意见修订 / 取消”。
+3. **命令级细粒度权限与文件乐观锁（`tools/base.py`）**：
+   - **纯只读查询命令免确认**：仅当命令不含管道/重定向/拼接/命令替换且匹配严格只读白名单（如 `git status`/`git diff`/`git log`、严格 2-token `python -V` 等）时自动放行；
+   - **命令前缀级会话放行**：常规命令选择 `a` 不再一键放行整个 `run_command`，而是仅放行安全前缀（如 `pytest *`、`python -m unittest *`、`git fetch *`），高危命令仍强制红色 `[y/N]` 拦截；
+   - **文件乐观锁**：记录 `read_file`/写入后的 `(mtime_ns, size, sha256)` 指纹，编辑或覆盖前检测外部或并发改动并拒绝盲写，防止静默覆盖。
+4. **经济模型驱动的 `/compact` 主动语义压缩**：
+   - 优先调用最经济角色（`fast → pro → sonnet → opus`）把冗长历史压缩为保留目标、已改文件、决策与待办的结构化中文摘要（支持指定保留重点），无模型或调用失败时降级到本地规则摘要；单模型上下文接近 `80%` 预算时在脚标提示可运行 `/compact`。
+5. **会话累计费用核算与 `--output-format json`**：
+   - 拆分“本轮统计”与“本会话累计统计”（`/clear` 清零）；`models`/内联角色支持可选 `input_price_per_1m`、`output_price_per_1m`、`cached_price_per_1m`、`currency`（未配置时不估算费用，避免虚构数字）；非交互 `--output-format json` 抑制装饰输出并返回单条纯净 JSON（含响应、分角色 Token、估算费用、耗时与文件变更清单），可直接支撑毕业设计批量自动化对比实验。
+6. **轻量 AST 符号级 Repo Map（`codebase/repo_map.py`）**：
+   - Python 使用标准库 `ast` 零依赖提取顶层类（含核心方法）与函数签名，JS/TS/Go/Rust/Java 等使用轻量正则提取声明，受控预算（前 25 个源码文件、≤3,500 字）注入 `SmartContext.get_lightweight_context()`，减少首轮探索轮数。

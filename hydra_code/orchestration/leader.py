@@ -353,6 +353,14 @@ class LeaderCollaborator:
             },
         )
 
+        if self.tool_registry.plan_mode:
+            from ..tools.base import READ_ONLY_TOOLS as LOCAL_READONLY_TOOLS
+
+            tools = [t for t in all_tools if t.name in LOCAL_READONLY_TOOLS]
+            tools.append(ask_user_tool)
+            tools.append(finish_tool)
+            return tools
+
         if self.workers:
             worker_enum = [r.value for r in self.workers.keys()]
             tools.append(ToolDefinition(
@@ -546,6 +554,13 @@ class LeaderCollaborator:
 - 先查后问：凡是能通过只读工具查明的现有项目结构、语言、依赖与风格，必须先自查，禁止打扰用户。
 - 按需提问：需求明确时直接推进；仅当存在会显著影响架构、技术选型或变更范围的关键歧义时，才调用 ask_user。
 - 一次问清：尽量将核心问题合并为一次 ask_user 调用，并附上推荐选项与合理的 default_assumption。"""
+
+        if self.tool_registry.plan_mode:
+            role_guide += (
+                "\n\n只读规划模式（/plan）：\n"
+                "- 当前仅开放本地只读工具、ask_user 与 finish_task，禁止修改文件或执行命令。\n"
+                "- 请完成充分调研后，通过 finish_task(summary) 提交结构化执行方案（任务目标、涉及文件、设计要点、验证步骤）。"
+            )
 
         system_prompt = f"""你是团队的 Leader ({self.leader_role.value})。
 你负责完成用户请求："{user_request}"。

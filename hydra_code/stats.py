@@ -3,7 +3,15 @@ API 调用与 Token 统计跟踪。
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict
+from typing import Any, Dict, Optional
+
+
+@dataclass
+class RolePricing:
+    input_price_per_1m: float = 0.0
+    output_price_per_1m: float = 0.0
+    cached_price_per_1m: Optional[float] = None
+    currency: str = "USD"
 
 
 @dataclass
@@ -76,6 +84,73 @@ class APICallStats:
             text += " [含估算]"
         return text
 
+    def estimate_cost(
+        self,
+        pricing_map: Optional[Dict[str, RolePricing]] = None,
+    ) -> Dict[str, float]:
+        """按已配置的角色单价核算分币种估算费用（未配置单价的角色不计入）。"""
+        effective = _role_pricing if pricing_map is None else pricing_map
+        if not effective:
+            return {}
+        totals: Dict[str, float] = {}
+        for role, ru in self.usage_by_role.items():
+            pricing = effective.get(role)
+            if pricing is None:
+                continue
+            cached = min(ru.cached_tokens, ru.prompt_tokens)
+            uncached = max(0, ru.prompt_tokens - cached)
+            cached_rate = (
+                pricing.cached_price_per_1m
+                if pricing.cached_price_per_1m is not None
+                else pricing.input_price_per_1m
+            )
+            cost = (
+                uncached * pricing.input_price_per_1m
+                + cached * cached_rate
+                + ru.completion_tokens * pricing.output_price_per_1m
+            ) / 1_000_000.0
+            currency = pricing.currency or "USD"
+            totals[currency] = totals.get(currency, 0.0) + cost
+        return {cur: round(val, 6) for cur, val in totals.items()}
+
+    def format_cost(
+        self,
+        pricing_map: Optional[Dict[str, RolePricing]] = None,
+    ) -> str:
+        costs = self.estimate_cost(pricing_map)
+        if not costs:
+            return ""
+        parts = [f"{cur} {val:.4f}" for cur, val in sorted(costs.items())]
+        return " + ".join(parts)
+
+    def to_dict(
+        self,
+        pricing_map: Optional[Dict[str, RolePricing]] = None,
+    ) -> Dict[str, Any]:
+        """导出为可 JSON 序列化的统计字典。"""
+        by_role: Dict[str, Dict[str, Any]] = {}
+        for role, count in self.calls_by_role.items():
+            ru = self.usage_by_role.get(role, RoleUsage())
+            by_role[role] = {
+                "calls": count,
+                "prompt_tokens": ru.prompt_tokens,
+                "completion_tokens": ru.completion_tokens,
+                "cached_tokens": ru.cached_tokens,
+                "total_tokens": ru.prompt_tokens + ru.completion_tokens,
+                "estimated_calls": ru.estimated_calls,
+            }
+        total_tokens = self.total_prompt_tokens + self.total_completion_tokens
+        return {
+            "total_calls": self.total_calls,
+            "prompt_tokens": self.total_prompt_tokens,
+            "completion_tokens": self.total_completion_tokens,
+            "cached_tokens": self.total_cached_tokens,
+            "total_tokens": total_tokens,
+            "has_estimated": self.has_estimated,
+            "estimated_cost": self.estimate_cost(pricing_map),
+            "by_role": by_role,
+        }
+
     def get_summary(self) -> str:
         lines = [
             "API调用统计:",
@@ -83,6 +158,9 @@ class APICallStats:
         ]
         if self.total_prompt_tokens + self.total_completion_tokens > 0 or self.total_tokens_estimate > 0:
             lines.append(f"  Tokens: {self.format_total_tokens()}")
+        cost_str = self.format_cost()
+        if cost_str:
+            lines.append(f"  估算费用: {cost_str}")
         if self.calls_by_role:
             lines.append("  按角色:")
             for role, count in self.calls_by_role.items():
@@ -101,19 +179,61 @@ class APICallStats:
 
 
 _global_stats = APICallStats()
+_session_stats = APICallStats()
+_role_pricing: Dict[str, RolePricing] = {}
+
+
+def configure_pricing(pricing_map: Optional[Dict[str, Dict[str, Any]]]) -> None:
+    """配置各角色每百万 Token 单价映射（空字典表示清除单价）。"""
+    _role_pricing.clear()
+    if not pricing_map:
+        return
+    for role, cfg in pricing_map.items():
+        if not isinstance(cfg, dict):
+            continue
+        _role_pricing[str(role).lower()] = RolePricing(
+            input_price_per_1m=float(cfg.get("input_price_per_1m") or 0.0),
+            output_price_per_1m=float(cfg.get("output_price_per_1m") or 0.0),
+            cached_price_per_1m=(
+                float(cfg["cached_price_per_1m"])
+                if cfg.get("cached_price_per_1m") is not None
+                else None
+            ),
+            currency=str(cfg.get("currency") or "USD").strip() or "USD",
+        )
 
 
 def get_stats() -> APICallStats:
     return _global_stats
 
 
+def get_session_stats() -> APICallStats:
+    return _session_stats
+
+
 def record_call(role: str = "unknown", tokens_estimate: int = 0):
     _global_stats.record_call(role, tokens_estimate)
+    _session_stats.record_call(role, tokens_estimate)
 
 
 def record_usage(role: str, usage: Any):
     _global_stats.record_usage(role, usage)
+    _session_stats.record_usage(role, usage)
 
 
 def reset_stats():
+    """仅重置本轮统计，保留会话累计统计。"""
     _global_stats.reset()
+
+
+def reset_session_stats():
+    """同时重置本轮与会话累计统计。"""
+    _global_stats.reset()
+    _session_stats.reset()
+
+
+def get_combined_summary() -> str:
+    """返回包含本轮与整次会话累计的统计摘要。"""
+    turn_section = "【本轮】\n" + _global_stats.get_summary()
+    session_section = "【本会话累计】\n" + _session_stats.get_summary()
+    return turn_section + "\n\n" + session_section

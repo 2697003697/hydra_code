@@ -22,6 +22,8 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/status", "显示协作状态"),
     ("/memory", "显示记忆统计"),
     ("/stats", "显示 API 与 Token 统计"),
+    ("/plan", "只读规划模式（/plan 切换或 /plan <需求>）"),
+    ("/compact", "使用经济模型压缩对话上下文"),
     ("/diff", "预览最近一轮文件变更"),
     ("/undo", "回滚最近的文件变更"),
     ("/sessions", "列出已保存的会话"),
@@ -56,9 +58,14 @@ except ImportError:
     _PROMPT_TOOLKIT_AVAILABLE = False
 
 
-def build_prompt_message(mode_label: str, auto_approve: bool = False):
-    """构建带当前模式与自动确认状态的输入提示符。"""
-    tag = f"[{mode_label} | 自动确认]" if auto_approve else f"[{mode_label}]"
+def build_prompt_message(mode_label: str, auto_approve: bool = False, plan_mode: bool = False):
+    """构建带当前模式、规划态与自动确认状态的输入提示符。"""
+    parts = [mode_label]
+    if plan_mode:
+        parts.append("规划")
+    if auto_approve:
+        parts.append("自动确认")
+    tag = f"[{' | '.join(parts)}]"
     if FormattedText is not None:
         return FormattedText([
             ("ansicyan", tag),
