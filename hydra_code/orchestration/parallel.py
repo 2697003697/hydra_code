@@ -25,13 +25,19 @@ from .leader import (
     _normalize_target_files,
     _paths_conflict,
 )
-from .loop_guard import LoopDetector, build_loop_warning_message
+from .loop_guard import (
+    LoopDetector,
+    build_loop_warning_message,
+    is_interactive_terminal,
+    resolve_max_turns,
+)
 from .roles import ModelRole, ROLE_PROFILES
 from .state import CollaborationState
 from .utils import clip_head_tail, extract_json as _extract_json, is_within_target_files
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..codebase.ignore import is_binary_file
 from ..tools import READ_ONLY_TOOLS, ToolRegistry, ToolResult
+from ..tools.base import is_readonly_command
 from .. import stats
 from ..todo import TodoList, TaskStatus as TodoStatus
 from ..ui import console, ui, TodoListRenderer
@@ -84,6 +90,8 @@ class ArchitecturePlan:
 class ParallelCollaborator:
     """设计、并行执行并整合模块计划。"""
 
+    DEFAULT_MODULE_STEPS = 15
+    DEFAULT_REPAIR_STEPS = 15
     MAX_INTEGRATION_STEPS = 30
     
     def __init__(
@@ -96,6 +104,8 @@ class ParallelCollaborator:
         temperature: float = 0.0,
         work_history: Any = None,
         memory: Any = None,
+        max_turns: Optional[int] = None,
+        interactive: Optional[bool] = None,
     ):
         self.agents = agents
         self.tool_registry = tool_registry
@@ -104,6 +114,9 @@ class ParallelCollaborator:
         self.temperature = temperature
         self.work_history = work_history
         self.memory = memory
+        self.interactive = is_interactive_terminal() if interactive is None else bool(interactive)
+        self._raw_max_turns = max_turns or 0
+        self.max_turns: Optional[int] = resolve_max_turns(self._raw_max_turns, interactive=self.interactive)
         self.tasks: dict[str, ParallelTask] = {}
         self.architecture: Optional[ArchitecturePlan] = None
         self.domain = domain
@@ -113,6 +126,13 @@ class ParallelCollaborator:
         self.last_result_displayed: bool = False
         self._last_streamed: bool = False
         self.last_error: Optional[str] = None
+
+    def _stage_max_iterations(self, default_limit: int) -> int:
+        if self._raw_max_turns > 0 and self.max_turns is not None:
+            return self.max_turns
+        if self.max_turns is not None:
+            return min(default_limit, self.max_turns)
+        return default_limit
 
     def _pick_agent(self, preferred: tuple[ModelRole, ...]) -> Optional[Any]:
         """按优先级返回第一个可用的模型代理。"""
@@ -196,12 +216,19 @@ class ParallelCollaborator:
                     if not mod:
                         continue
                     conflicts = False
-                    if mod.target_files:
-                        for placed_name in current:
-                            placed = by_name.get(placed_name)
-                            if placed and placed.target_files and _paths_conflict(mod.target_files, placed.target_files):
-                                conflicts = True
-                                break
+                    # 未声明 target_files 的模块独占串行批次，避免无边界并发写冲突
+                    if current:
+                        if not mod.target_files:
+                            conflicts = True
+                        else:
+                            for placed_name in current:
+                                placed = by_name.get(placed_name)
+                                if not placed or not placed.target_files:
+                                    conflicts = True
+                                    break
+                                if _paths_conflict(mod.target_files, placed.target_files):
+                                    conflicts = True
+                                    break
                     if conflicts:
                         deferred.append(name)
                     else:
@@ -244,9 +271,19 @@ class ParallelCollaborator:
         tool_call: ToolCall,
         allowed_write_files: Optional[list[str]],
     ) -> Optional[str]:
-        if not allowed_write_files or tool_call.name not in _WRITE_GUARD_TOOLS:
+        if not allowed_write_files:
             return None
         args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+        if tool_call.name == "run_command":
+            cmd = str(args.get("command") or "")
+            if not is_readonly_command(cmd):
+                return (
+                    "并发写保护：当前模块与其他模块并行执行，禁止运行非只读命令以免产生写冲突。"
+                    "请仅使用只读命令，或通过 share_discovery 记录待整合阶段执行。"
+                )
+            return None
+        if tool_call.name not in _WRITE_GUARD_TOOLS:
+            return None
         candidates: list[str] = []
         if tool_call.name == "move_file":
             for key in ("source", "destination"):
@@ -267,16 +304,15 @@ class ParallelCollaborator:
         root = Path(self.working_dir).resolve()
         for raw in candidates:
             target = Path(raw)
-            if target.is_absolute():
-                try:
-                    rel = target.resolve().relative_to(root).as_posix()
-                except (OSError, ValueError):
-                    return (
-                        f"并发写保护：路径 '{raw}' 超出工作区或声明的 target_files 范围 "
-                        f"({', '.join(allowed_write_files)})。请勿修改其他模块文件，可通过 share_discovery 上报。"
-                    )
-            else:
-                rel = raw
+            if not target.is_absolute():
+                target = root / raw
+            try:
+                rel = target.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                return (
+                    f"并发写保护：路径 '{raw}' 超出工作区或声明的 target_files 范围 "
+                    f"({', '.join(allowed_write_files)})。请勿修改其他模块文件，可通过 share_discovery 上报。"
+                )
             if not is_within_target_files(rel, allowed_write_files):
                 return (
                     f"并发写保护：路径 '{raw}' 不在当前模块声明的 target_files 范围内 "
@@ -322,14 +358,23 @@ class ParallelCollaborator:
                 if self.work_history is not None and cmd:
                     self.work_history.add_command(cmd)
         elif result.success:
+            meta = result.metadata if isinstance(result.metadata, dict) else {}
+            is_created = bool(meta.get("created", True))
+            actual_target = str(meta.get("target_path") or path)
             if tool_call.name == "write_file" and path:
                 if record is not None:
-                    _append_unique(record.files_created, path)
-                self.state.record_change(f"[{role}] 创建/写入 {path}")
+                    _append_unique(record.files_created if is_created else record.files_modified, path)
+                action_label = "创建" if is_created else "覆盖写入"
+                self.state.record_change(f"[{role}] {action_label} {path}")
                 if self.work_history is not None:
-                    self.work_history.add_file_created(path)
-                if self.memory is not None and hasattr(self.memory, "files_created"):
-                    _append_unique(self.memory.files_created, path)
+                    if is_created:
+                        self.work_history.add_file_created(path)
+                    else:
+                        self.work_history.add_file_modified(path)
+                if self.memory is not None:
+                    bucket = self.memory.files_created if is_created else self.memory.files_modified
+                    if isinstance(bucket, list):
+                        _append_unique(bucket, path)
             elif tool_call.name == "edit_file" and path:
                 if record is not None:
                     _append_unique(record.files_modified, path)
@@ -342,10 +387,21 @@ class ParallelCollaborator:
                 if record is not None:
                     _append_unique(record.files_deleted, path)
                 self.state.record_change(f"[{role}] 删除 {path}")
-            elif tool_call.name in ("move_file", "copy_file") and path:
+                if self.work_history is not None:
+                    self.work_history.add_file_deleted(path)
+            elif tool_call.name in ("move_file", "copy_file") and actual_target:
                 if record is not None:
-                    _append_unique(record.files_modified, path)
-                self.state.record_change(f"[{role}] {tool_call.name} {path}")
+                    _append_unique(record.files_created if is_created else record.files_modified, actual_target)
+                self.state.record_change(f"[{role}] {tool_call.name} {actual_target}")
+                if self.work_history is not None:
+                    if is_created:
+                        self.work_history.add_file_created(actual_target)
+                    else:
+                        self.work_history.add_file_modified(actual_target)
+                    if tool_call.name == "move_file":
+                        src = str(args.get("source") or "")
+                        if src:
+                            self.work_history.add_file_deleted(src)
         elif record is not None:
             label = f"{tool_call.name}({path})" if path else tool_call.name
             if denied:
@@ -884,8 +940,9 @@ class ParallelCollaborator:
                 ]
             
             tools = self.tool_registry.get_all_definitions() + self._build_worker_collab_tools(task.role)
-            max_iterations = 15
+            max_iterations = self._stage_max_iterations(self.DEFAULT_MODULE_STEPS)
             tool_calls_count = 0
+            had_successful_tool = False
             help_calls_used = 0
             seen_discovery_idx = self.state.discovery_count()
             loop_detector = LoopDetector()
@@ -941,8 +998,8 @@ class ParallelCollaborator:
                         console.print(f"  ✗ {module.name}: API 错误", style="red", markup=False)
                     return
 
-                if not response.tool_calls and not content.strip() and tool_calls_count == 0:
-                    record.error = "模型返回空响应且未调用工具"
+                if not response.tool_calls and not content.strip() and not had_successful_tool:
+                    record.error = "模型返回空响应且无成功工具执行"
                     task.status = TaskStatus.FAILED
                     task.issues.append(record.error)
                     self._update_todo_item(module.name, task.status)
@@ -1020,6 +1077,7 @@ class ParallelCollaborator:
                         )
                         if result.success:
                             any_succeeded = True
+                            had_successful_tool = True
                             if tool_call.name in _WRITE_GUARD_TOOLS:
                                 any_mutated = True
                         messages.append(result.to_message(tool_call.id))
@@ -1044,12 +1102,12 @@ class ParallelCollaborator:
             record.hit_max_steps = True
             task.status = TaskStatus.FAILED
             self._update_todo_item(module.name, task.status)
-            task.issues.append("达到最大迭代次数")
+            task.issues.append(f"达到最大迭代次数 ({max_iterations})")
             if monitor:
-                monitor.update_task(module.name, "失败：达到最大步数")
-                monitor.add_log(f"{module.name}: 达到最大步数")
+                monitor.update_task(module.name, f"失败：达到最大步数 ({max_iterations})")
+                monitor.add_log(f"{module.name}: 达到最大步数 ({max_iterations})")
             else:
-                console.print(f"  ✗ {module.name}: 达到最大步数", style="red", markup=False)
+                console.print(f"  ✗ {module.name}: 达到最大步数 ({max_iterations})", style="red", markup=False)
         finally:
             self.state.release_all(lock_keys, owner_id)
     
@@ -1127,8 +1185,8 @@ class ParallelCollaborator:
         repair_record = RunRecord()
         loop_detector = LoopDetector()
         pending_nudge: Optional[str] = None
-        had_tool_calls = False
-        max_iterations = 15
+        had_successful_tool = False
+        max_iterations = self._stage_max_iterations(self.DEFAULT_REPAIR_STEPS)
         for i in range(max_iterations):
             repair_record.steps_used += 1
             console.print(f"- {module.name}: 修复步骤 {i+1}/{max_iterations}", style="dim", markup=False)
@@ -1147,8 +1205,8 @@ class ParallelCollaborator:
                 break
             
             if not response.tool_calls:
-                if not (response.content or "").strip() and not had_tool_calls:
-                    repair_record.error = "修复阶段模型返回空响应"
+                if not (response.content or "").strip() and not had_successful_tool:
+                    repair_record.error = "修复阶段模型返回空响应且无成功工具执行"
                     console.print(f"  ✗ {module.name}: {repair_record.error}", style="red", markup=False)
                     break
                 task.code_output = response.content
@@ -1159,13 +1217,13 @@ class ParallelCollaborator:
                 console.print(f"  ✓ {module.name}: 修复成功", style="green", markup=False)
                 return
             
-            had_tool_calls = True
             any_succeeded = False
             any_mutated = False
             for tool_call in response.tool_calls:
                 result = await self._run_tool(tool_call, opus.role.value, record=repair_record)
                 if result.success:
                     any_succeeded = True
+                    had_successful_tool = True
                     if tool_call.name in _WRITE_GUARD_TOOLS:
                         any_mutated = True
                 messages.append(result.to_message(tool_call.id))
@@ -1262,7 +1320,12 @@ class ParallelCollaborator:
         ]
 
         last_reply = ""
-        for _ in range(MAX_HELPER_STEPS):
+        helper_steps = (
+            min(MAX_HELPER_STEPS, self.max_turns)
+            if (self._raw_max_turns > 0 and self.max_turns is not None)
+            else MAX_HELPER_STEPS
+        )
+        for _ in range(helper_steps):
             response, call_error = await self._call_agent_with_tools(
                 helper, messages, readonly_defs, use_live_stream=False
             )
@@ -1407,12 +1470,11 @@ Worker 汇报:
         last_reply = ""
         integration_failed = ""
         last_streamed = False
-        had_tool_calls = False
-        integration_mutated = False
+        had_successful_tool = False
         integration_record = RunRecord()
         
         try:
-            max_iterations = self.MAX_INTEGRATION_STEPS
+            max_iterations = self._stage_max_iterations(self.MAX_INTEGRATION_STEPS)
             loop_detector = LoopDetector()
             pending_nudge: Optional[str] = None
             for i in range(max_iterations):
@@ -1431,22 +1493,21 @@ Worker 汇报:
                     if not response.tool_calls:
                         integration_failed = call_error
                         break
-                elif response.content:
+                elif response.content and response.content.strip():
                     last_reply = response.content
                 
                 if not response.tool_calls:
                     break
                 
-                had_tool_calls = True
                 any_succeeded = False
                 any_mutated = False
                 for tool_call in response.tool_calls:
                     result = await self._run_tool(tool_call, opus.role.value, record=integration_record)
                     if result.success:
                         any_succeeded = True
+                        had_successful_tool = True
                         if tool_call.name in _WRITE_GUARD_TOOLS:
                             any_mutated = True
-                            integration_mutated = True
                     messages.append(result.to_message(tool_call.id))
 
                 action, reason = loop_detector.record_turn(
@@ -1465,18 +1526,43 @@ Worker 汇报:
             console.print(f"整合过程出错: {e}", style="red", markup=False)
             integration_failed = str(e)
         
-        unfinished = []
+        root = Path(self.working_dir).resolve()
+        touched_rel: set[str] = set()
+        for raw_p in (*integration_record.files_created, *integration_record.files_modified):
+            if not raw_p:
+                continue
+            cand = Path(raw_p)
+            if not cand.is_absolute():
+                cand = root / raw_p
+            try:
+                touched_rel.add(_norm_rel_path(cand.resolve().relative_to(root).as_posix()))
+            except (OSError, ValueError):
+                continue
+
+        # 仅当整合阶段实际写入并落盘了该失败模块声明的全部 target_files 时，才视为完成补救
+        unfinished: list[str] = []
         for task in self.tasks.values():
-            if task.status != TaskStatus.COMPLETED:
-                mod = self._find_module_by_task(task)
-                unfinished.append(mod.name if mod else task.id)
+            if task.status == TaskStatus.COMPLETED:
+                continue
+            mod = self._find_module_by_task(task)
+            if mod is not None and mod.target_files:
+                all_salvaged = True
+                for tf in mod.target_files:
+                    tf_norm = _norm_rel_path(tf)
+                    tf_path = root / tf
+                    if tf_norm not in touched_rel or not tf_path.exists():
+                        all_salvaged = False
+                        break
+                if all_salvaged:
+                    continue
+            unfinished.append(mod.name if mod else task.id)
 
         final_content = last_reply
-        if not integration_failed and not final_content.strip() and not had_tool_calls:
+        if not integration_failed and not final_content.strip() and not had_successful_tool:
             integration_failed = "整合阶段模型返回了空响应。"
-        elif not integration_failed and unfinished and not integration_mutated:
+        elif not integration_failed and unfinished:
             integration_failed = (
-                f"以下模块实现及修复均失败，且整合阶段未进行文件补救：{', '.join(unfinished)}"
+                f"以下模块实现及修复均失败，且整合阶段未补齐目标文件：{', '.join(unfinished)}"
             )
         if integration_failed:
             self.last_error = integration_failed

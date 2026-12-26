@@ -7,8 +7,9 @@ import ipaddress
 import json
 import re
 import socket
-from typing import Any
-from urllib.parse import urlparse
+import zlib
+from typing import Any, Optional
+from urllib.parse import urlparse, urlunparse
 from xml.etree import ElementTree
 
 import httpx
@@ -83,14 +84,14 @@ def _is_safe_url(url: str) -> bool:
         return False
 
 
-async def _resolve_and_check_host(hostname: str, port: int) -> bool:
-    """解析目标域名 DNS，并确认所有解析结果均非内网或受限 IP（默认拒绝）。"""
+async def _resolve_and_check_host(hostname: str, port: int) -> Optional[str]:
+    """解析目标域名 DNS，确认全部解析结果均为公网地址并返回首个安全 IP；失败或受限返回 None。"""
     host = (hostname or "").strip().lower().rstrip(".")
     if not host:
-        return False
+        return None
     try:
         ipaddress.ip_address(host)
-        return not _is_blocked_ip(host)
+        return None if _is_blocked_ip(host) else host
     except ValueError:
         pass
 
@@ -99,19 +100,117 @@ async def _resolve_and_check_host(hostname: str, port: int) -> bool:
             socket.getaddrinfo, host, port, type=socket.SOCK_STREAM
         )
     except (socket.gaierror, OSError):
-        return False
+        return None
 
     if not infos:
-        return False
+        return None
 
+    verified_v4: Optional[str] = None
+    verified_v6: Optional[str] = None
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
-            return False
+            return None
         ip_str = sockaddr[0]
         if _is_blocked_ip(ip_str):
-            return False
-    return True
+            return None
+        try:
+            addr = ipaddress.ip_address(ip_str)
+            if isinstance(addr, ipaddress.IPv4Address) and verified_v4 is None:
+                verified_v4 = ip_str
+            elif isinstance(addr, ipaddress.IPv6Address) and verified_v6 is None:
+                verified_v6 = ip_str
+        except ValueError:
+            return None
+    return verified_v4 or verified_v6
+
+
+def _build_pinned_request(url: str, verified_ip: str) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """构造固定到已验证 IP 的连接 URL、Host 头与 TLS SNI 扩展，防止 DNS 重绑定。"""
+    parsed = urlparse(url)
+    ip_host = f"[{verified_ip}]" if ":" in verified_ip else verified_ip
+    netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+    pinned_url = urlunparse(parsed._replace(netloc=netloc))
+    headers = {
+        "Host": parsed.netloc,
+        "Accept-Encoding": "identity",
+    }
+    extensions: dict[str, Any] = {}
+    hostname = (parsed.hostname or "").strip()
+    if parsed.scheme == "https" and hostname:
+        extensions["sni_hostname"] = hostname
+    return pinned_url, headers, extensions
+
+
+async def _read_bounded_body(response: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> tuple[bytes, bool]:
+    """按原始字节与解压后字节双重上限流式读取响应体，防压缩炸弹耗尽内存。"""
+    encoding = (response.headers.get("content-encoding") or "").strip().lower()
+    if encoding in ("", "identity"):
+        decomp = None
+    elif encoding == "gzip":
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        decomp = zlib.decompressobj(zlib.MAX_WBITS)
+    else:
+        raise ValueError(f"Unsupported content-encoding: {encoding}")
+
+    iterator_fn = getattr(response, "aiter_raw", None)
+    if not callable(iterator_fn):
+        iterator_fn = response.aiter_bytes
+
+    raw_read = 0
+    total_out = 0
+    chunks: list[bytes] = []
+    truncated = False
+
+    async for raw_chunk in iterator_fn():
+        if not raw_chunk:
+            continue
+        raw_remaining = max_bytes - raw_read
+        if len(raw_chunk) > raw_remaining:
+            raw_chunk = raw_chunk[:raw_remaining]
+            truncated = True
+        raw_read += len(raw_chunk)
+
+        if decomp is None:
+            chunks.append(raw_chunk)
+            total_out += len(raw_chunk)
+        else:
+            out_remaining = max_bytes - total_out
+            try:
+                piece = decomp.decompress(raw_chunk, out_remaining + 1)
+            except zlib.error as exc:
+                raise ValueError(f"Invalid compressed response body: {exc}") from exc
+            if len(piece) > out_remaining:
+                chunks.append(piece[:out_remaining])
+                total_out += out_remaining
+                truncated = True
+                break
+            chunks.append(piece)
+            total_out += len(piece)
+            if decomp.unconsumed_tail:
+                truncated = True
+                break
+
+        if raw_read >= max_bytes or total_out >= max_bytes:
+            if truncated or total_out >= max_bytes:
+                truncated = True
+            break
+
+    if decomp is not None and not truncated and total_out < max_bytes:
+        try:
+            tail = decomp.flush()
+        except zlib.error as exc:
+            raise ValueError(f"Invalid compressed response tail: {exc}") from exc
+        if tail:
+            out_remaining = max_bytes - total_out
+            if len(tail) > out_remaining:
+                chunks.append(tail[:out_remaining])
+                truncated = True
+            else:
+                chunks.append(tail)
+
+    return b"".join(chunks), truncated
 
 
 def _decode_response_bytes(data: bytes, encoding: str | None) -> str:
@@ -270,7 +369,11 @@ class FetchUrlTool(Tool):
             url = "https://" + url
 
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                trust_env=False,
+                headers={"Accept-Encoding": "identity"},
+            ) as client:
                 current_url = url
                 for redirect_count in range(MAX_REDIRECTS + 1):
                     if not _is_safe_url(current_url):
@@ -282,14 +385,24 @@ class FetchUrlTool(Tool):
 
                     parsed = urlparse(current_url)
                     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                    if not await _resolve_and_check_host(parsed.hostname or "", port):
+                    verified_ip = await _resolve_and_check_host(parsed.hostname or "", port)
+                    if not verified_ip:
                         return ToolResult(
                             success=False,
                             output="",
                             error="URL blocked: access to internal/private addresses is not allowed",
                         )
 
-                    async with client.stream("GET", current_url, follow_redirects=False) as response:
+                    pinned_url, req_headers, req_extensions = _build_pinned_request(
+                        current_url, verified_ip
+                    )
+                    async with client.stream(
+                        "GET",
+                        pinned_url,
+                        follow_redirects=False,
+                        headers=req_headers,
+                        extensions=req_extensions,
+                    ) as response:
                         if response.status_code in _REDIRECT_STATUS_CODES:
                             location = response.headers.get("location")
                             if not location:
@@ -304,27 +417,25 @@ class FetchUrlTool(Tool):
                                     output="",
                                     error="Too many redirects",
                                 )
-                            current_url = str(response.url.join(location))
+                            # 相对跳转必须基于原始逻辑域名 URL 解析，避免丢失主机名
+                            current_url = str(httpx.URL(current_url).join(location))
                             continue
 
                         response.raise_for_status()
                         content_type = response.headers.get("content-type", "")
                         encoding = response.encoding
 
-                        chunks: list[bytes] = []
-                        total_bytes = 0
-                        bytes_truncated = False
-                        async for chunk in response.aiter_bytes():
-                            remaining = MAX_RESPONSE_BYTES - total_bytes
-                            if len(chunk) > remaining:
-                                chunks.append(chunk[:remaining])
-                                total_bytes += remaining
-                                bytes_truncated = True
-                                break
-                            chunks.append(chunk)
-                            total_bytes += len(chunk)
-
-                        body_bytes = b"".join(chunks)
+                        try:
+                            body_bytes, bytes_truncated = await _read_bounded_body(
+                                response, MAX_RESPONSE_BYTES
+                            )
+                        except ValueError as enc_err:
+                            return ToolResult(
+                                success=False,
+                                output="",
+                                error=f"Blocked response encoding: {enc_err}",
+                            )
+                        total_bytes = len(body_bytes)
 
                         is_text_like = raw_mode or any(
                             token in content_type.lower()

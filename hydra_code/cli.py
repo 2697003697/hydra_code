@@ -24,12 +24,13 @@ from .config import (
     create_sample_config,
     get_config_path,
     load_config,
+    load_config_with_error,
     save_config,
 )
 from .codebase import get_smart_context
 from .input_handler import build_prompt_message, create_prompt_session, is_prompt_toolkit_available
 from .orchestration import ModelRole, ROLE_PROFILES
-from . import session_store, stats
+from . import __version__, session_store, stats
 from .ui import console, ui
 
 # 记录原始 Prompt.ask 底层函数，避免 classmethod 每次绑定生成新对象且兼容测试 patch Prompt.ask
@@ -64,8 +65,8 @@ def print_help():
   [cyan]/compact \\[重点][/cyan] - 优先调用经济模型语义压缩对话上下文
   [cyan]/diff[/cyan]        - 查看最近一轮文件变更 Diff
   [cyan]/undo \\[n] \\[--force][/cyan] - 回滚最近的文件变更（支持外部修改检测）
-  [cyan]/sessions[/cyan]    - 列出已保存的会话
-  [cyan]/resume \\[id][/cyan] - 恢复历史会话
+  [cyan]/sessions \\[--all][/cyan] - 列出已保存的会话（默认仅当前目录）
+  [cyan]/resume \\[id] \\[--all][/cyan] - 恢复历史会话（默认仅当前目录）
   [cyan]/model[/cyan]       - 管理模型配置（list / use）
   [cyan]/yes[/cyan]         - 开启/关闭全量自动确认
   [cyan]/exit[/cyan]        - 退出程序
@@ -266,15 +267,12 @@ def show_latest_diff(session: ChatSession) -> None:
         ))
 
 
-def show_saved_sessions(working_dir: Path) -> None:
-    """以表格列出已保存的会话摘要，并提示被跳过的损坏会话文件。"""
+def show_saved_sessions(working_dir: Path, *, include_all: bool = False) -> None:
+    """以表格列出已保存的会话摘要，默认仅显示当前工作目录并提示损坏文件。"""
     sessions, corrupted = session_store.list_sessions_with_report(
-        working_dir=str(working_dir), limit=20
+        working_dir=None if include_all else str(working_dir),
+        limit=20,
     )
-    if not sessions:
-        sessions, fallback_corrupted = session_store.list_sessions_with_report(limit=20)
-        if not corrupted:
-            corrupted = fallback_corrupted
     if corrupted:
         preview = ", ".join(corrupted[:5])
         suffix = f" 等 {len(corrupted)} 个" if len(corrupted) > 5 else f"（{len(corrupted)} 个）"
@@ -284,27 +282,37 @@ def show_saved_sessions(working_dir: Path) -> None:
             markup=False,
         )
     if not sessions:
-        console.print("[dim]暂无已保存的历史会话。[/dim]")
+        if include_all:
+            console.print("[dim]暂无已保存的历史会话。[/dim]")
+        else:
+            console.print("[dim]当前工作目录暂无已保存的历史会话（使用 /sessions --all 查看全部目录）。[/dim]")
         return
 
-    table = Table(title="已保存会话", show_header=True, header_style="bold cyan")
+    title = "已保存会话（全部目录）" if include_all else "已保存会话（当前目录）"
+    table = Table(title=title, show_header=True, header_style="bold cyan")
     table.add_column("编号", style="yellow", width=5)
     table.add_column("会话 ID", style="cyan")
     table.add_column("模式", style="green", width=10)
     table.add_column("消息数", width=6)
     table.add_column("更新时间", style="dim")
+    if include_all:
+        table.add_column("工作目录", style="dim")
     table.add_column("首条消息")
     for idx, item in enumerate(sessions, 1):
-        table.add_row(
+        row = [
             str(idx),
             item["session_id"],
             item["mode"],
             str(item["message_count"]),
             item["updated_at"],
-            item["preview"],
-        )
+        ]
+        if include_all:
+            row.append(item["working_dir"])
+        row.append(item["preview"])
+        table.add_row(*row)
     console.print(table)
-    console.print("[dim]使用 /resume [编号或会话ID] 恢复指定会话（留空恢复最近一条）。[/dim]")
+    hint = "/resume [编号或会话ID] --all" if include_all else "/resume [编号或会话ID]"
+    console.print(f"[dim]使用 {hint} 恢复指定会话（留空恢复最近一条）。[/dim]")
 
 
 async def run_interactive(
@@ -419,10 +427,25 @@ async def run_interactive(
                         style = "green" if ok else "yellow"
                         console.print("\n".join(logs), style=style, markup=False)
                     elif command == "/sessions":
-                        show_saved_sessions(working_dir)
+                        arg_tokens = parts[1].split() if len(parts) > 1 else []
+                        if any(tok not in ("--all", "-a") for tok in arg_tokens):
+                            console.print("[yellow]用法: /sessions [--all][/yellow]")
+                            continue
+                        show_saved_sessions(working_dir, include_all=bool(arg_tokens))
                     elif command == "/resume":
-                        ref = parts[1].strip() if len(parts) > 1 else ""
-                        ok, msg = session.load_from_store(ref)
+                        include_all = False
+                        refs: list[str] = []
+                        if len(parts) > 1:
+                            for tok in parts[1].split():
+                                if tok in ("--all", "-a"):
+                                    include_all = True
+                                else:
+                                    refs.append(tok)
+                        if len(refs) > 1:
+                            console.print("[yellow]用法: /resume [编号或会话ID] [--all][/yellow]")
+                            continue
+                        ref = refs[0] if refs else ""
+                        ok, msg = session.load_from_store(ref, include_all=include_all)
                         style = "green" if ok else "yellow"
                         console.print(msg, style=style, markup=False)
                     elif command == "/model":
@@ -583,6 +606,76 @@ async def run_interactive(
         await session.aclose()
 
 
+def _wants_json_output(argv: list[str]) -> bool:
+    """在 argparse 解析失败前预判调用方是否请求了 JSON 输出格式。"""
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            break
+        if arg == "--output-format=json":
+            return True
+        if arg == "--output-format" and i + 1 < len(argv) and argv[i + 1] == "json":
+            return True
+        i += 1
+    return False
+
+
+def _write_json_stdout(payload: dict) -> None:
+    """向 stdout 输出单行 UTF-8 JSON，避免 Windows GBK 流乱码或编码异常。"""
+    text = json.dumps(payload, ensure_ascii=False) + "\n"
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None and hasattr(buffer, "write"):
+        try:
+            sys.stdout.flush()
+            buffer.write(text.encode("utf-8"))
+            buffer.flush()
+            return
+        except (OSError, ValueError, TypeError):
+            pass
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except UnicodeEncodeError:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+
+
+class _HydraArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, json_errors: bool = False, **kwargs):
+        self._json_errors = json_errors
+        super().__init__(*args, **kwargs)
+
+    def error(self, message: str):
+        if self._json_errors:
+            _emit_json_error(f"参数错误：{message}")
+            self.exit(2)
+        super().error(message)
+
+
+def _emit_json_error(
+    error: str,
+    *,
+    mode: str = "none",
+    started_at: float | None = None,
+    session: ChatSession | None = None,
+) -> None:
+    """在 JSON 模式下向 stdout 输出统一格式的单条错误载荷。"""
+    elapsed = round(time.time() - started_at, 3) if started_at is not None else 0.0
+    payload = {
+        "ok": False,
+        "mode": session.mode_label if session is not None else mode,
+        "response": session.last_response if session is not None else "",
+        "error": error,
+        "elapsed_seconds": elapsed,
+        "stats": stats.get_session_stats().to_dict(),
+        "files_created": list(session.work_history.files_created) if session is not None else [],
+        "files_modified": list(session.work_history.files_modified) if session is not None else [],
+        "files_deleted": list(session.work_history.files_deleted) if session is not None else [],
+    }
+    _write_json_stdout(payload)
+
+
 async def _run_once(
     config: Config,
     working_dir: Path,
@@ -595,15 +688,21 @@ async def _run_once(
     """执行单次非交互请求并在出错时返回非零退出码；支持 JSON 结构化输出。"""
     stats.reset_session_stats()
     started_at = time.time()
-    session = _create_session(config, working_dir, auto_approve, max_turns=max_turns, interactive=False)
     is_json = output_format == "json"
     prev_quiet = console.quiet
+    session: ChatSession | None = None
     try:
         if is_json:
             console.quiet = True
             with redirect_stdout(StringIO()):
+                session = _create_session(
+                    config, working_dir, auto_approve, max_turns=max_turns, interactive=False
+                )
                 await session.process_message(prompt)
         else:
+            session = _create_session(
+                config, working_dir, auto_approve, max_turns=max_turns, interactive=False
+            )
             await session.process_message(prompt)
         session.save_to_store()
         if is_json:
@@ -618,35 +717,37 @@ async def _run_once(
                 "stats": stats.get_session_stats().to_dict(),
                 "files_created": list(session.work_history.files_created),
                 "files_modified": list(session.work_history.files_modified),
+                "files_deleted": list(session.work_history.files_deleted),
             }
-            sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            _write_json_stdout(payload)
             return 0 if ok else 1
         return 0 if session.last_error is None else 1
     except Exception as e:
         if is_json:
             console.quiet = prev_quiet
-            payload = {
-                "ok": False,
-                "mode": session.mode_label,
-                "response": session.last_response,
-                "error": str(e),
-                "elapsed_seconds": round(time.time() - started_at, 3),
-                "stats": stats.get_session_stats().to_dict(),
-                "files_created": list(session.work_history.files_created),
-                "files_modified": list(session.work_history.files_modified),
-            }
-            sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            _emit_json_error(str(e), started_at=started_at, session=session)
         else:
             console.print(f"错误：{e}", style="red", markup=False)
         return 1
     finally:
         console.quiet = prev_quiet
-        await session.aclose()
+        if session is not None:
+            await session.aclose()
 
 
 def main():
     """CLI 命令行参数解析与程序启动入口。"""
-    parser = argparse.ArgumentParser(description="Hydra Code - 动态多模型 AI 编程助手")
+    parser = _HydraArgumentParser(
+        description="Hydra Code - 动态多模型 AI 编程助手",
+        json_errors=_wants_json_output(sys.argv[1:]),
+    )
+    parser.add_argument(
+        "--version",
+        "-V",
+        action="version",
+        version=f"hydra-code {__version__}",
+        help="显示当前版本号并退出",
+    )
     parser.add_argument(
         "--config",
         "-c",
@@ -695,9 +796,14 @@ def main():
     )
 
     args = parser.parse_args()
+    is_json = args.output_format == "json"
 
     if args.max_turns is not None and args.max_turns < 0:
-        console.print("[red]--max-turns 不能为负数（0 表示交互不限、非交互默认 50）。[/red]")
+        err = "--max-turns 不能为负数（0 表示交互不限、非交互默认 50）。"
+        if is_json:
+            _emit_json_error(err)
+        else:
+            console.print(f"[red]{err}[/red]")
         sys.exit(2)
 
     if args.init:
@@ -706,7 +812,12 @@ def main():
         console.print("[dim]请编辑文件并添加您的 API 密钥[/dim]")
         return
 
-    config = load_config()
+    config, config_err = load_config_with_error()
+    if config_err:
+        if is_json:
+            _emit_json_error(config_err)
+            sys.exit(1)
+        console.print(f"{config_err}，将使用默认配置。", style="yellow", markup=False)
 
     if args.config:
         show_config(config)
@@ -718,11 +829,15 @@ def main():
 
     configured_roles = config.get_configured_roles()
     if not configured_roles:
-        console.print("[red]没有配置任何 API 密钥[/red]")
-        console.print("[dim]运行 'hydra --init' 创建配置文件[/dim]")
-        return
+        msg = "没有配置任何 API 密钥，请先运行 'hydra --init' 创建配置文件。"
+        if is_json:
+            _emit_json_error(msg)
+        else:
+            console.print("[red]没有配置任何 API 密钥[/red]")
+            console.print("[dim]运行 'hydra --init' 创建配置文件[/dim]")
+        sys.exit(1)
 
-    if args.yes:
+    if args.yes and not is_json:
         console.print("[dim]自动确认模式已启用[/dim]")
 
     dir_str = args.directory or config.working_directory
@@ -741,7 +856,7 @@ def main():
         prompt = f"{prompt}\n\n---\n{stdin_text}" if prompt else stdin_text
 
     if prompt:
-        if args.output_format == "json":
+        if is_json:
             exit_code = asyncio.run(
                 _run_once(config, working_dir, args.yes, prompt, max_turns=args.max_turns, output_format="json")
             )
@@ -750,8 +865,8 @@ def main():
         if exit_code != 0:
             sys.exit(exit_code)
     else:
-        if args.output_format == "json":
-            console.print("[red]--output-format json 仅支持非交互模式（请提供 prompt 或管道输入）。[/red]")
+        if is_json:
+            _emit_json_error("--output-format json 仅支持非交互模式（请提供 prompt 或管道输入）。")
             sys.exit(2)
         asyncio.run(run_interactive(config, auto_approve=args.yes, working_dir=working_dir, max_turns=args.max_turns))
 

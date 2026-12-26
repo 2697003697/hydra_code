@@ -26,6 +26,7 @@ from .orchestration.loop_guard import (
     is_interactive_terminal,
     resolve_max_turns,
 )
+from .orchestration.utils import clip_head_tail
 from . import session_store
 from .tools import READ_ONLY_TOOLS
 from .ui import console, ui
@@ -88,6 +89,22 @@ SYSTEM_PROMPT = """你是hydra，是一个动态多模型协作的聊天会话�
 """
 
 
+def _format_compact_user_text(text: str, limit: int = 3000) -> str:
+    """保留短用户消息全文；超长用户消息按头尾截取并标注边界以保护末尾指令。"""
+    if len(text) <= limit:
+        return text
+    head_len = max(1, int((limit - 60) * 0.4))
+    tail_len = max(1, limit - 60 - head_len)
+    omitted = len(text) - head_len - tail_len
+    if omitted <= 0:
+        return text
+    return (
+        f"[用户消息头部]\n{text[:head_len]}\n"
+        f"...[中间省略 {omitted} 字符]...\n"
+        f"[用户消息尾部]\n{text[-tail_len:]}"
+    )
+
+
 @dataclass
 class ChatSession:
     config: Config
@@ -99,6 +116,7 @@ class ChatSession:
     work_history: WorkHistory = field(default_factory=WorkHistory)
     memory: ConversationMemory = field(default_factory=ConversationMemory)
     last_error: Optional[str] = field(init=False, default=None)
+    last_save_error: Optional[str] = field(init=False, default=None)
     last_response: str = field(init=False, default="")
     loaded_instruction_files: list[str] = field(init=False, default_factory=list)
     session_id: str = field(default_factory=session_store.generate_session_id)
@@ -123,7 +141,12 @@ class ChatSession:
         return resolve_max_turns(self._raw_max_turns(), interactive=self._is_interactive())
 
     def __post_init__(self):
-        self.coordinator = DynamicCoordinator(self.config, self.working_dir, self.work_history)
+        self.coordinator = DynamicCoordinator(
+            self.config,
+            self.working_dir,
+            self.work_history,
+            interactive=(self.interactive is not False),
+        )
         self.mode = "auto"
         if self.config.single_model_mode:
             try:
@@ -159,7 +182,8 @@ class ChatSession:
         await self.coordinator.aclose()
 
     def save_to_store(self) -> Optional[Path]:
-        """将当前会话保存到本地存储（尚无用户消息时跳过）。"""
+        """将当前会话保存到本地存储（尚无用户消息时跳过，失败时记录并提示）。"""
+        self.last_save_error = None
         non_system = [m for m in self.messages if m.role != Role.SYSTEM]
         if not non_system:
             return None
@@ -173,36 +197,72 @@ class ChatSession:
         }
         try:
             return session_store.save_session(self.session_id, payload)
-        except OSError:
+        except OSError as exc:
+            self.last_save_error = str(exc)
+            console.print(
+                f"警告：会话保存失败（不影响本轮结果）：{exc}",
+                style="yellow",
+                markup=False,
+            )
             return None
 
-    def load_from_store(self, ref: str = "") -> tuple[bool, str]:
-        """从本地存储恢复历史会话状态。"""
-        data = session_store.load_session(ref, working_dir=self.working_dir)
+    def load_from_store(self, ref: str = "", *, include_all: bool = False) -> tuple[bool, str]:
+        """从本地存储原子恢复历史会话状态（默认严格限定当前工作目录）。"""
+        data = session_store.load_session(
+            ref, working_dir=self.working_dir, include_all=include_all
+        )
         if data is None:
-            return False, "未找到匹配的历史会话。"
-        self.session_id = str(data.get("session_id") or session_store.generate_session_id())
-        self.work_history = session_store.deserialize_work_history(data.get("work_history"))
-        self.memory = session_store.deserialize_memory(data.get("memory"))
-        self.coordinator.reset_context(self.work_history)
-        loaded_mode = str(data.get("mode") or self.mode).lower()
-        if loaded_mode in ("fast", "pro", "sonnet", "opus", "auto", "leader", "parallel"):
-            self.mode = loaded_mode
-        try:
-            self.leader_role = ModelRole(str(data.get("leader_role") or "opus").lower())
-        except ValueError:
-            self.leader_role = ModelRole.OPUS
+            if include_all:
+                return False, "未找到匹配的历史会话。"
+            return False, "当前工作目录下未找到匹配的历史会话（如需跨目录恢复请使用 /resume --all）。"
 
+        try:
+            loaded_session_id = str(data.get("session_id") or session_store.generate_session_id())
+            stored_dir = str(data.get("working_dir") or "").strip()
+            cross_dir = bool(stored_dir) and not session_store.is_same_working_dir(stored_dir, self.working_dir)
+            new_session_id = session_store.generate_session_id() if cross_dir else loaded_session_id
+            new_work_history = session_store.deserialize_work_history(data.get("work_history"))
+            new_memory = session_store.deserialize_memory(data.get("memory"))
+            loaded_mode = str(data.get("mode") or self.mode).lower()
+            new_mode = (
+                loaded_mode
+                if loaded_mode in ("fast", "pro", "sonnet", "opus", "auto", "leader", "parallel")
+                else self.mode
+            )
+            try:
+                new_leader_role = ModelRole(str(data.get("leader_role") or "opus").lower())
+            except ValueError:
+                new_leader_role = ModelRole.OPUS
+
+            raw_messages = data.get("messages")
+            if raw_messages is not None and not isinstance(raw_messages, list):
+                raise TypeError("messages must be a list")
+            restored_messages: list[Message] = []
+            for raw_msg in raw_messages or []:
+                if isinstance(raw_msg, dict):
+                    try:
+                        msg = session_store.deserialize_message(raw_msg)
+                        if msg.role != Role.SYSTEM:
+                            restored_messages.append(msg)
+                    except ValueError:
+                        continue
+        except (ValueError, TypeError, KeyError):
+            return False, "会话文件已损坏，无法恢复（当前会话状态未变更）。"
+
+        self.session_id = new_session_id
+        self.work_history = new_work_history
+        self.memory = new_memory
+        self.mode = new_mode
+        self.leader_role = new_leader_role
+        self.coordinator.reset_context(self.work_history)
         self._setup_system_prompt()
-        for raw_msg in data.get("messages") or []:
-            if isinstance(raw_msg, dict):
-                try:
-                    msg = session_store.deserialize_message(raw_msg)
-                    if msg.role != Role.SYSTEM:
-                        self.messages.append(msg)
-                except ValueError:
-                    continue
+        self.messages.extend(restored_messages)
         count = sum(1 for m in self.messages if m.role != Role.SYSTEM)
+        if cross_dir:
+            return (
+                True,
+                f"已从跨目录会话 {loaded_session_id}（原目录：{stored_dir}）在当前目录创建副本 {self.session_id}（{count} 条消息，模式：{self.mode}），原会话保持不变。",
+            )
         return True, f"已恢复会话 {self.session_id}（{count} 条消息，模式：{self.mode}）。"
 
     def _setup_system_prompt(self):
@@ -531,12 +591,16 @@ class ChatSession:
 
     def _build_local_compaction_summary(self, non_sys: list[Message], focus: str = "") -> str:
         user_reqs = [
-            (m.content or "").strip().replace("\n", " ")[:120]
+            clip_head_tail((m.content or "").strip().replace("\n", " "), 240, head_ratio=0.4)
             for m in non_sys
             if m.role == Role.USER and (m.content or "").strip()
         ]
         last_assistant = next(
-            ((m.content or "").strip()[:400] for m in reversed(non_sys) if m.role == Role.ASSISTANT and (m.content or "").strip()),
+            (
+                clip_head_tail((m.content or "").strip(), 400, head_ratio=0.4)
+                for m in reversed(non_sys)
+                if m.role == Role.ASSISTANT and (m.content or "").strip()
+            ),
             "（无）",
         )
         lines = ["### 任务目标与近期请求"]
@@ -566,30 +630,62 @@ class ChatSession:
             return False, "当前对话内容较少，无需压缩。"
 
         before_chars = sum(self._message_size(m) for m in non_sys)
-        transcript_parts: list[str] = []
-        used = 0
+        formatted: list[str] = []
         for msg in non_sys:
             if msg.role == Role.TOOL:
-                body = (msg.content or "")[:800]
-                if len(msg.content or "") > 800:
-                    body += "...[截断]"
+                body = clip_head_tail(msg.content or "", 600, head_ratio=0.4)
                 line = f"[工具结果] {body}"
             elif msg.role == Role.ASSISTANT:
                 parts: list[str] = []
                 if msg.content and msg.content.strip():
-                    parts.append(msg.content.strip()[:2000])
+                    parts.append(clip_head_tail(msg.content.strip(), 2000, head_ratio=0.4))
                 if msg.tool_calls:
                     names = ", ".join(tc.name for tc in msg.tool_calls)
                     parts.append(f"(调用工具: {names})")
                 line = "[助手] " + " ".join(parts)
             else:
-                line = f"[用户] {(msg.content or '').strip()[:2000]}"
+                line = f"[用户] {_format_compact_user_text((msg.content or '').strip(), limit=3000)}"
+            formatted.append(line)
 
-            if used + len(line) + 1 > COMPACT_TRANSCRIPT_LIMIT:
-                transcript_parts.append("...[更早记录已略过]")
-                break
-            transcript_parts.append(line)
-            used += len(line) + 1
+        if sum(len(line) + 1 for line in formatted) <= COMPACT_TRANSCRIPT_LIMIT:
+            transcript_parts = formatted
+        else:
+            # 超限时保留头部初始目标与尾部最新窗口，防止最新指令被截断
+            head_budget = min(6000, COMPACT_TRANSCRIPT_LIMIT // 5)
+            head_parts: list[str] = []
+            head_used = 0
+            for line in formatted:
+                cost = len(line) + 1
+                if head_used + cost > head_budget:
+                    break
+                head_parts.append(line)
+                head_used += cost
+            head_count = len(head_parts)
+
+            tail_budget = COMPACT_TRANSCRIPT_LIMIT - head_used - 200
+            if tail_budget < 0:
+                tail_budget = COMPACT_TRANSCRIPT_LIMIT // 2
+            tail_rev: list[str] = []
+            tail_used = 0
+            tail_start = len(formatted)
+            for idx in range(len(formatted) - 1, head_count - 1, -1):
+                line = formatted[idx]
+                cost = len(line) + 1
+                if tail_used + cost > tail_budget:
+                    break
+                tail_rev.append(line)
+                tail_used += cost
+                tail_start = idx
+            if not tail_rev and head_count < len(formatted):
+                tail_rev.append(clip_head_tail(formatted[-1], max(200, tail_budget), head_ratio=0.4))
+                tail_start = len(formatted) - 1
+
+            omitted = max(0, tail_start - head_count)
+            transcript_parts = list(head_parts)
+            if omitted > 0:
+                transcript_parts.append(f"...[中间 {omitted} 条较早记录已略过]...")
+            transcript_parts.append("[以下为近期及最新对话，请务必完整保留其中的最新指令、决策与待办]")
+            transcript_parts.extend(reversed(tail_rev))
 
         transcript = "\n".join(transcript_parts)
         focus_hint = f"\n重点保留以下信息：{focus}" if focus.strip() else ""
@@ -664,7 +760,7 @@ class ChatSession:
         wrapping_up = False
         hit_limit = False
         step = 0
-        had_tool_calls = False
+        had_successful_tool = False
         last_reply_text = ""
 
         while max_turns is None or step < max_turns:
@@ -706,29 +802,30 @@ class ChatSession:
                     )
                 stats.record_usage(role, getattr(response, "usage", None))
 
-                if not (response.tool_calls or stream_buffer or response.content):
-                    if not had_tool_calls and not last_reply_text:
+                reply_text = response.content or "".join(stream_buffer)
+                if not (response.tool_calls or reply_text.strip()):
+                    if not had_successful_tool and not last_reply_text:
                         self.last_error = "模型返回了空响应，已停止。"
                         console.print("[yellow]模型返回了空响应，已停止。[/yellow]")
                     break
 
                 self.memory.add_message(
                     MessageType.ASSISTANT,
-                    response.content or "".join(stream_buffer),
+                    reply_text,
                     tool_calls=response.tool_calls,
                 )
 
                 self.messages.append(response)
-                reply_text = response.content or "".join(stream_buffer)
-                if reply_text:
+                if reply_text.strip():
                     last_reply_text = reply_text
                     self.last_response = reply_text
 
                 if wrapping_up or not response.tool_calls:
                     break
 
-                had_tool_calls = True
                 any_succeeded, any_mutated = await self._process_tool_calls(response.tool_calls)
+                if any_succeeded:
+                    had_successful_tool = True
                 action, reason = loop_detector.record_turn(
                     response.tool_calls,
                     any_succeeded=any_succeeded,
@@ -906,15 +1003,34 @@ class ChatSession:
                 if tool_call.name in _MUTATING_TOOLS:
                     any_mutated = True
                 args = tool_call.arguments
-                path = args.get("file_path") or args.get("path", "")
+                path = args.get("file_path") or args.get("path") or args.get("destination", "")
+                meta = result.metadata if isinstance(result.metadata, dict) else {}
+                is_created = bool(meta.get("created", True))
+                actual_target = str(meta.get("target_path") or path)
                 if tool_call.name == "write_file":
-                    self.work_history.add_file_created(path)
-                    if path and path not in self.memory.files_created:
-                        self.memory.files_created.append(path)
+                    if is_created:
+                        self.work_history.add_file_created(path)
+                        if path and path not in self.memory.files_created:
+                            self.memory.files_created.append(path)
+                    else:
+                        self.work_history.add_file_modified(path)
+                        if path and path not in self.memory.files_modified:
+                            self.memory.files_modified.append(path)
                 elif tool_call.name == "edit_file":
                     self.work_history.add_file_modified(path)
                     if path and path not in self.memory.files_modified:
                         self.memory.files_modified.append(path)
+                elif tool_call.name == "delete_file":
+                    self.work_history.add_file_deleted(path)
+                elif tool_call.name in ("move_file", "copy_file"):
+                    if is_created:
+                        self.work_history.add_file_created(actual_target)
+                    else:
+                        self.work_history.add_file_modified(actual_target)
+                    if tool_call.name == "move_file":
+                        src = str(args.get("source") or "")
+                        if src:
+                            self.work_history.add_file_deleted(src)
                 elif tool_call.name == "run_command":
                     self.work_history.add_command(args.get("command", ""))
 

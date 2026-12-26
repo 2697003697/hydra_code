@@ -25,6 +25,7 @@ from .roles import ModelRole, ROLE_PROFILES
 from .utils import clip_head_tail, is_within_target_files
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..tools import ToolRegistry, ToolResult
+from ..tools.base import is_readonly_command
 from ..ui import ui
 
 
@@ -1164,9 +1165,19 @@ Leader 分配给你一个任务：
         tool_call: ToolCall,
         allowed_write_files: Optional[list[str]],
     ) -> Optional[str]:
-        if not allowed_write_files or tool_call.name not in _WRITE_GUARD_TOOLS:
+        if not allowed_write_files:
             return None
         args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+        if tool_call.name == "run_command":
+            cmd = str(args.get("command") or "")
+            if not is_readonly_command(cmd):
+                return (
+                    "并发写保护：当前任务与其他任务并行执行，禁止运行非只读命令以免产生写冲突。"
+                    "请仅使用只读命令，或将该命令留待串行/整合阶段执行。"
+                )
+            return None
+        if tool_call.name not in _WRITE_GUARD_TOOLS:
+            return None
         candidates: list[str] = []
         if tool_call.name == "move_file":
             for key in ("source", "destination"):
@@ -1187,16 +1198,15 @@ Leader 分配给你一个任务：
         root = Path(self.working_dir).resolve()
         for raw in candidates:
             target = Path(raw)
-            if target.is_absolute():
-                try:
-                    rel = target.resolve().relative_to(root).as_posix()
-                except (OSError, ValueError):
-                    return (
-                        f"并发写保护：路径 '{raw}' 超出工作区或当前任务 target_files 范围 "
-                        f"({', '.join(allowed_write_files)})。请勿越界修改，直接在汇报中上报 Leader。"
-                    )
-            else:
-                rel = raw
+            if not target.is_absolute():
+                target = root / raw
+            try:
+                rel = target.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                return (
+                    f"并发写保护：路径 '{raw}' 超出工作区或当前任务 target_files 范围 "
+                    f"({', '.join(allowed_write_files)})。请勿越界修改，直接在汇报中上报 Leader。"
+                )
             if not is_within_target_files(rel, allowed_write_files):
                 return (
                     f"并发写保护：路径 '{raw}' 不在当前任务声明的 target_files 范围内 "
@@ -1242,14 +1252,23 @@ Leader 分配给你一个任务：
             if result.success and self.work_history is not None and cmd:
                 self.work_history.add_command(cmd)
         elif result.success:
+            meta = result.metadata if isinstance(result.metadata, dict) else {}
+            is_created = bool(meta.get("created", True))
+            actual_target = str(meta.get("target_path") or path)
             if tool_call.name == "write_file" and path:
                 if record is not None:
-                    _append_unique(record.files_created, path)
-                _append_unique(self._shared_changes, f"[{role}] 创建/写入 {path}")
+                    _append_unique(record.files_created if is_created else record.files_modified, path)
+                action_label = "创建" if is_created else "覆盖写入"
+                _append_unique(self._shared_changes, f"[{role}] {action_label} {path}")
                 if self.work_history is not None:
-                    self.work_history.add_file_created(path)
-                if self.memory is not None and hasattr(self.memory, "files_created"):
-                    _append_unique(self.memory.files_created, path)
+                    if is_created:
+                        self.work_history.add_file_created(path)
+                    else:
+                        self.work_history.add_file_modified(path)
+                if self.memory is not None:
+                    bucket = self.memory.files_created if is_created else self.memory.files_modified
+                    if isinstance(bucket, list):
+                        _append_unique(bucket, path)
             elif tool_call.name == "edit_file" and path:
                 if record is not None:
                     _append_unique(record.files_modified, path)
@@ -1262,10 +1281,21 @@ Leader 分配给你一个任务：
                 if record is not None:
                     _append_unique(record.files_deleted, path)
                 _append_unique(self._shared_changes, f"[{role}] 删除 {path}")
-            elif tool_call.name in ("move_file", "copy_file") and path:
+                if self.work_history is not None:
+                    self.work_history.add_file_deleted(path)
+            elif tool_call.name in ("move_file", "copy_file") and actual_target:
                 if record is not None:
-                    _append_unique(record.files_modified, path)
-                _append_unique(self._shared_changes, f"[{role}] {tool_call.name} {path}")
+                    _append_unique(record.files_created if is_created else record.files_modified, actual_target)
+                _append_unique(self._shared_changes, f"[{role}] {tool_call.name} {actual_target}")
+                if self.work_history is not None:
+                    if is_created:
+                        self.work_history.add_file_created(actual_target)
+                    else:
+                        self.work_history.add_file_modified(actual_target)
+                    if tool_call.name == "move_file":
+                        src = str(args.get("source") or "")
+                        if src:
+                            self.work_history.add_file_deleted(src)
         else:
             if record is not None:
                 if denied:
@@ -1328,6 +1358,7 @@ Leader 分配给你一个任务：
         tools = self.tool_registry.get_all_definitions()
         allowed_writes = task.target_files if (enforce_target_files and task.target_files) else None
         last_content = ""
+        had_successful_tool = False
 
         for _ in range(MAX_WORKER_STEPS):
             record.steps_used += 1
@@ -1355,7 +1386,17 @@ Leader 分配给你一个任务：
                 last_content = response.content
 
             if not response.tool_calls:
-                raw_done = response.content or "Task completed (no content)"
+                if not (response.content or "").strip() and not had_successful_tool and not last_content:
+                    task.status = "failed"
+                    record.error = "Worker 返回空响应且无成功工具执行"
+                    task.last_raw_report = record.error
+                    task.history.append(record)
+                    if monitor:
+                        monitor.update_task(task_id, "failed", detail="空响应")
+                    formatted = self._format_worker_return(task, record, record.error)
+                    task.result = formatted
+                    return formatted
+                raw_done = (response.content or "").strip() or last_content or "已完成工具执行。"
                 if response.content and response.content.strip():
                     messages.append(response)
                 task.status = "completed"
@@ -1383,6 +1424,8 @@ Leader 分配给你一个任务：
                     record=record,
                     allowed_write_files=allowed_writes,
                 )
+                if result.success:
+                    had_successful_tool = True
                 messages.append(result.to_message(tool_call.id))
 
         task.status = "failed"

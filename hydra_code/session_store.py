@@ -6,6 +6,7 @@
 import json
 import os
 import re
+import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -63,45 +64,123 @@ def serialize_message(msg: Message) -> dict[str, Any]:
     return data
 
 
+def _is_valid_opt_str(val: Any) -> bool:
+    return val is None or isinstance(val, str)
+
+
+def _is_valid_int(val: Any, *, min_val: int = 0, max_val: Optional[int] = None) -> bool:
+    # 排除 bool（在 Python 中 bool 是 int 子类）
+    if isinstance(val, bool) or not isinstance(val, int):
+        return False
+    if val < min_val:
+        return False
+    if max_val is not None and val > max_val:
+        return False
+    return True
+
+
+def _safe_int(val: Any, default: int, *, min_val: int = 0, max_val: Optional[int] = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return default
+    if val < min_val:
+        return default
+    if max_val is not None and val > max_val:
+        return default
+    return val
+
+
+def _is_str_list(val: Any) -> bool:
+    return isinstance(val, list) and all(isinstance(x, str) for x in val)
+
+
+def _is_valid_tool_calls(val: Any) -> bool:
+    if not isinstance(val, list):
+        return False
+    for tc in val:
+        if not isinstance(tc, dict):
+            return False
+        for key in ("id", "name", "parse_error"):
+            if not _is_valid_opt_str(tc.get(key)):
+                return False
+        args = tc.get("arguments")
+        if args is not None and not isinstance(args, dict):
+            return False
+    return True
+
+
 def deserialize_message(data: dict[str, Any]) -> Message:
     """从 JSON 字典还原 Message 对象。"""
     role = Role(data.get("role", "user"))
     tool_calls: list[ToolCall] = []
-    for raw_tc in data.get("tool_calls") or []:
-        if not isinstance(raw_tc, dict):
-            continue
-        args = raw_tc.get("arguments")
-        tool_calls.append(ToolCall(
-            id=str(raw_tc.get("id") or ""),
-            name=str(raw_tc.get("name") or ""),
-            arguments=args if isinstance(args, dict) else {},
-            parse_error=raw_tc.get("parse_error"),
-        ))
+    raw_tool_calls = data.get("tool_calls")
+    if isinstance(raw_tool_calls, list):
+        for raw_tc in raw_tool_calls:
+            if not isinstance(raw_tc, dict):
+                continue
+            args = raw_tc.get("arguments")
+            raw_id = raw_tc.get("id")
+            raw_name = raw_tc.get("name")
+            parse_err = raw_tc.get("parse_error")
+            tool_calls.append(ToolCall(
+                id=raw_id if isinstance(raw_id, str) else "",
+                name=raw_name if isinstance(raw_name, str) else "",
+                arguments=args if isinstance(args, dict) else {},
+                parse_error=parse_err if isinstance(parse_err, str) else None,
+            ))
 
     usage: Optional[TokenUsage] = None
     raw_usage = data.get("usage")
     if isinstance(raw_usage, dict):
         usage = TokenUsage(
-            prompt_tokens=int(raw_usage.get("prompt_tokens", 0) or 0),
-            completion_tokens=int(raw_usage.get("completion_tokens", 0) or 0),
-            cached_tokens=int(raw_usage.get("cached_tokens", 0) or 0),
+            prompt_tokens=_safe_int(raw_usage.get("prompt_tokens"), 0, min_val=0),
+            completion_tokens=_safe_int(raw_usage.get("completion_tokens"), 0, min_val=0),
+            cached_tokens=_safe_int(raw_usage.get("cached_tokens"), 0, min_val=0),
             estimated=bool(raw_usage.get("estimated", False)),
         )
 
+    content = data.get("content")
+    reasoning = data.get("reasoning_content")
+    tool_call_id = data.get("tool_call_id")
     return Message(
         role=role,
-        content=data.get("content"),
-        reasoning_content=data.get("reasoning_content"),
+        content=content if isinstance(content, str) else None,
+        reasoning_content=reasoning if isinstance(reasoning, str) else None,
         tool_calls=tool_calls,
-        tool_call_id=data.get("tool_call_id"),
+        tool_call_id=tool_call_id if isinstance(tool_call_id, str) else None,
         usage=usage,
     )
+
+
+def _norm_dir_key(path_str: str) -> str:
+    """Windows 按大小写不敏感归一，POSIX 保留大小写敏感隔离。"""
+    resolved = str(Path(path_str).resolve())
+    return resolved.lower() if sys.platform == "win32" else resolved
+
+
+def is_same_working_dir(dir_a: str, dir_b: str) -> bool:
+    """判断两个工作目录路径是否指向同一目录。"""
+    if not dir_a or not dir_b:
+        return False
+    try:
+        return _norm_dir_key(dir_a) == _norm_dir_key(dir_b)
+    except OSError:
+        return False
+
+
+def _apply_private_permissions(path: Path, *, is_dir: bool = False) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o700 if is_dir else 0o600)
+    except OSError:
+        pass
 
 
 def serialize_work_history(history: WorkHistory) -> dict[str, Any]:
     return {
         "files_created": list(history.files_created),
         "files_modified": list(history.files_modified),
+        "files_deleted": list(history.files_deleted),
         "commands_run": list(history.commands_run),
     }
 
@@ -109,10 +188,16 @@ def serialize_work_history(history: WorkHistory) -> dict[str, Any]:
 def deserialize_work_history(data: Any) -> WorkHistory:
     if not isinstance(data, dict):
         return WorkHistory()
+
+    def _str_items(key: str) -> list[str]:
+        raw = data.get(key)
+        return [x for x in raw if isinstance(x, str)] if isinstance(raw, list) else []
+
     return WorkHistory(
-        files_created=[str(x) for x in data.get("files_created") or []],
-        files_modified=[str(x) for x in data.get("files_modified") or []],
-        commands_run=[str(x) for x in data.get("commands_run") or []],
+        files_created=_str_items("files_created"),
+        files_modified=_str_items("files_modified"),
+        files_deleted=_str_items("files_deleted"),
+        commands_run=_str_items("commands_run"),
     )
 
 
@@ -154,42 +239,64 @@ def serialize_memory(memory: ConversationMemory) -> dict[str, Any]:
 def deserialize_memory(data: Any) -> ConversationMemory:
     if not isinstance(data, dict):
         return ConversationMemory()
-    mem = ConversationMemory(
-        max_messages=int(data.get("max_messages", 30) or 30),
-        max_tokens=int(data.get("max_tokens", 8000) or 8000),
-        summaries=[str(s) for s in data.get("summaries") or []],
-        key_decisions=[
-            KeyDecision(content=str(d.get("content", "")), timestamp=str(d.get("timestamp", "")))
-            for d in (data.get("key_decisions") or [])
-            if isinstance(d, dict)
-        ],
-        files_created=[str(x) for x in data.get("files_created") or []],
-        files_modified=[str(x) for x in data.get("files_modified") or []],
-    )
-    for raw in data.get("messages") or []:
-        if not isinstance(raw, dict):
-            continue
-        try:
-            role = MessageType(raw.get("role", "user"))
-        except ValueError:
-            role = MessageType.USER
-        raw_tcs = []
-        for tc in raw.get("tool_calls") or []:
-            if isinstance(tc, dict):
-                raw_tcs.append(ToolCall(
-                    id=str(tc.get("id") or ""),
-                    name=str(tc.get("name") or ""),
-                    arguments=tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {},
+
+    def _str_items(key: str) -> list[str]:
+        raw = data.get(key)
+        return [x for x in raw if isinstance(x, str)] if isinstance(raw, list) else []
+
+    raw_decisions = data.get("key_decisions")
+    decisions: list[KeyDecision] = []
+    if isinstance(raw_decisions, list):
+        for d in raw_decisions:
+            if isinstance(d, dict):
+                content = d.get("content")
+                ts = d.get("timestamp")
+                decisions.append(KeyDecision(
+                    content=content if isinstance(content, str) else "",
+                    timestamp=ts if isinstance(ts, str) else "",
                 ))
-        mem.messages.append(MemoryMessage(
-            role=role,
-            content=str(raw.get("content") or ""),
-            timestamp=str(raw.get("timestamp") or ""),
-            token_count=int(raw.get("token_count", 0) or 0),
-            importance=int(raw.get("importance", 0) or 0),
-            tool_calls=raw_tcs,
-            tool_call_id=str(raw.get("tool_call_id") or ""),
-        ))
+
+    mem = ConversationMemory(
+        max_messages=_safe_int(data.get("max_messages"), 30, min_val=1, max_val=100_000),
+        max_tokens=_safe_int(data.get("max_tokens"), 8000, min_val=1, max_val=10_000_000),
+        summaries=_str_items("summaries"),
+        key_decisions=decisions,
+        files_created=_str_items("files_created"),
+        files_modified=_str_items("files_modified"),
+    )
+    raw_messages = data.get("messages")
+    if isinstance(raw_messages, list):
+        for raw in raw_messages:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                role = MessageType(raw.get("role", "user"))
+            except ValueError:
+                role = MessageType.USER
+            raw_tcs: list[ToolCall] = []
+            tcs_field = raw.get("tool_calls")
+            if isinstance(tcs_field, list):
+                for tc in tcs_field:
+                    if isinstance(tc, dict):
+                        raw_id = tc.get("id")
+                        raw_name = tc.get("name")
+                        raw_tcs.append(ToolCall(
+                            id=raw_id if isinstance(raw_id, str) else "",
+                            name=raw_name if isinstance(raw_name, str) else "",
+                            arguments=tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {},
+                        ))
+            content = raw.get("content")
+            ts = raw.get("timestamp")
+            tool_call_id = raw.get("tool_call_id")
+            mem.messages.append(MemoryMessage(
+                role=role,
+                content=content if isinstance(content, str) else "",
+                timestamp=ts if isinstance(ts, str) else "",
+                token_count=_safe_int(raw.get("token_count"), 0, min_val=0),
+                importance=_safe_int(raw.get("importance"), 0, min_val=0),
+                tool_calls=raw_tcs,
+                tool_call_id=tool_call_id if isinstance(tool_call_id, str) else "",
+            ))
     return mem
 
 
@@ -197,6 +304,7 @@ def save_session(session_id: str, data: dict[str, Any], max_sessions: int = MAX_
     """将会话 JSON 写入磁盘，并自动清理超出上限的最旧会话文件。"""
     sessions_dir = get_sessions_dir()
     sessions_dir.mkdir(parents=True, exist_ok=True)
+    _apply_private_permissions(sessions_dir, is_dir=True)
     safe_id = _sanitize_session_id(session_id)
     payload = dict(data)
     payload["session_id"] = safe_id
@@ -210,7 +318,9 @@ def save_session(session_id: str, data: dict[str, Any], max_sessions: int = MAX_
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
+        _apply_private_permissions(tmp_path, is_dir=False)
         os.replace(tmp_path, target)
+        _apply_private_permissions(target, is_dir=False)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -227,6 +337,118 @@ def save_session(session_id: str, data: dict[str, Any], max_sessions: int = MAX_
     return target
 
 
+def _validate_messages(messages: Any) -> bool:
+    if messages is None:
+        return True
+    if not isinstance(messages, list):
+        return False
+    valid_roles = {r.value for r in Role}
+    for item in messages:
+        if not isinstance(item, dict):
+            return False
+        role = item.get("role")
+        if role is not None and (not isinstance(role, str) or role not in valid_roles):
+            return False
+        for key in ("content", "reasoning_content", "tool_call_id"):
+            if not _is_valid_opt_str(item.get(key)):
+                return False
+        tool_calls = item.get("tool_calls")
+        if tool_calls is not None and not _is_valid_tool_calls(tool_calls):
+            return False
+        usage = item.get("usage")
+        if usage is not None:
+            if not isinstance(usage, dict):
+                return False
+            for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+                val = usage.get(key)
+                if val is not None and not _is_valid_int(val, min_val=0):
+                    return False
+            est = usage.get("estimated")
+            if est is not None and not isinstance(est, bool):
+                return False
+    return True
+
+
+def _validate_work_history(data: Any) -> bool:
+    if data is None:
+        return True
+    if not isinstance(data, dict):
+        return False
+    for key in ("files_created", "files_modified", "files_deleted", "commands_run"):
+        val = data.get(key)
+        if val is not None and not _is_str_list(val):
+            return False
+    return True
+
+
+def _validate_memory(data: Any) -> bool:
+    if data is None:
+        return True
+    if not isinstance(data, dict):
+        return False
+    max_messages = data.get("max_messages")
+    if max_messages is not None and not _is_valid_int(max_messages, min_val=1, max_val=100_000):
+        return False
+    max_tokens = data.get("max_tokens")
+    if max_tokens is not None and not _is_valid_int(max_tokens, min_val=1, max_val=10_000_000):
+        return False
+    for key in ("summaries", "files_created", "files_modified"):
+        val = data.get(key)
+        if val is not None and not _is_str_list(val):
+            return False
+    decisions = data.get("key_decisions")
+    if decisions is not None:
+        if not isinstance(decisions, list):
+            return False
+        for d in decisions:
+            if not isinstance(d, dict):
+                return False
+            if not _is_valid_opt_str(d.get("content")) or not _is_valid_opt_str(d.get("timestamp")):
+                return False
+    mem_msgs = data.get("messages")
+    if mem_msgs is not None:
+        if not isinstance(mem_msgs, list):
+            return False
+        valid_mem_roles = {r.value for r in MessageType}
+        for m in mem_msgs:
+            if not isinstance(m, dict):
+                return False
+            role = m.get("role")
+            if role is not None and (not isinstance(role, str) or role not in valid_mem_roles):
+                return False
+            for key in ("content", "timestamp", "tool_call_id"):
+                if not _is_valid_opt_str(m.get(key)):
+                    return False
+            for key in ("token_count", "importance"):
+                val = m.get(key)
+                if val is not None and not _is_valid_int(val, min_val=0):
+                    return False
+            tool_calls = m.get("tool_calls")
+            if tool_calls is not None and not _is_valid_tool_calls(tool_calls):
+                return False
+    return True
+
+
+def _load_and_validate_session_file(path: Path) -> Optional[dict[str, Any]]:
+    """读取并递归校验会话 JSON 文件结构，编码损坏或嵌套字段非法时返回 None。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in ("session_id", "updated_at", "mode", "working_dir", "leader_role"):
+        if not _is_valid_opt_str(data.get(key)):
+            return None
+    if not _validate_messages(data.get("messages")):
+        return None
+    if not _validate_work_history(data.get("work_history")):
+        return None
+    if not _validate_memory(data.get("memory")):
+        return None
+    return data
+
+
 def list_sessions_with_report(
     working_dir: Optional[str] = None,
     limit: int = 20,
@@ -236,22 +458,20 @@ def list_sessions_with_report(
     if not sessions_dir.exists():
         return [], []
 
-    norm_dir = str(Path(working_dir).resolve()).lower() if working_dir else None
+    norm_dir = _norm_dir_key(working_dir) if working_dir else None
     items: list[dict[str, Any]] = []
     corrupted: list[str] = []
     for path in sorted(sessions_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        data = _load_and_validate_session_file(path)
+        if data is None:
             corrupted.append(path.name)
             continue
-        if not isinstance(data, dict):
-            corrupted.append(path.name)
-            continue
-        stored_dir = str(data.get("working_dir") or "")
-        if norm_dir and stored_dir:
+        stored_dir = data.get("working_dir") or ""
+        if norm_dir:
+            if not stored_dir:
+                continue
             try:
-                if str(Path(stored_dir).resolve()).lower() != norm_dir:
+                if _norm_dir_key(stored_dir) != norm_dir:
                     continue
             except OSError:
                 continue
@@ -263,9 +483,9 @@ def list_sessions_with_report(
             "",
         )
         items.append({
-            "session_id": str(data.get("session_id") or path.stem),
-            "updated_at": str(data.get("updated_at") or ""),
-            "mode": str(data.get("mode") or ""),
+            "session_id": data.get("session_id") or path.stem,
+            "updated_at": data.get("updated_at") or "",
+            "mode": data.get("mode") or "",
             "working_dir": stored_dir,
             "message_count": len(msgs),
             "preview": first_user.replace("\n", " ")[:50],
@@ -280,11 +500,15 @@ def list_sessions(working_dir: Optional[str] = None, limit: int = 20) -> list[di
     return items
 
 
-def load_session(ref: str = "", working_dir: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """按编号（1-based）、ID 前缀或留空（最新）加载会话完整数据。"""
-    candidates = list_sessions(working_dir=working_dir, limit=MAX_SAVED_SESSIONS)
-    if not candidates and working_dir:
-        candidates = list_sessions(working_dir=None, limit=MAX_SAVED_SESSIONS)
+def load_session(
+    ref: str = "",
+    working_dir: Optional[str] = None,
+    *,
+    include_all: bool = False,
+) -> Optional[dict[str, Any]]:
+    """按编号（1-based）、ID 前缀或留空（最新）加载会话；默认严格限定当前工作目录。"""
+    scope_dir = None if include_all else working_dir
+    candidates = list_sessions(working_dir=scope_dir, limit=MAX_SAVED_SESSIONS)
     if not candidates:
         return None
 
@@ -305,8 +529,4 @@ def load_session(ref: str = "", working_dir: Optional[str] = None) -> Optional[d
     if target_entry is None:
         return None
 
-    try:
-        data = json.loads(Path(target_entry["path"]).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
+    return _load_and_validate_session_file(Path(target_entry["path"]))

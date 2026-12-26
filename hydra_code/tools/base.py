@@ -7,7 +7,7 @@ import re
 import shlex
 import sys
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -30,7 +30,8 @@ _HIGH_RISK_COMMAND_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|[;&|]\s*)(?:del|erase)\s+.*(?:/s\b|/f\b|/q\b)", re.IGNORECASE), "批量/强制删除文件"),
     (re.compile(r"\bremove-item\b.*-recurse\b", re.IGNORECASE), "PowerShell 递归删除"),
     (re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE), "丢弃未提交修改（git reset --hard）"),
-    (re.compile(r"\bgit\s+clean\s+-[a-zA-Z]*f", re.IGNORECASE), "强制清理未跟踪文件（git clean -f）"),
+    (re.compile(r"\bgit\s+clean\b.*(?:--force\b|-[a-zA-Z]*f)", re.IGNORECASE), "强制清理未跟踪文件（git clean -f/--force）"),
+    (re.compile(r"\bfind\b.*\s(?:-delete\b|-exec(?:dir)?\s+(?:rm|unlink|rmdir)\b)", re.IGNORECASE), "递归查找并删除文件（find -delete/-exec rm）"),
     (re.compile(r"\bgit\s+push\s+(?:.*?\s)?(?:--force(?:-with-lease)?|-f)\b", re.IGNORECASE), "强制推送远程分支（git push --force）"),
     (re.compile(r"\bgit\s+checkout\s+--\s+\.", re.IGNORECASE), "覆盖工作区全部未提交改动"),
     (re.compile(r"\bgit\s+branch\s+-D\b"), "强制删除 Git 分支"),
@@ -67,6 +68,18 @@ _VERSION_QUERY_PAIRS = frozenset({
 _SUBCOMMAND_PREFIX_TOOLS = frozenset({
     "git", "npm", "pnpm", "yarn", "cargo", "go", "docker", "kubectl", "pip", "uv", "poetry",
 })
+_WRAPPER_EXES = frozenset({
+    "sudo", "doas", "runas", "su", "env", "command", "nohup", "time", "nice", "timeout",
+})
+_GIT_OPTS_WITH_ARG = frozenset({
+    "-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path",
+})
+_SENSITIVE_FILENAMES = frozenset({
+    ".env", ".hydra-code", ".netrc", ".npmrc", ".pypirc",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json",
+})
+_SENSITIVE_SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist")
+_SENSITIVE_EXTS = frozenset({".pem", ".key", ".p12", ".pfx"})
 _MAX_FINGERPRINT_BYTES = 2_000_000
 
 
@@ -85,6 +98,134 @@ def _normalize_exe_name(raw: str) -> str:
         if name.endswith(ext):
             name = name[: -len(ext)]
     return name
+
+
+def _strip_command_wrappers(tokens: list[str]) -> tuple[list[str], bool]:
+    """剥离外层包装命令（sudo/env/timeout 等）以便准确识别真实危险命令。"""
+    idx = 0
+    wrapped = False
+    n = len(tokens)
+    while idx < n:
+        exe = _normalize_exe_name(tokens[idx])
+        if exe not in _WRAPPER_EXES:
+            break
+        wrapped = True
+        idx += 1
+        if exe == "env":
+            while idx < n and (tokens[idx].startswith("-") or ("=" in tokens[idx] and not tokens[idx].startswith("="))):
+                if tokens[idx] in ("-u", "--unset", "-C", "--chdir") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+        elif exe in ("sudo", "doas"):
+            while idx < n and tokens[idx].startswith("-"):
+                opt = tokens[idx]
+                if opt in ("-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+        elif exe == "timeout":
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] in ("-s", "--signal", "-k", "--kill-after") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < n:
+                idx += 1
+        elif exe == "nice":
+            if idx < n and tokens[idx] in ("-n", "--adjustment") and idx + 1 < n:
+                idx += 2
+            elif idx < n and tokens[idx].startswith("-"):
+                idx += 1
+        elif exe == "command":
+            while idx < n and tokens[idx].startswith("-"):
+                idx += 1
+    return tokens[idx:], wrapped
+
+
+def _extract_git_subcommand(tokens: list[str]) -> tuple[Optional[str], list[str], bool]:
+    """跳过 git 全局选项并返回 `(子命令, 剩余参数, 是否出现全局选项)`。"""
+    idx = 1
+    saw_global = False
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok in _GIT_OPTS_WITH_ARG:
+            saw_global = True
+            idx += 2
+            continue
+        if tok.startswith(("-C", "-c")) and len(tok) > 2:
+            saw_global = True
+            idx += 1
+            continue
+        if tok.startswith("--") and "=" in tok:
+            saw_global = True
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            saw_global = True
+            idx += 1
+            continue
+        return tok.lower(), tokens[idx + 1:], saw_global
+    return None, [], saw_global
+
+
+def _is_sensitive_file_path(raw_path: str) -> bool:
+    """识别疑似含 API 密钥、私钥或凭据的敏感文件。"""
+    if not raw_path or not isinstance(raw_path, str):
+        return False
+    name = raw_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not name:
+        return False
+    if name in _SENSITIVE_FILENAMES:
+        return True
+    if name.startswith(".env.") and not name.endswith(_SENSITIVE_SAFE_SUFFIXES):
+        return True
+    for ext in _SENSITIVE_EXTS:
+        if name.endswith(ext):
+            return True
+    return False
+
+
+def _detect_high_risk_tokens(tokens: list[str]) -> Optional[str]:
+    if not tokens:
+        return None
+    exe = _normalize_exe_name(tokens[0])
+    if exe == "rm":
+        for tok in tokens[1:]:
+            if tok == "--":
+                break
+            if tok == "--recursive" or (tok.startswith("-") and not tok.startswith("--") and ("r" in tok[1:].lower())):
+                return "递归或强制删除文件/目录"
+    elif exe == "find":
+        rest = tokens[1:]
+        for i, tok in enumerate(rest):
+            if tok == "-delete":
+                return "递归查找并删除文件（find -delete）"
+            if tok in ("-exec", "-execdir") and i + 1 < len(rest):
+                target = _normalize_exe_name(rest[i + 1])
+                if target in ("rm", "unlink", "rmdir"):
+                    return "递归查找并删除文件（find -exec rm）"
+    elif exe == "git":
+        sub, rest, _ = _extract_git_subcommand(tokens)
+        if sub == "reset" and "--hard" in rest:
+            return "丢弃未提交修改（git reset --hard）"
+        if sub == "clean":
+            for tok in rest:
+                if tok == "--force" or (tok.startswith("-") and not tok.startswith("--") and "f" in tok[1:]):
+                    return "强制清理未跟踪文件（git clean -f/--force）"
+        if sub == "push":
+            for tok in rest:
+                if tok in ("-f", "--force", "--force-with-lease") or tok.startswith("--force-with-lease="):
+                    return "强制推送远程分支（git push --force）"
+        if sub == "branch" and "-D" in rest:
+            return "强制删除 Git 分支"
+        if sub == "checkout" and "--" in rest and "." in rest[rest.index("--") + 1:]:
+            return "覆盖工作区全部未提交改动"
+    return None
 
 
 def is_readonly_command(cmd: str) -> bool:
@@ -132,19 +273,29 @@ def is_readonly_command(cmd: str) -> bool:
 
 
 def extract_command_prefix(cmd: str) -> str:
-    """提取用于会话级放行的安全命令前缀（含复杂 shell 语法时返回空串）。"""
+    """提取用于会话级放行的安全命令前缀（包装器、全局选项或复杂语法均退回精确命令）。"""
     text = (cmd or "").strip()
     if not text or _SHELL_META_RE.search(text):
         return ""
     tokens = _split_command(text)
     if not tokens:
         return ""
+    _, has_wrapper = _strip_command_wrappers(tokens)
+    if has_wrapper:
+        return ""
     exe = _normalize_exe_name(tokens[0])
     if not exe:
         return ""
     if exe in ("python", "python3", "py") and len(tokens) >= 3 and tokens[1] == "-m":
         return f"{exe} -m {tokens[2]}"
-    if exe in _SUBCOMMAND_PREFIX_TOOLS and len(tokens) >= 2 and not tokens[1].startswith("-"):
+    if exe == "git":
+        sub, _, saw_global = _extract_git_subcommand(tokens)
+        if saw_global or not sub:
+            return ""
+        return f"git {sub}"
+    if exe in _SUBCOMMAND_PREFIX_TOOLS:
+        if len(tokens) < 2 or tokens[1].startswith("-"):
+            return ""
         return f"{exe} {tokens[1].lower()}"
     return exe
 
@@ -195,6 +346,12 @@ def assess_tool_risk(name: str, args: dict[str, Any], working_dir: str) -> tuple
     - `"standard"`：常规写/改/移动/复制/网络/普通命令；
     - `"high"`：删除文件或目录、匹配高危正则的终端命令。
     """
+    if name == "read_file":
+        target = args.get("file_path") or args.get("path") or ""
+        if _is_sensitive_file_path(str(target)):
+            return "standard", "读取疑似包含密钥或凭据的敏感文件"
+        return "readonly", ""
+
     if name in READ_ONLY_TOOLS:
         return "readonly", ""
 
@@ -216,6 +373,18 @@ def assess_tool_risk(name: str, args: dict[str, Any], working_dir: str) -> tuple
         for regex, reason in _HIGH_RISK_COMMAND_PATTERNS:
             if regex.search(cmd):
                 return "high", reason
+        tokens = _split_command(cmd)
+        if tokens:
+            inner_tokens, has_wrapper = _strip_command_wrappers(tokens)
+            inner_reason = _detect_high_risk_tokens(inner_tokens)
+            if inner_reason:
+                return "high", inner_reason
+            if inner_tokens and has_wrapper:
+                inner_cmd = " ".join(inner_tokens)
+                for regex, reason in _HIGH_RISK_COMMAND_PATTERNS:
+                    if regex.search(inner_cmd):
+                        return "high", reason
+                return "standard", ""
         if is_readonly_command(cmd):
             return "readonly", ""
 
@@ -227,6 +396,7 @@ class ToolResult:
     success: bool
     output: str
     error: Optional[str] = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_message(self, call_id: str) -> Message:
         content = self.output if self.success else f"Error: {self.error or self.output}"
@@ -249,10 +419,17 @@ class Tool(ABC):
 
 
 class ToolRegistry:
-    def __init__(self, *, auto_approve: bool = False, auto_approve_readonly: bool = True):
+    def __init__(
+        self,
+        *,
+        auto_approve: bool = False,
+        auto_approve_readonly: bool = True,
+        interactive: bool = True,
+    ):
         self._tools: dict[str, Tool] = {}
         self.auto_approve = auto_approve is True
         self.auto_approve_readonly = auto_approve_readonly is True
+        self.interactive = interactive is True
         self._approval_lock = asyncio.Lock()
         self._denied: set[tuple[str, str]] = set()
         self._session_allowed_tools: set[str] = set()
@@ -362,6 +539,13 @@ class ToolRegistry:
 
         # 锁仅保护终端交互确认阶段，已批准的工具可以并发执行
         if self._needs_approval(call.name, risk_level, call.arguments):
+            if not self.interactive:
+                error = (
+                    f"非交互模式禁止执行未获授权的工具 '{call.name}'（风险级别：{risk_level}）。"
+                    "工具未执行；如需在无人值守模式下允许，请显式传入 -y/--yes。"
+                )
+                ui.print_tool_result(call.name, False, error, role=role)
+                return ToolResult(False, "", error)
             key = (call.name, json.dumps(call.arguments, sort_keys=True, ensure_ascii=False))
             async with self._approval_lock:
                 # 二次检查：前一个并发请求可能刚被用户选了“a（本会话允许该工具/命令前缀）”

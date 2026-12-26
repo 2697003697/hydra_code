@@ -24,15 +24,20 @@ class FileInfo:
 class WorkHistory:
     files_created: list[str] = field(default_factory=list)
     files_modified: list[str] = field(default_factory=list)
+    files_deleted: list[str] = field(default_factory=list)
     commands_run: list[str] = field(default_factory=list)
 
     def add_file_created(self, path: str):
-        if path not in self.files_created:
+        if path and path not in self.files_created:
             self.files_created.append(path)
 
     def add_file_modified(self, path: str):
-        if path not in self.files_modified:
+        if path and path not in self.files_modified:
             self.files_modified.append(path)
+
+    def add_file_deleted(self, path: str):
+        if path and path not in self.files_deleted:
+            self.files_deleted.append(path)
 
     def add_command(self, cmd: str):
         self.commands_run.append(cmd)
@@ -45,6 +50,9 @@ class WorkHistory:
 
         if self.files_modified:
             lines.append(f"\n## 修改的文件: {', '.join(self.files_modified)}")
+
+        if self.files_deleted:
+            lines.append(f"\n## 删除的文件: {', '.join(self.files_deleted)}")
 
         return "\n".join(lines) if lines else ""
 

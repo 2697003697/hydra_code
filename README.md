@@ -86,6 +86,9 @@ roles:
 ## 使用方法
 
 ```bash
+# 查看版本号
+hydra --version
+
 # 查看本地配置
 hydra --config
 
@@ -111,10 +114,11 @@ git diff | hydra "审查这些改动"
 
 默认 `auto_approve: false`，单模型、Auto、Leader、Worker 和并行模式统一经过三级风险门禁：
 
-- **本地只读工具默认免确认**：`read_file`、`list_directory`、`search_files`、`search_code`、`get_file_info` 可直接执行，减少高频打断。
-- **常规操作 `[Y/a/n]`**：写入/编辑/移动/复制/创建目录、`fetch_url` 及常规终端命令弹出黄色确认框与 Diff 预览。回车或 `y` 允许本次，`a` 在本会话内免确认该工具，`n` 拒绝。
+- **本地只读工具默认免确认**：`read_file`（`.env`、私钥等敏感文件除外）、`list_directory`、`search_files`、`search_code`、`get_file_info` 可直接执行，减少高频打断。
+- **常规操作 `[Y/a/n]`**：写入/编辑/移动/复制/创建目录、`read_file` 读取敏感文件、`fetch_url` 及常规终端命令弹出黄色确认框与 Diff 预览。回车或 `y` 允许本次，`a` 在本会话内免确认该工具（包装器命令与带 `-C` 等全局选项的 `git` 仅按精确命令放行），`n` 拒绝。
 - **高危操作 `[y/N]`**：`delete_file` 以及匹配高危规则的命令（如 `rm -rf`、`rmdir /s`、`git reset --hard`、`git push --force`、管道执行远程脚本等）弹出红色 `⚠ 高危预警` 面板，回车默认拒绝，且不会因之前对常规工具选择 `a` 而跳过确认。
 - 并行任务依次询问，已批准的工具仍可并行执行。Leader 内部的任务分派和审核无需确认，但不能替 Worker 批准工具调用。
+- 非交互模式（含 `--output-format json`）下默认仅放行本地只读工具，未获授权的常规/高危工具直接拒绝而不等待键盘输入；如需在无人值守场景下放行，请显式传入 `-y/--yes` 或配置 `auto_approve: true`。
 - `hydra -y` 或模式命令加 `-y`（如 `/leader sonnet -y`）会为当前会话开启全量自动确认。`/yes` 可随时切换，`/config` 查看当前状态。切换模式、清空历史、使用 `/model use` 更换模型均保留当前状态，不会把临时授权写回配置文件。
 - `hydra --config` 查看配置文件中的默认值；只有将 `auto_approve` 设为 `true` 才会默认跳过全部确认。
 
@@ -202,9 +206,9 @@ Leader 会根据用户意图调整行为：
 | `/plan [需求]` | 只读规划模式（无参数切换开关，带需求先调研出方案再确认执行） |
 | `/compact [重点]` | 优先调用经济模型将长对话压缩为结构化中文摘要 |
 | `/diff` | 查看最近一轮文件变更 Diff |
-| `/undo [n] [--force]` | 回滚最近 `n` 轮文件变更（默认 1，检测到外部修改时默认中止，加 `--force` 强制覆盖） |
-| `/sessions` | 列出已保存的历史会话 |
-| `/resume [id]` | 恢复指定历史会话（留空恢复最近一条） |
+| `/undo [n] [--force]` | 回滚最近 `n` 轮文件变更（默认 1，外部修改时中止，恢复失败保留检查点可重试，加 `--force` 强制覆盖） |
+| `/sessions [--all]` | 列出已保存的历史会话（默认仅当前工作目录，`--all` 查看全部目录） |
+| `/resume [id] [--all]` | 恢复指定历史会话（默认仅当前工作目录，`--all` 跨目录恢复会在当前目录创建副本，不覆盖原会话，留空恢复最近一条） |
 | `/yes` | 切换当前会话所有模式的全量自动确认 |
 | `/exit` | 退出 CLI |
 
@@ -214,11 +218,12 @@ Leader 会根据用户意图调整行为：
 - 命令与文件安全精修：无 shell 元字符的纯只读查询命令（如 `git status`/`git diff`/`python --version`）默认免确认；常规命令选 `a` 仅在本会话放行该命令前缀（如 `pytest *`）；`edit_file`/覆盖写入附带 `read_file` 后指纹乐观锁防盲写。
 - 轻量 AST 符号级 Repo Map：`/context` 与各模式轻量上下文会自动附带 Python AST / 多语言正则顶层符号索引，降低前期探索轮数。
 - 模型单价与费用核算：在 `models`（或内联角色）中按需配置 `input_price_per_1m`、`output_price_per_1m`、`cached_price_per_1m`、`currency` 后，`/stats` 与 `--output-format json` 会自动核算估算费用。
-- 并行模式按模块与 `target_files` 分批执行，自动拆开目标文件重叠的并发模块并按模块唯一 ID 原子加锁；内置结构化协作工具 `share_discovery`（增量同步发现至下游、修复与整合阶段）与 `request_help`（预读文件 + 只读工具协助），并接入 `LoopDetector` 与并发写范围保护。
+- 并行模式按模块与 `target_files` 分批执行，自动拆开目标文件重叠的并发模块并按模块唯一 ID 原子加锁，并同样遵守 `--max-turns` / `max_turns` 上限；内置结构化协作工具 `share_discovery`（增量同步发现至下游、修复与整合阶段）与 `request_help`（预读文件 + 只读工具协助），并接入 `LoopDetector` 与并发写范围保护。
 - 非交互错误传播与退出码一致性：纯文本与 `--output-format json` 在单模型、Auto、Leader、Parallel 四种模式下共用同一失败判定；无可用模型、API 异常、环路停滞、达到轮数/步数上限、零动作空响应，或 Parallel 存在失败且未修复/未在整合阶段写盘补救的模块时，均返回退出码 `1` 并在 JSON 中标记 `"ok": false` 与保留原始 `error`。这里的 `ok: true` 表示本轮模型/协作流程成功收敛完成（允许执行期间个别工具失败后由模型自行纠错），工具执行后的静默完成以及失败模块经修复或整合补救后成功收尾均返回退出码 `0` / `"ok": true`。
-- 每轮对话完成后自动以原子方式（临时文件 + `fsync` + 替换）保存到 `~/.hydra-code-sessions/`（保留最近 30 条），支持 `/sessions`（如检测到损坏文件会显式提示）与 `/resume [编号或ID]` 恢复；`/clear` 清空当前对话历史。
+- 每轮对话完成后自动以原子方式（临时文件 + `fsync` + 替换）保存到 `~/.hydra-code-sessions/`（保留最近 30 条，保存失败会给出提醒），默认严格按当前工作目录隔离；使用 `/sessions [--all]`（会校验编码与结构并提示损坏文件）与 `/resume [编号或ID] [--all]` 恢复（跨目录恢复会创建当前目录副本，原会话保持不变）；`/clear` 清空当前对话历史。
 - 工作区上下文扫描在 Git 仓库中优先调用 `git ls-files -z` 以兼顾速度与原生忽略语义，非 Git 环境回退到支持嵌套 `.gitignore`、`.git/info/exclude` 与上限早停的本地扫描；遍历、搜索、目录复制与 `@目录` 展开均跳过或拒绝指向工作区外的符号链接。
-- `fetch_url` 用于主动读取网页内容。文件工具会校验工作目录边界，不能用它来限制 `run_command` 的操作范围。
+- `fetch_url` 禁用环境代理与自动解压（应用层限制解压后 2 MiB），并将连接固定到已校验的公网 IP 以防范 DNS 重绑定；文件工具会校验工作目录边界（含遍历/复制越界符号链接拦截），`edit_file` 严格校验参数（仅显式 `new_content=""` 表示删除、`replace_all` 仅接受布尔值），且 `write_file`/`edit_file` 采用原子替换避免写失败截断原文件。
+- JSON CLI 模式（`--output-format json`）保证无前置装饰输出，统一以 UTF-8 单行 JSON 输出（兼容 Windows GBK 控制台与 emoji）；参数解析错误（如 `--max-turns bad`）返回退出码 `2` 与 JSON，无模型、配置损坏或初始化异常均返回单条纯净 JSON 与非零退出码，载荷同步提供 `files_created`、`files_modified` 与 `files_deleted`。
 
 ## 配置示例
 

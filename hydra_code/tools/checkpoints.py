@@ -16,7 +16,9 @@ from typing import Any, Optional
 MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024   # 单文件快照上限 2 MB
 MAX_DIR_SNAPSHOT_FILES = 50                 # 目录删除快照最多保存 50 个文件
 MAX_DIR_SNAPSHOT_BYTES = 5 * 1024 * 1024    # 目录删除快照总上限 5 MB
-MUTATING_TOOLS = frozenset({"write_file", "edit_file", "delete_file", "move_file", "copy_file"})
+MUTATING_TOOLS = frozenset({
+    "write_file", "edit_file", "delete_file", "move_file", "copy_file", "create_directory",
+})
 
 
 @dataclass
@@ -42,6 +44,8 @@ class TurnCheckpoint:
     dir_files: dict[Path, list[FileSnapshot]] = field(default_factory=dict)
     # 工具成功修改后的磁盘状态，供 /undo 识别外部后续改动
     after_states: dict[Path, tuple[str, Optional[str]]] = field(default_factory=dict)
+    # 记录目录移动的 (src, actual_dst)，便于超限大目录无损反向移回
+    move_pairs: list[tuple[Path, Path]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.timestamp:
@@ -69,46 +73,112 @@ def _extract_target_paths(tool_name: str, args: dict[str, Any], working_dir: str
     """从工具参数中提取可能被修改的工作区路径列表。"""
     if tool_name not in MUTATING_TOOLS or not isinstance(args, dict):
         return []
+    base = Path(working_dir).resolve()
+    paths: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_path(p: Optional[Path]) -> None:
+        # 跳过工作目录本身与重复路径
+        if p is None or p == base or p in seen:
+            return
+        seen.add(p)
+        paths.append(p)
+
+    if tool_name == "move_file":
+        src = args.get("source")
+        dst = args.get("destination")
+        src_resolved = _safe_target_path(src, working_dir) if isinstance(src, str) and src else None
+        dst_resolved = _safe_target_path(dst, working_dir) if isinstance(dst, str) and dst else None
+        _add_path(src_resolved)
+        if (
+            src_resolved is not None
+            and dst_resolved is not None
+            and src_resolved.exists()
+            and dst_resolved.exists()
+            and dst_resolved.is_dir()
+            and dst_resolved != src_resolved
+        ):
+            # shutil.move(src, existing_dir) 会将源项移入 existing_dir/src.name，避免回滚误删已有目录
+            _add_path(_safe_target_path(str(dst_resolved / src_resolved.name), working_dir))
+        else:
+            _add_path(dst_resolved)
+        return paths
+
+    if tool_name == "create_directory":
+        raw_dir = args.get("directory_path") or args.get("path")
+        if isinstance(raw_dir, str) and raw_dir:
+            target = _safe_target_path(raw_dir, working_dir)
+            if target is not None and target != base:
+                # 向上定位工作区内最高一层尚不存在的祖先目录，回滚时一并清理新建空链
+                highest_new = target
+                while highest_new.parent != base and base in highest_new.parent.parents and not highest_new.parent.exists():
+                    highest_new = highest_new.parent
+                if not highest_new.exists():
+                    _add_path(highest_new)
+        return paths
+
     raw_targets: list[str] = []
     if tool_name in ("write_file", "edit_file", "delete_file"):
         target = args.get("file_path") or args.get("path")
         if isinstance(target, str) and target:
             raw_targets.append(target)
-    elif tool_name == "move_file":
+    elif tool_name == "copy_file":
         src = args.get("source")
         dst = args.get("destination")
-        if isinstance(src, str) and src:
-            raw_targets.append(src)
-        if isinstance(dst, str) and dst:
-            raw_targets.append(dst)
-    elif tool_name == "copy_file":
-        dst = args.get("destination")
-        if isinstance(dst, str) and dst:
-            raw_targets.append(dst)
+        src_resolved = _safe_target_path(src, working_dir) if isinstance(src, str) and src else None
+        dst_resolved = _safe_target_path(dst, working_dir) if isinstance(dst, str) and dst else None
+        if (
+            src_resolved is not None
+            and dst_resolved is not None
+            and src_resolved.exists()
+            and src_resolved.is_file()
+            and dst_resolved.exists()
+            and dst_resolved.is_dir()
+        ):
+            _add_path(_safe_target_path(str(dst_resolved / src_resolved.name), working_dir))
+        else:
+            _add_path(dst_resolved)
+        return paths
 
-    base = Path(working_dir).resolve()
-    paths: list[Path] = []
-    seen: set[Path] = set()
     for raw in raw_targets:
-        resolved = _safe_target_path(raw, working_dir)
-        # 跳过工作目录本身与重复路径
-        if resolved is None or resolved == base or resolved in seen:
-            continue
-        seen.add(resolved)
-        paths.append(resolved)
+        _add_path(_safe_target_path(raw, working_dir))
     return paths
 
 
 def _capture_disk_state(path: Path) -> tuple[str, Optional[str]]:
-    """采样磁盘路径状态 `(missing/dir/file/unknown, sha256)`，用于冲突检测。"""
+    """采样磁盘路径状态 `(missing/dir/file/unknown, sha256)`，目录同步计算内容摘要。"""
     try:
         if not path.exists():
             return ("missing", None)
         if path.is_dir():
-            return ("dir", None)
-        size = path.stat().st_size
+            hasher = hashlib.sha256()
+            file_count = 0
+            total_bytes = 0
+            for root, dirs, files in os.walk(path, followlinks=False):
+                dirs.sort()
+                files.sort()
+                root_p = Path(root)
+                rel_dir = root_p.relative_to(path).as_posix()
+                hasher.update(f"D:{rel_dir}\0".encode("utf-8"))
+                for name in files:
+                    file_count += 1
+                    if file_count > MAX_DIR_SNAPSHOT_FILES:
+                        return ("unknown", None)
+                    fp = root_p / name
+                    if fp.is_symlink():
+                        hasher.update(f"L:{fp.relative_to(path).as_posix()}\0".encode("utf-8"))
+                        continue
+                    size = fp.stat().st_size
+                    if size > MAX_SNAPSHOT_FILE_BYTES or total_bytes + size > MAX_DIR_SNAPSHOT_BYTES:
+                        return ("unknown", None)
+                    total_bytes += size
+                    file_digest = hashlib.sha256(fp.read_bytes()).hexdigest()
+                    hasher.update(f"F:{fp.relative_to(path).as_posix()}:{file_digest}\0".encode("utf-8"))
+            return ("dir", hasher.hexdigest())
+        st = path.stat()
+        size = st.st_size
         if size > MAX_SNAPSHOT_FILE_BYTES:
-            return ("unknown", None)
+            return ("large_file", f"{size}:{st.st_mtime_ns}")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         return ("file", digest)
     except OSError:
@@ -135,13 +205,18 @@ def _snapshot_single_file(path: Path) -> FileSnapshot:
 
 
 def _snapshot_directory(dir_path: Path) -> list[FileSnapshot]:
-    """递归捕获待删除目录内的文件快照（受文件数与总字节数双重限制）。"""
+    """递归捕获待删除或待移动目录内的文件与空子目录快照（受文件数与总字节数双重限制）。"""
     captured: list[FileSnapshot] = []
+    file_count = 0
     total_bytes = 0
-    for root, _, files in os.walk(dir_path):
+    for root, dirs, files in os.walk(dir_path):
+        root_path = Path(root)
+        if root_path != dir_path and not dirs and not files:
+            captured.append(FileSnapshot(path=root_path, existed=True, is_dir=True))
+            continue
         for name in files:
-            file_path = Path(root) / name
-            if len(captured) >= MAX_DIR_SNAPSHOT_FILES:
+            file_path = root_path / name
+            if file_count >= MAX_DIR_SNAPSHOT_FILES:
                 captured.append(FileSnapshot(
                     path=file_path,
                     existed=True,
@@ -159,6 +234,7 @@ def _snapshot_directory(dir_path: Path) -> list[FileSnapshot]:
                     return captured
                 total_bytes += len(snap.content)
             captured.append(snap)
+            file_count += 1
     return captured
 
 
@@ -189,8 +265,16 @@ class CheckpointManager:
                 if path not in turn.snapshots:
                     snap = _snapshot_single_file(path)
                     turn.snapshots[path] = snap
-                    if tool_name == "delete_file" and snap.existed and snap.is_dir:
+                    if tool_name in ("delete_file", "move_file") and snap.existed and snap.is_dir:
                         turn.dir_files[path] = _snapshot_directory(path)
+            if tool_name == "move_file" and len(paths) == 2:
+                src_p, dst_p = paths[0], paths[1]
+                src_snap = turn.snapshots.get(src_p)
+                is_chained = any(prev_dst == src_p for _, prev_dst in turn.move_pairs)
+                if src_p != dst_p and ((src_snap and src_snap.existed) or is_chained):
+                    pair = (src_p, dst_p)
+                    if pair not in turn.move_pairs:
+                        turn.move_pairs.append(pair)
         return paths
 
     def mark_mutated(self, paths: list[Path]) -> None:
@@ -317,27 +401,94 @@ class CheckpointManager:
                         logs.append(f"  ! {p}")
                     logs.append("如需强制覆盖，请使用 /undo --force（或 /undo <步数> --force）。")
                     return False, logs
-            popped = [self._history.pop() for _ in range(actual_steps)]
-            if self._current_turn in popped:
-                self._current_turn = None
+            targets = list(reversed(self._history[-actual_steps:]))
 
         logs: list[str] = []
         all_ok = True
-        for turn in popped:
+        for turn in targets:
             label_info = f"（{turn.label}）" if turn.label else ""
             logs.append(f"回滚检查点 [{turn.timestamp}]{label_info}:")
-            for path in reversed(turn.mutated_paths):
+            done_paths: list[Path] = []
+            failed_paths: list[Path] = []
+            # 快照不完整的移动（含大单文件、大目录及链式移动）必须反向移回，避免先删目标导致唯一副本丢失
+            handled_by_move: set[Path] = set()
+            lossless_sources: set[Path] = set()
+            lossless_pairs: list[tuple[Path, Path]] = []
+            for src_p, dst_p in turn.move_pairs:
+                src_snap = turn.snapshots.get(src_p)
+                incomplete = src_p in lossless_sources
+                if not incomplete and src_snap is not None and src_snap.existed:
+                    if src_snap.is_dir:
+                        incomplete = any(
+                            child.skipped_reason for child in turn.dir_files.get(src_p, [])
+                        )
+                    else:
+                        incomplete = bool(src_snap.skipped_reason)
+                if incomplete:
+                    lossless_pairs.append((src_p, dst_p))
+                    lossless_sources.add(dst_p)
+
+            earlier_dsts_by_idx: list[set[Path]] = []
+            seen_dsts: set[Path] = set()
+            for _, dst_p in lossless_pairs:
+                earlier_dsts_by_idx.append(set(seen_dsts))
+                seen_dsts.add(dst_p)
+
+            failed_set: set[Path] = set()
+            for idx in range(len(lossless_pairs) - 1, -1, -1):
+                src_p, dst_p = lossless_pairs[idx]
+                if src_p not in turn.mutated_paths or dst_p not in turn.mutated_paths:
+                    continue
+                if dst_p in failed_set:
+                    failed_paths.extend([dst_p, src_p])
+                    failed_set.update([dst_p, src_p])
+                    handled_by_move.update([dst_p, src_p])
+                    all_ok = False
+                    continue
+                try:
+                    if dst_p.exists() and not src_p.exists():
+                        src_p.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(dst_p), str(src_p))
+                        dst_snap = turn.snapshots.get(dst_p)
+                        logs.append(f"  ✓ 已无损移回 {src_p}")
+                        if dst_snap is None or not dst_snap.existed:
+                            done_paths.append(dst_p)
+                            handled_by_move.add(dst_p)
+                        if src_p not in earlier_dsts_by_idx[idx]:
+                            done_paths.append(src_p)
+                            handled_by_move.add(src_p)
+                    else:
+                        logs.append(f"  ! 快照不完整且无法直接移回：{src_p} <- {dst_p}")
+                        failed_paths.extend([dst_p, src_p])
+                        failed_set.update([dst_p, src_p])
+                        handled_by_move.update([dst_p, src_p])
+                        all_ok = False
+                except OSError as exc:
+                    logs.append(f"  ✗ 反向移回失败 {src_p} <- {dst_p}: {exc}")
+                    failed_paths.extend([dst_p, src_p])
+                    failed_set.update([dst_p, src_p])
+                    handled_by_move.update([dst_p, src_p])
+                    all_ok = False
+
+            for path in list(reversed(turn.mutated_paths)):
+                if path in handled_by_move:
+                    continue
                 snap = turn.snapshots.get(path)
                 if snap is None:
+                    done_paths.append(path)
                     continue
                 if snap.skipped_reason:
                     logs.append(f"  ! 跳过 {path}: {snap.skipped_reason}")
                     all_ok = False
+                    done_paths.append(path)
                     continue
                 try:
                     if snap.is_dir:
                         dir_snaps = turn.dir_files.get(path, [])
-                        if snap.existed and not path.exists():
+                        if snap.existed:
+                            # 重试时目录可能已由上次部分恢复创建，必须继续逐项写回快照内容
+                            if path.exists() and not path.is_dir():
+                                path.unlink()
                             path.mkdir(parents=True, exist_ok=True)
                             restored = 0
                             for child in dir_snaps:
@@ -345,14 +496,18 @@ class CheckpointManager:
                                     logs.append(f"  ! 未完整恢复 {child.path}: {child.skipped_reason}")
                                     all_ok = False
                                     continue
+                                if child.is_dir:
+                                    child.path.mkdir(parents=True, exist_ok=True)
+                                    continue
                                 if child.content is not None:
                                     child.path.parent.mkdir(parents=True, exist_ok=True)
                                     child.path.write_bytes(child.content)
                                     restored += 1
                             logs.append(f"  ✓ 已恢复目录 {path}（{restored} 个文件）")
-                        elif not snap.existed and path.exists():
+                        elif path.exists():
                             shutil.rmtree(path)
                             logs.append(f"  ✓ 已移除新建目录 {path}")
+                        done_paths.append(path)
                         continue
 
                     if not snap.existed:
@@ -366,8 +521,37 @@ class CheckpointManager:
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_bytes(snap.content)
                         logs.append(f"  ✓ 已恢复 {path}")
+                    done_paths.append(path)
                 except OSError as exc:
                     logs.append(f"  ✗ 恢复失败 {path}: {exc}")
+                    failed_paths.append(path)
                     all_ok = False
+
+            with self._lock:
+                if not failed_paths:
+                    if self._history and self._history[-1] is turn:
+                        self._history.pop()
+                    elif turn in self._history:
+                        self._history.remove(turn)
+                    if self._current_turn is turn:
+                        self._current_turn = None
+                else:
+                    # 仅剔除已完成路径并保留栈顶检查点，方便解除占用后直接重试
+                    done_set = set(done_paths)
+                    turn.mutated_paths = [p for p in turn.mutated_paths if p not in done_set]
+                    turn.move_pairs = [
+                        (s, d) for s, d in turn.move_pairs
+                        if not (s in done_set and d in done_set)
+                    ]
+                    for p in done_set:
+                        turn.snapshots.pop(p, None)
+                        turn.after_states.pop(p, None)
+                        turn.dir_files.pop(p, None)
+                    for p in failed_paths:
+                        fp_snap = turn.snapshots.get(p)
+                        if fp_snap and fp_snap.is_dir and fp_snap.existed and p.is_dir():
+                            turn.after_states[p] = _capture_disk_state(p)
+                    logs.append("  ! 部分文件恢复失败，检查点已保留，解除占用后可重试 /undo。")
+                    break
 
         return all_ok, logs

@@ -314,3 +314,62 @@ flowchart TD
 5. **嵌套 `.gitignore` 语义与 `git ls-files` 快速扫描**：
    - `GitIgnoreMatcher` 补齐 `.git/info/exclude`、按目录懒加载嵌套 `.gitignore`、父目录忽略不可被子级 `!` 救回及行尾转义空格处理。
    - `SmartContext.scan` 在 Git 仓库内优先执行 `git ls-files --cached --others --exclude-standard -z`（读取原始字节按 `\x00` 切分后 UTF-8 解码，避免中文路径乱码与转义），同时获得原生 Git 忽略语义与扫描提速；非 Git 环境或 `git` 不可用时回退至 `os.walk` 并以 `MAX_WALK_SCANNED_FILES = 5000` 早停。
+
+---
+
+## 20. 审计边界修复（会话隔离、事务式撤销与保尾压缩）
+
+围绕独立审计复现的 4 项边界缺陷（F-01 ~ F-04）与持久化可观测性缺口，确立以下约束：
+
+1. **会话默认严格按工作目录隔离**：
+   - `load_session()` 与 `/sessions` 不再在当前目录为空时隐式回退全局，空 `working_dir` 记录也不得混入指定目录列表，杜绝跨项目上下文串入；跨目录恢复必须显式传入 `--all`。
+2. **`/undo` 先恢复、成功后才弹栈**：
+   - 将弹栈时机推迟到单个检查点内所有路径恢复无 `OSError` 之后；多文件部分失败时仅移除已完成路径，将剩余失败路径留在栈顶以便解除占用后直接重试，不因瞬时 IO 错误丢失恢复依据。
+3. **`/compact` 头尾双锚点窗口**：
+   - 超出 `COMPACT_TRANSCRIPT_LIMIT` 时采用“头部初始目标（约 20%）+ 中间省略标记 + 尾部最新对话（约 80%）”，即使最新单条消息超长也会裁剪保留，确保最新指令、决策与待办不会因正序截断被丢弃。
+4. **损坏会话边界校验与保存失败告警**：
+   - 读取边界统一收口至 `_load_and_validate_session_file()`，拦截 `UnicodeError` 与顶层/`messages`/标量字段类型错误；`ChatSession.save_to_store()` 在 `OSError` 时记录 `last_save_error` 并提示用户，同时依靠 `console.quiet` 确保非交互 JSON 输出不被污染。
+5. **目录移动快照与原子会话恢复（R-01、R-02）**：
+   - `CheckpointManager` 对 `move_file` 的源目录补齐递归文件与空子目录快照，并在目标为已有目录时将实际写入路径记为 `dst/src.name`，防止 `/undo` 生成空源目录或误删既有目录内容。
+   - `_load_and_validate_session_file()` 扩展为递归校验 `messages`、`work_history` 与 `memory` 嵌套字段（严格排除 `bool` 冒充 `int`）；`deserialize_*` 提供安全默认值兜底，且 `ChatSession.load_from_store()` 先在局部变量完成全部反序列化后再一次性提交状态，确保损坏数据不会污染当前 `session_id` 或上下文。
+6. **目录重试幂等恢复、检查点会话隔离与超长用户消息保尾（T-01 ~ T-03）**：
+   - 目录恢复不再以“目录不存在”作为跳过条件，即使上次失败已创建根目录，重试仍会逐项写回快照文件与空子目录，并同步更新失败目录的 `after_states` 防止误报冲突或假成功。
+   - `DynamicCoordinator.reset_context()` 同步清理检查点与文件读快照，使 `/resume` 成功与 `/clear` 自然隔离旧会话回滚记录。
+   - `/compact` 与本地摘要统一对超长用户消息执行头尾保留并加边界标识，避免关键指令位于末尾时被前向切片丢弃。
+
+---
+
+## 21. 安全边界、原子写入与可观测性全面加固
+
+围绕新一轮全量审计指出的 9 项高优先级与 6 项中优先级风险，落地以下核心架构约束：
+
+1. **网络请求双防线（`fetch_url`）**：
+   - 关闭 `trust_env` 并请求 `Accept-Encoding: identity`，以 `aiter_raw()` 结合 `zlib.decompressobj` 施加原始线字节与解压后字节双重 2 MiB 硬上限，规避 `httpx 0.29.0` 自动解压放大；将连接直连已校验的公网 IP（附 `Host` 与 HTTPS `sni_hostname`）且相对重定向基于原始域名 URL 解析，消除 DNS 重绑定窗口。
+2. **命令门禁保守化与敏感文件提示**：
+   - 剥离 `sudo`/`env`/`timeout` 等包装器与 `git` 全局选项后再做高危判定，包装器或带全局选项的多子命令工具一律退回精确命令授权（杜绝 `git -C repo status` 放行 `git *`）。
+   - `read_file` 对 `.env`、私钥与凭据类文件升为 `standard` 确认级别，防止无感泄露至外部模型。
+3. **并发写保护与精准补救判定**：
+   - `is_within_target_files()` 消解 `..` 穿越，并发批次对相对/绝对路径统一 `resolve()` 校验并拦截非只读 `run_command`；未声明 `target_files` 的模块强制独占串行批次。
+   - 失败工具后的空/纯空白回复不再视作静默完成；Parallel 整合阶段必须真实落盘失败模块声明的全部 `target_files` 才能解除失败状态，杜绝无关写入掩盖失败。
+4. **原子写入、目录状态摘要与无损大目录回滚**：
+   - `write_file`/`edit_file` 先完成 UTF-8 编码再写同目录 `.tmp` 并 `os.replace()`；`/undo` 为目录计算递归内容摘要以检测外部改动，超限大目录移动回滚改为无损反向移回，`create_directory` 纳入检查点管理。
+5. **CLI、进程与平台细节**：
+   - JSON CLI 将启动/配置/初始化异常全部收敛为单条纯净 JSON 与非零码；`run_command` 采用流式头尾字节限额读取并在 Windows 引入 Job Object 防止 `start /b` 孤儿进程存活；`session_store` 仅在 Windows 忽略路径大小写，POSIX 施加 `0o700`/`0o600` 私有权限；`pyproject.toml` 提升 `pyyaml>=6.0.5`。
+
+---
+
+## 22. 1.0.0 无人值守自动化、大文件无损回滚与边界收口
+
+围绕发布前对撤销数据安全与 CI 无人值守可靠性的核验，落地以下约束：
+
+1. **大单文件与链式 `move_file` 无损反向移回**：
+   - 将 `move_pairs` 从大目录扩展到所有 `move_file`（含大于 2 MiB 单文件及同轮链式移动），回滚优先逆序 `shutil.move`；若源路径被重建或后续链式步骤失败，保留目标文件与检查点，绝不先删目标导致唯一副本丢失。
+   - `_capture_disk_state()` 对大于 2 MiB 的单文件改用 `stat`（`size:mtime_ns`）记录外部修改指纹，无需读取全文即可阻断误覆盖。
+2. **非交互模式默认拒绝未授权工具**：
+   - `ToolRegistry` 显式区分 `interactive`，非交互模式（文本与 JSON）仅自动放行本地只读工具，未获授权的常规/高危工具直接返回拒绝提示（引导使用 `-y/--yes`），彻底消除隐藏确认框阻塞 stdin 或回车误批准的风险。
+3. **JSON CLI 参数错误结构化、UTF-8 输出与 `--version`**：
+   - 在 `--output-format json` 下接管 `ArgumentParser.error()`，使 `--max-turns bad` 与 `--max-turns -1` 一样稳定返回退出码 `2` 与单行 JSON；直接向 `sys.stdout.buffer` 写入 UTF-8 字节解决 Windows GBK 控制台中文/emoji 异常；补齐标准 `--version` / `-V`。
+4. **`edit_file` 严格参数校验与 Parallel 轮数契约对齐**：
+   - 拒绝缺 `new_content`、非字符串内容或非布尔 `replace_all`（如 `"false"`），避免模型参数畸形时误删或批量误改；`ParallelCollaborator` 接收并执行 `max_turns` 与 `interactive`，确保直接 Parallel 与 Auto 分流 Parallel 均遵守 `--max-turns`。
+5. **跨目录 `/resume --all` 会话副本分叉**：
+   - 跨目录恢复不再沿用原项目 `session_id`，而是在当前工作目录创建副本，防止下一次保存静默改写原会话的 `working_dir` 归属。

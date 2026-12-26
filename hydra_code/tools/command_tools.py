@@ -3,11 +3,12 @@
 """
 
 import asyncio
+import ctypes
 import locale
 import os
 import signal
 import sys
-from typing import Any
+from typing import Any, Optional
 
 from ..clients.base import ToolDefinition
 from .base import Tool, ToolResult
@@ -17,6 +18,9 @@ DEFAULT_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_CHARS = 7900
 HEAD_OUTPUT_CHARS = 2400
 TAIL_OUTPUT_CHARS = 5300
+MAX_STREAM_HEAD_BYTES = 32 * 1024
+MAX_STREAM_TAIL_BYTES = 32 * 1024
+_STREAM_READ_CHUNK_BYTES = 8192
 
 
 def _decode_output(data: bytes) -> str:
@@ -51,9 +55,150 @@ def _truncate_head_tail(
     return output[:head_chars] + marker + output[-tail_chars:]
 
 
+class _WindowsJobObject:
+    """在 Windows 上通过 Job Object 绑定整棵进程树，确保父 shell 先退出后也能清理后代进程。"""
+
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _PROCESS_SET_QUOTA = 0x0100
+    _PROCESS_TERMINATE = 0x0001
+
+    def __init__(self):
+        self._handle: Optional[int] = None
+        if sys.platform != "win32":
+            return
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.SetInformationJobObject.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+            ]
+            k32.SetInformationJobObject.restype = ctypes.c_int
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            k32.AssignProcessToJobObject.restype = ctypes.c_int
+            k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.TerminateJobObject.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+
+            handle = k32.CreateJobObjectW(None, None)
+            if not handle:
+                return
+
+            class _BasicLimit(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [("ReadOperationCount", ctypes.c_uint64)] * 6
+
+            class _ExtendedLimit(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimit),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _ExtendedLimit()
+            info.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(
+                handle,
+                self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            ):
+                k32.CloseHandle(handle)
+                return
+            self._handle = handle
+        except Exception:
+            self._handle = None
+
+    def assign(self, pid: int) -> bool:
+        if not self._handle:
+            return False
+        k32 = ctypes.windll.kernel32
+        proc_handle = k32.OpenProcess(
+            self._PROCESS_SET_QUOTA | self._PROCESS_TERMINATE, False, int(pid)
+        )
+        if not proc_handle:
+            return False
+        try:
+            return bool(k32.AssignProcessToJobObject(self._handle, proc_handle))
+        finally:
+            k32.CloseHandle(proc_handle)
+
+    def terminate(self) -> None:
+        if not self._handle:
+            return
+        try:
+            ctypes.windll.kernel32.TerminateJobObject(self._handle, 1)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if self._handle:
+            handle = self._handle
+            self._handle = None
+            try:
+                ctypes.windll.kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+
+
+async def _read_stream_bounded(
+    stream: Optional[asyncio.StreamReader],
+    head_bytes: int = MAX_STREAM_HEAD_BYTES,
+    tail_bytes: int = MAX_STREAM_TAIL_BYTES,
+) -> tuple[bytes, int]:
+    """流式读取子进程输出并仅保留头尾固定字节窗口，防止大输出耗尽内存。"""
+    if stream is None:
+        return b"", 0
+    head = bytearray()
+    tail = bytearray()
+    dropped = 0
+    while True:
+        chunk = await stream.read(_STREAM_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        if len(head) < head_bytes:
+            take = min(head_bytes - len(head), len(chunk))
+            head.extend(chunk[:take])
+            chunk = chunk[take:]
+        if not chunk:
+            continue
+        if len(chunk) >= tail_bytes:
+            dropped += len(tail) + (len(chunk) - tail_bytes)
+            tail[:] = chunk[-tail_bytes:]
+        else:
+            overflow = len(tail) + len(chunk) - tail_bytes
+            if overflow > 0:
+                del tail[:overflow]
+                dropped += overflow
+            tail.extend(chunk)
+    if dropped > 0:
+        marker = f"\n... [输出流过长，已丢弃中间 {dropped} 字节] ...\n".encode("utf-8")
+        return bytes(head) + marker + bytes(tail), dropped
+    return bytes(head) + bytes(tail), 0
+
+
 async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
     """超时后强制清理整个子进程树，防止 Windows cmd 或 POSIX shell 残留孤儿进程。"""
-    if process.returncode is not None:
+    if sys.platform != "win32" and process.returncode is not None:
         return
     try:
         if sys.platform == "win32":
@@ -69,15 +214,17 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
         else:
             os.killpg(process.pid, signal.SIGKILL)
     except Exception:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
 
-    try:
-        await asyncio.wait_for(process.wait(), timeout=5)
-    except (asyncio.TimeoutError, ProcessLookupError):
-        pass
+    if process.returncode is None:
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except (asyncio.TimeoutError, ProcessLookupError):
+            pass
 
 
 class RunCommandTool(Tool):
@@ -117,15 +264,31 @@ class RunCommandTool(Tool):
             kwargs["start_new_session"] = True
 
         process = await asyncio.create_subprocess_shell(command, **kwargs)
+        job = _WindowsJobObject() if sys.platform == "win32" else None
+        if job is not None:
+            job.assign(process.pid)
 
         try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=timeout,
-            )
+            if isinstance(process.stdout, asyncio.StreamReader) or isinstance(process.stderr, asyncio.StreamReader):
+                stdout_task = _read_stream_bounded(process.stdout)
+                stderr_task = _read_stream_bounded(process.stderr)
+                (stdout, _), (stderr, _), _ = await asyncio.wait_for(
+                    asyncio.gather(stdout_task, stderr_task, process.wait()),
+                    timeout=timeout,
+                )
+            else:
+                stdout, stderr = await asyncio.wait_for(
+                    process.communicate(),
+                    timeout=timeout,
+                )
         except asyncio.TimeoutError:
+            if job is not None:
+                job.terminate()
             await _kill_process_tree(process)
             return -1, f"Command timed out after {timeout} seconds"
+        finally:
+            if job is not None:
+                job.close()
 
         output = ""
         if stdout:

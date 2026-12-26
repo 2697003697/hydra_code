@@ -141,11 +141,18 @@ def _select_recent_messages(
 
 
 class DynamicCoordinator:
-    def __init__(self, config: Config, working_dir: str, work_history: Optional[WorkHistory] = None):
+    def __init__(
+        self,
+        config: Config,
+        working_dir: str,
+        work_history: Optional[WorkHistory] = None,
+        *,
+        interactive: bool = True,
+    ):
         self.config = config
         self.working_dir = working_dir
         self.agents: dict[ModelRole, ModelAgent] = {}
-        self.tool_registry = ToolRegistry(auto_approve=config.auto_approve)
+        self.tool_registry = ToolRegistry(auto_approve=config.auto_approve, interactive=interactive)
         for tool in get_default_tools():
             self.tool_registry.register(tool)
         self._setup_agents()
@@ -163,6 +170,9 @@ class DynamicCoordinator:
         self._last_delegate: Optional[Any] = None
         self._own_error: Optional[str] = None
         self._call_error: Optional[str] = None
+        # 切换/恢复/清空会话时隔离旧检查点与读快照，避免跨会话误回滚
+        self.tool_registry.checkpoints.clear()
+        self.tool_registry._read_snapshots.clear()
 
     @property
     def last_error(self) -> Optional[str]:
@@ -329,6 +339,8 @@ class DynamicCoordinator:
                 temperature=self.config.temperature,
                 work_history=self.work_history,
                 memory=memory,
+                max_turns=raw_max_turns,
+                interactive=eff_interactive,
             )
             self._last_delegate = collaborator
             result = await collaborator.execute(user_request, shared_context)
@@ -351,6 +363,8 @@ class DynamicCoordinator:
                 temperature=self.config.temperature,
                 work_history=self.work_history,
                 memory=memory,
+                max_turns=raw_max_turns,
+                interactive=eff_interactive,
             )
             self._last_delegate = collaborator
             result = await collaborator.execute(user_request, shared_context)
@@ -473,7 +487,7 @@ class DynamicCoordinator:
         pending_nudge: Optional[str] = None
         wrapping_up = False
         step = 0
-        had_tool_calls = False
+        had_successful_tool = False
         last_reply_text = ""
         mutating_tools = frozenset({
             "write_file", "edit_file", "delete_file", "move_file", "copy_file", "create_directory",
@@ -492,8 +506,8 @@ class DynamicCoordinator:
             if self._call_error:
                 self._own_error = f"模型 {agent.role.value} 调用出错：{self._call_error}"
                 return response.content or self._own_error
-            if not (response.content or response.tool_calls):
-                if had_tool_calls or last_reply_text:
+            if not (response.tool_calls or (response.content or "").strip()):
+                if had_successful_tool or last_reply_text:
                     return last_reply_text or "已完成工具执行。"
                 self._own_error = "模型返回了空响应，请重试。"
                 return self._own_error
@@ -507,7 +521,6 @@ class DynamicCoordinator:
                     self.last_result_displayed = True
                 return final
 
-            had_tool_calls = True
             any_succeeded = False
             any_mutated = False
             for tool_call in response.tool_calls:
@@ -516,20 +529,41 @@ class DynamicCoordinator:
                 )
                 if result.success:
                     any_succeeded = True
+                    had_successful_tool = True
                     if tool_call.name in mutating_tools:
                         any_mutated = True
                     args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
-                    path = args.get("file_path") or args.get("path", "")
+                    path = args.get("file_path") or args.get("path") or args.get("destination", "")
+                    meta = result.metadata if isinstance(result.metadata, dict) else {}
+                    is_created = bool(meta.get("created", True))
+                    actual_target = str(meta.get("target_path") or path)
                     if tool_call.name == "write_file":
-                        if self.work_history:
-                            self.work_history.add_file_created(path)
-                        if memory is not None and hasattr(memory, "files_created") and path and path not in memory.files_created:
-                            memory.files_created.append(path)
+                        if is_created:
+                            if self.work_history:
+                                self.work_history.add_file_created(path)
+                            if memory is not None and hasattr(memory, "files_created") and path and path not in memory.files_created:
+                                memory.files_created.append(path)
+                        else:
+                            if self.work_history:
+                                self.work_history.add_file_modified(path)
+                            if memory is not None and hasattr(memory, "files_modified") and path and path not in memory.files_modified:
+                                memory.files_modified.append(path)
                     elif tool_call.name == "edit_file":
                         if self.work_history:
                             self.work_history.add_file_modified(path)
                         if memory is not None and hasattr(memory, "files_modified") and path and path not in memory.files_modified:
                             memory.files_modified.append(path)
+                    elif tool_call.name == "delete_file" and self.work_history:
+                        self.work_history.add_file_deleted(path)
+                    elif tool_call.name in ("move_file", "copy_file") and self.work_history:
+                        if is_created:
+                            self.work_history.add_file_created(actual_target)
+                        else:
+                            self.work_history.add_file_modified(actual_target)
+                        if tool_call.name == "move_file":
+                            src = str(args.get("source") or "")
+                            if src:
+                                self.work_history.add_file_deleted(src)
                     elif tool_call.name == "run_command" and self.work_history:
                         self.work_history.add_command(args.get("command", ""))
                 messages.append(result.to_message(tool_call.id))

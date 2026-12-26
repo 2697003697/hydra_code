@@ -399,6 +399,41 @@ class ErrorPropagationTests(IsolatedAsyncioTestCase):
         self.assertTrue(payload["ok"])
         self.assertIsNone(payload["error"])
 
+        # 双模块部分成功写入、另一模块与修复均失败且整合返回空响应 -> 退出码 1、保留已建文件记录
+        two_plan = {
+            "modules": [
+                {"name": "p1", "role": "fast", "target_files": ["p1.py"]},
+                {"name": "p2", "role": "pro", "target_files": ["p2.py"]},
+            ],
+            "execution_order": [["p1", "p2"]],
+        }
+        fast_write_p1, _ = make_agent(
+            ModelRole.FAST,
+            reply(None, ToolCall("w1", "write_file", {"file_path": "p1.py", "content": "a = 1\n"})),
+            reply("p1 done"),
+        )
+        pro_fail_p2, _ = make_agent(ModelRole.PRO, RuntimeError("p2 boom"))
+        opus_partial_empty_int, _ = make_agent(
+            ModelRole.OPUS,
+            reply(json.dumps(two_plan)),
+            reply("diagnosis p2"),
+            reply(None),
+            reply(None),
+        )
+        code, payload, _ = await self.run_cli_json(
+            "parallel",
+            {
+                ModelRole.FAST: fast_write_p1,
+                ModelRole.PRO: pro_fail_p2,
+                ModelRole.OPUS: opus_partial_empty_int,
+            },
+            "build two",
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["error"])
+        self.assertTrue(any(p.endswith("p1.py") for p in payload["files_created"]))
+
     async def test_single_model_silent_completion_failures_and_no_stale_error(self):
         # 1. 工具成功执行后次轮空响应 -> 静默完成（成功）
         fast_silent, _ = make_agent(

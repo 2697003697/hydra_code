@@ -3,6 +3,7 @@
 """
 
 import json
+import posixpath
 import re
 import sys
 from typing import Optional, Sequence
@@ -33,6 +34,7 @@ def clip_head_tail(text: str, limit: int, *, head_ratio: float = 0.6) -> str:
 def _norm_target_path(path_str: str) -> str:
     p = path_str.strip().replace("\\", "/")
     p = re.sub(r"/+", "/", p)
+    p = posixpath.normpath(p)
     while p.startswith("./"):
         p = p[2:]
     p = p.rstrip("/")
@@ -44,12 +46,16 @@ def _norm_target_path(path_str: str) -> str:
 
 
 def is_within_target_files(rel_path: str, target_files: Sequence[str]) -> bool:
-    """校验待写路径是否位于声明的 `target_files` 范围内（不允许反向写父目录）。"""
+    """校验待写路径是否位于声明的 `target_files` 范围内（禁止 `..` 穿越与反向写父目录）。"""
     if not target_files:
         return True
     rel = _norm_target_path(rel_path)
+    if rel == ".." or rel.startswith("../"):
+        return False
     for raw_target in target_files:
         target = _norm_target_path(raw_target)
+        if target == ".." or target.startswith("../"):
+            continue
         if target == "." or rel == target or rel.startswith(target + "/"):
             return True
     return False

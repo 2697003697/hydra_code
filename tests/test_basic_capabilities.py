@@ -54,6 +54,10 @@ class _FakeStreamResponse:
         for chunk in self._chunks:
             yield chunk
 
+    async def aiter_raw(self):
+        for chunk in self._chunks:
+            yield chunk
+
 
 class _FakeAsyncClient:
     def __init__(self, responses):
@@ -67,8 +71,8 @@ class _FakeAsyncClient:
         return False
 
     @asynccontextmanager
-    async def stream(self, method, url, follow_redirects=False):
-        self.calls.append((method, url, follow_redirects))
+    async def stream(self, method, url, follow_redirects=False, headers=None, extensions=None):
+        self.calls.append((method, url, follow_redirects, headers, extensions))
         yield self._responses.pop(0)
 
 

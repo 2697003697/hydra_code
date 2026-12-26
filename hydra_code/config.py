@@ -4,6 +4,7 @@ Hydra Code 配置管理。
 """
 
 import math
+import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -238,20 +239,36 @@ def get_config_path() -> Path:
     return Path.home() / CONFIG_FILE_NAME
 
 
-def load_config() -> Config:
-    """从配置文件加载配置；文件不存在或解析失败时返回默认配置。"""
+def _apply_private_file_permissions(path: Path) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def load_config_with_error() -> tuple[Config, Optional[str]]:
+    """从配置文件加载配置并同时返回错误信息（不抛 traceback）。"""
     config_path = get_config_path()
     if not config_path.exists():
-        return Config()
+        return Config(), None
 
     try:
         with open(config_path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-    except yaml.YAMLError as e:
-        print(f"配置文件解析失败（{config_path}）：{e}，将使用默认配置。", file=sys.stderr)
-        return Config()
+    except (OSError, UnicodeError, yaml.YAMLError) as e:
+        return Config(), f"配置文件读取或解析失败（{config_path}）：{e}"
 
-    return parse_config(data)
+    return parse_config(data), None
+
+
+def load_config() -> Config:
+    """从配置文件加载配置；文件不存在或解析失败时返回默认配置。"""
+    config, err = load_config_with_error()
+    if err:
+        print(f"{err}，将使用默认配置。", file=sys.stderr)
+    return config
 
 
 def parse_config(data: dict) -> Config:
@@ -405,6 +422,7 @@ def save_config(config: Config) -> None:
 
     with open(config_path, "w", encoding="utf-8") as f:
         yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    _apply_private_file_permissions(config_path)
 
 
 def create_sample_config() -> None:
@@ -477,3 +495,4 @@ models:
 
     with open(config_path, "w", encoding="utf-8") as f:
         f.write(sample_config)
+    _apply_private_file_permissions(config_path)

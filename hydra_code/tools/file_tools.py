@@ -4,6 +4,7 @@
 
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,27 @@ from .base import Tool, ToolResult
 
 MAX_LINE_CHARS = 4000
 MAX_READ_OUTPUT_CHARS = 7800
+MAX_COLLECTED_FILE_MATCHES = 1000
+MAX_COUNTED_FILE_MATCHES = 5000
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """先在内存中编码再经同目录临时文件原子替换目标，防止写失败截断旧文件。"""
+    data = content.encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _glob_pattern_to_regex(pattern: str) -> re.Pattern[str]:
@@ -145,30 +167,47 @@ class ReadFileTool(Tool):
             budget_stopped = False
 
             with open(path, "r", encoding="utf-8", errors="replace") as f:
-                for i, line in enumerate(f):
+                i = 0
+                while True:
+                    chunk = f.readline(MAX_LINE_CHARS + 1)
+                    if not chunk:
+                        break
+                    ended = chunk.endswith("\n")
+                    raw_len = len(chunk.rstrip("\r\n"))
+                    if not ended and len(chunk) > MAX_LINE_CHARS:
+                        while True:
+                            extra = f.readline(65536)
+                            if not extra:
+                                break
+                            if extra.endswith("\n"):
+                                raw_len += len(extra.rstrip("\r\n"))
+                                ended = True
+                                break
+                            raw_len += len(extra)
                     total_lines = i + 1
-                    if i < start:
-                        continue
-                    if i >= end:
-                        total_lines += sum(1 for _ in f)
+                    if i >= start and i < end:
+                        if raw_len > MAX_LINE_CHARS:
+                            newline = "\n" if ended else ""
+                            display_line = (
+                                f"{chunk[:MAX_LINE_CHARS]}...[该行共 {raw_len} 字符，已截断]{newline}"
+                            )
+                        else:
+                            display_line = chunk
+
+                        formatted_line = f"{i + 1:6d}\t{display_line}"
+                        if selected_lines and used_chars + len(formatted_line) > MAX_READ_OUTPUT_CHARS:
+                            budget_stopped = True
+                            i += 1
+                            break
+
+                        selected_lines.append((i, formatted_line))
+                        used_chars += len(formatted_line)
+                    elif i >= end:
                         break
-
-                    display_line = line
-                    raw_len = len(line.rstrip("\r\n"))
-                    if raw_len > MAX_LINE_CHARS:
-                        newline = "\n" if line.endswith("\n") else ""
-                        display_line = (
-                            f"{line[:MAX_LINE_CHARS]}...[该行共 {raw_len} 字符，已截断]{newline}"
-                        )
-
-                    formatted_line = f"{i + 1:6d}\t{display_line}"
-                    if selected_lines and used_chars + len(formatted_line) > MAX_READ_OUTPUT_CHARS:
-                        budget_stopped = True
-                        total_lines += sum(1 for _ in f)
-                        break
-
-                    selected_lines.append((i, formatted_line))
-                    used_chars += len(formatted_line)
+                    i += 1
+                if i >= end or budget_stopped:
+                    for _ in f:
+                        total_lines += 1
 
             next_offset = start + len(selected_lines) + 1
             has_more = budget_stopped or (end < total_lines)
@@ -224,11 +263,10 @@ class WriteFileTool(Tool):
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         file_path = arguments.get("file_path", "")
-
         if not file_path:
             file_path = arguments.get("path", "")
 
-        if not file_path:
+        if not isinstance(file_path, str) or not file_path.strip():
             return ToolResult(
                 success=False,
                 output="",
@@ -262,14 +300,13 @@ class WriteFileTool(Tool):
             )
 
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
+            existed_before = path.exists()
+            _atomic_write_text(path, content)
 
             return ToolResult(
                 success=True,
                 output=f"Successfully wrote to file: {path}",
+                metadata={"created": not existed_before},
             )
         except PermissionError:
             return ToolResult(
@@ -314,28 +351,66 @@ class EditFileTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        file_path = arguments.get("file_path", "")
-        if not file_path:
-            file_path = arguments.get("path", "")
+        file_path = arguments.get("file_path")
+        if file_path is None or file_path == "":
+            file_path = arguments.get("path")
+        if not isinstance(file_path, str) or not file_path.strip():
+            return ToolResult(
+                success=False,
+                output="",
+                error="file_path must be a non-empty string.",
+            )
 
-        old_content = arguments.get("old_content", "")
-        replace_all = bool(arguments.get("replace_all", False))
-
-        if not old_content:
-            old_content = arguments.get("old_str", "")
-
-        new_content = arguments.get("new_content")
-        if new_content is None:
-            new_content = arguments.get("new_str")
-        if new_content is None:
-            new_content = ""
-
+        if "old_content" in arguments:
+            old_content = arguments["old_content"]
+        elif "old_str" in arguments:
+            old_content = arguments["old_str"]
+        else:
+            return ToolResult(
+                success=False,
+                output="",
+                error="Missing required parameter: old_content.",
+            )
+        if not isinstance(old_content, str):
+            return ToolResult(
+                success=False,
+                output="",
+                error="old_content must be a string.",
+            )
         if not old_content:
             return ToolResult(
                 success=False,
                 output="",
                 error="old_content is empty. Provide the exact content to find and replace.",
             )
+
+        if "new_content" in arguments:
+            new_content = arguments["new_content"]
+        elif "new_str" in arguments:
+            new_content = arguments["new_str"]
+        else:
+            return ToolResult(
+                success=False,
+                output="",
+                error='Missing required parameter: new_content. Pass an empty string "" explicitly to delete matched content.',
+            )
+        if not isinstance(new_content, str):
+            return ToolResult(
+                success=False,
+                output="",
+                error='new_content must be a string. Pass an empty string "" explicitly to delete matched content.',
+            )
+
+        if "replace_all" in arguments:
+            replace_all = arguments["replace_all"]
+            if not isinstance(replace_all, bool):
+                return ToolResult(
+                    success=False,
+                    output="",
+                    error="replace_all must be a boolean (true or false).",
+                )
+        else:
+            replace_all = False
 
         resolved = _resolve_safe_path(file_path, working_dir)
         if isinstance(resolved, str):
@@ -403,8 +478,7 @@ class EditFileTool(Tool):
                         error=f"Could not find the content to replace in {path}. Tried exact match and line-based whitespace-insensitive match.",
                     )
 
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(new_file_content)
+            _atomic_write_text(path, new_file_content)
 
             return ToolResult(
                 success=True,
@@ -512,6 +586,8 @@ class SearchFilesTool(Tool):
             matcher = GitIgnoreMatcher(base)
             regex = _glob_pattern_to_regex(pattern)
             all_matches: list[str] = []
+            total = 0
+            capped = False
 
             for root, dirs, files in os.walk(path):
                 root_path = Path(root)
@@ -535,14 +611,21 @@ class SearchFilesTool(Tool):
                         continue
                     rel_search = file_path.relative_to(path).as_posix()
                     if _match_glob(rel_search, regex):
-                        all_matches.append(str(file_path.relative_to(path)))
+                        total += 1
+                        if len(all_matches) < MAX_COLLECTED_FILE_MATCHES:
+                            all_matches.append(str(file_path.relative_to(path)))
+                        if total >= MAX_COUNTED_FILE_MATCHES:
+                            capped = True
+                            break
+                if capped:
+                    break
 
             all_matches.sort()
-            total = len(all_matches)
             matches = all_matches[:100]
             output = "\n".join(matches)
             if total > 100:
-                output += f"\n\n[... 共 {total} 个文件，仅显示前 100 个]"
+                suffix = "+" if capped else ""
+                output += f"\n\n[... 共 {total}{suffix} 个文件，仅显示前 100 个]"
 
             return ToolResult(success=True, output=output)
         except PermissionError:
@@ -700,11 +783,18 @@ class MoveFileTool(Tool):
 
         try:
             import shutil
+            actual_dst = (
+                dst_path / src_path.name
+                if dst_path.exists() and dst_path.is_dir() and dst_path != src_path
+                else dst_path
+            )
+            dst_existed = actual_dst.exists()
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src_path), str(dst_path))
             return ToolResult(
                 success=True,
                 output=f"Successfully moved {src_path} to {dst_path}",
+                metadata={"created": not dst_existed, "target_path": str(actual_dst)},
             )
         except PermissionError:
             return ToolResult(
@@ -762,6 +852,12 @@ class CopyFileTool(Tool):
         try:
             import shutil
             if src_path.is_file():
+                actual_dst = (
+                    dst_path / src_path.name
+                    if dst_path.exists() and dst_path.is_dir()
+                    else dst_path
+                )
+                dst_existed = actual_dst.exists()
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(str(src_path), str(dst_path))
             else:
@@ -776,11 +872,14 @@ class CopyFileTool(Tool):
                                 output="",
                                 error="Path traversal denied: source directory contains symlink outside working directory",
                             )
+                actual_dst = dst_path
+                dst_existed = actual_dst.exists()
                 shutil.copytree(str(src_path), str(dst_path))
             
             return ToolResult(
                 success=True,
                 output=f"Successfully copied {src_path} to {dst_path}",
+                metadata={"created": not dst_existed, "target_path": str(actual_dst)},
             )
         except PermissionError:
             return ToolResult(

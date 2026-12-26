@@ -2,6 +2,39 @@
 
 所有重要变更将在此文件中记录。
 
+## [1.0.0] - 2026-12-26
+
+### 撤销安全、无人值守 CLI、编辑校验与会话分叉
+
+- **大单文件与链式移动无损回滚（P0）**：`CheckpointManager` 对大于 2 MiB 的单文件改用 `stat`（`size:mtime_ns`）记录外部修改指纹，并将 `move_pairs` 扩展到所有 `move_file`（含单文件、目录及同轮链式移动 `a -> b -> c`）；普通 `/undo` 逆序无损移回而非先删目标再跳过源，源路径被重建或后续步骤失败时保留检查点与目标文件，绝不删除唯一副本。
+- **非交互模式默认拒绝未授权工具（P1）**：`ToolRegistry` 新增 `interactive` 参数并由 `ChatSession` / `DynamicCoordinator` 透传；非交互模式（文本与 JSON）仅自动放行本地只读工具，未授权常规/高危工具直接拒绝并返回 `-y/--yes` 引导提示，不再阻塞读 stdin 或在隐藏确认框下误批准。
+- **JSON CLI 参数错误结构化、UTF-8 稳定输出与 `--version`（P1）**：新增 `_HydraArgumentParser` 与 `_wants_json_output()`，将 `--output-format json` 下的 argparse 参数错误（如 `--max-turns bad`）统一输出为单行 JSON 与退出码 `2` 且保持 stderr 干净；新增 `_write_json_stdout()` 优先直写 UTF-8 字节修复 Windows GBK 流乱码与 emoji 编码异常；补齐 `--version` / `-V`。
+- **`edit_file` 与 `write_file` 严格参数校验（P1）**：`edit_file` 拒绝缺 `new_content`、非字符串 `old_content`/`new_content`/`file_path` 以及非布尔 `replace_all`（拦截 `"false"`、`1` 等），仅显式 `new_content=""` 表示删除；`write_file` 同步校验 `file_path` 为非空字符串。
+- **Parallel 遵守 `max_turns` 上限（P1）**：`ParallelCollaborator` 新增 `max_turns` 与 `interactive` 参数及 `_stage_max_iterations()`，直接 Parallel 与 Auto 分流 Parallel 的模块实现、修复、整合及只读求助循环均遵守 `--max-turns`。
+- **跨目录 `/resume --all` 创建会话副本（P2）**：`session_store` 新增 `is_same_working_dir()`；跨目录恢复时生成新 `session_id` 并明确提示已创建副本，原项目会话与 `working_dir` 保持不变。
+
+### 会话隔离、事务式撤销、压缩保尾与容错修复
+
+- **会话目录严格隔离（F-01）**：移除 `load_session()` 与 `/sessions` 的隐式跨工作目录回退，并拦截空 `working_dir` 记录泄漏到其他目录；新增显式 `/sessions [--all]` 与 `/resume [id] [--all]` 选项。
+- **`/undo` 恢复成功后才弹栈（F-02）**：重构 `CheckpointManager.undo()` 为逐轮先恢复、全部路径无 `OSError` 后才从历史栈移除；多文件部分失败时仅清理已完成路径并保留栈顶检查点，方便解除占用后直接重试。
+- **`/compact` 头尾窗口保留最新消息（F-03）**：超限压缩不再正序截断丢弃最新记录，改为保留头部初始目标（约 20%）+ 中间省略标记 + 尾部最新对话窗口（约 80%），确保最新指令、决策与待办完整进入摘要模型。
+- **损坏会话文件全面校验（F-04）**：抽离 `_load_and_validate_session_file()`，捕获 `UnicodeError` 并校验顶层及 `messages`/字符串字段类型，非 UTF-8 或畸形 JSON 统一归入损坏文件告警跳过，不阻断有效会话列表。
+- **保存失败可见告警**：`ChatSession.save_to_store()` 不再静默吞掉 `OSError`，改为记录 `last_save_error` 并在交互模式打印黄色提醒（非交互 JSON 输出保持纯净）；补齐 Parallel 部分成功写盘 + 整合失败的退出码回归测试。
+- **`move_file` 目录回滚修复（R-01）**：`CheckpointManager` 对 `move_file` 源目录同样执行 `_snapshot_directory()` 递归快照（支持空子目录记录与还原），并将移入已有目标目录的实际路径规范为 `dst/src.name`，避免 `/undo` 丢失目录内容或误删已有目标目录。
+- **嵌套会话结构校验与原子恢复（R-02）**：`_load_and_validate_session_file()` 递归校验 `messages`、`work_history`、`memory` 内部列表/字符串/整数（排除 `bool`）与 `tool_calls`/`usage` 结构；`deserialize_*` 兜底容错不抛异常；`ChatSession.load_from_store()` 改为先解析到局部变量全部成功后一次性更新 `self`，杜绝失败时部分污染会话状态。
+- **目录部分恢复重试修复（T-01）**：`CheckpointManager.undo()` 对已存在的目标目录仍逐项写回快照子文件与空子目录（不再因上次部分恢复已建出根目录而跳过内容）；部分失败保留检查点时同步刷新已创建目录的 `after_states`，保证普通与 `--force` 重试均能完整还原。
+- **会话切换隔离检查点（T-02）**：`DynamicCoordinator.reset_context()` 清空 `tool_registry.checkpoints` 与 `_read_snapshots`，确保 `/resume` 成功或 `/clear` 后不会沿用旧会话的文件回滚记录（`/resume` 失败时不触碰原检查点）。
+- **单条超长用户消息保尾（T-03）**：`/compact` 格式化单条用户消息时改为 3000 字内全文保留、超限按 40/60 头尾截取并标注 `[用户消息头部]` / `[用户消息尾部]`；同步收紧工具输出为头尾 600 字，并在超长单条兜底与本地规则摘要中统一使用 `clip_head_tail`。
+
+### 安全性、并发边界与可靠性全面加固
+
+- **`fetch_url` 防解压放大与 DNS 重绑定**：显式 `trust_env=False` 与 `Accept-Encoding: identity`，改用 `aiter_raw()` + `zlib.decompressobj` 双重 2 MiB 字节上限（拒收 `br`/`zstd` 等未限额编码）；连接直连已验证公网 IP 并携带 `Host` 与 `sni_hostname`，重定向相对路径基于原逻辑 URL 解析。
+- **命令风险门禁与敏感文件读取保护**：剥离 `sudo`/`env`/`timeout` 等包装器与 `git` 全局选项（如 `-C`/`-c`）后执行高危规则与结构化判定（覆盖 `git clean --force`、`find -delete/-exec rm`、`sudo rm -rf` 等）；包装器与带全局选项的 `git` 退回精确命令授权（杜绝 `git *`）；`read_file` 读取 `.env`/私钥/凭据类文件升为 `standard` 需确认（豁免 `.env.example` 等模板）。
+- **并发写范围与批次隔离**：`is_within_target_files()` 消解 `..` 并禁止越界；Leader/Parallel 并发写保护均对相对与绝对路径统一 `resolve()` 并拦截非只读 `run_command`；Parallel 未声明 `target_files` 的模块独占串行批次。
+- **原子文件写入与 `/undo` 缺口补齐**：`write_file`/`edit_file` 改用先编码再同目录临时文件原子替换，防止写失败截断旧文件；`copy_file` 复制文件至已有目录按 `dst/src.name` 快照；目录状态采样递归内容摘要以检测外部改动；超限大目录 `move_file` 回滚改为无损反向移回；`create_directory` 纳入检查点支持 `/undo`；`work_history` 区分新建与覆盖并补录 `files_deleted`/`copy`/`move`。
+- **失败工具后空回复与整合掩盖修复**：单模型、Auto、Leader Worker、Parallel 实现/修复/整合统一改用“存在成功工具执行”+ `.strip()` 非空正文判定静默完成；整合阶段仅在写入并落盘失败模块声明的全部 `target_files` 时才认定完成补救。
+- **JSON CLI 纯净性与中优加固**：`load_config_with_error()` 捕获编码/IO/YAML 异常；JSON 模式静默前置输出并将配置损坏、无模型、非法 `--max-turns` 与 `_create_session` 异常统一输出为单条纯净 JSON 与非零退出码；`run_command` 改流式头尾字节限额读取并接入 Windows Job Object 清理孤儿进程；`ReadFileTool` 单行与 `SearchFilesTool` 列表实施流式/计数限流；`session_store` 在 POSIX 保留路径大小写敏感并设置私有文件权限（`0o700`/`0o600`），`save_config` 设置 `0o600`；`pyproject.toml` 提升 `pyyaml>=6.0.5`。
+
 ## [0.9.2] - 2026-12-25
 
 ### 安全边界、回滚冲突保护与扫描可靠性加固
