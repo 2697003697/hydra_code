@@ -1,0 +1,1227 @@
+"""Hydra Code 本地可视化工作台 FastAPI 服务与四道安全护栏。"""
+
+import asyncio
+import copy
+import hmac
+import secrets
+import socket
+import threading
+import time
+import webbrowser
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .. import __version__, session_store, stats
+from ..chat import ChatSession
+from ..clients import Message, Role, create_client
+from ..config import (
+    SUPPORTED_PROVIDERS,
+    VALID_ROLES,
+    Config,
+    ModelProfile,
+    load_config_with_error,
+    get_config_path,
+    save_config,
+)
+from ..credentials import credential_store, is_valid_secret_ref, mask_secret
+from ..input_handler import _collect_workspace_files
+from ..orchestration import ModelRole
+from ..ui import use_ui
+from .ui_adapter import WebUIAdapter
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+SESSION_COOKIE_NAME = "hydra_web_session"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_MODEL_NAME_BAD_CHARS = ("/", "\\", "\x00")
+
+
+def validate_bind_host(host: str) -> str:
+    """严格限定仅监听本机回环地址，禁止暴露至局域网或公网。"""
+    normalized = (host or "").strip().lower()
+    if normalized not in LOOPBACK_HOSTS:
+        raise ValueError("hydra web 仅允许绑定本机回环地址（127.0.0.1 / localhost / ::1）。")
+    return normalized
+
+
+def _parse_host_header(raw: str) -> Optional[tuple[str, Optional[int]]]:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return None
+        host = text[1:end].lower()
+        rest = text[end + 1:]
+        if not rest:
+            return host, None
+        if not rest.startswith(":") or not rest[1:].isdigit():
+            return None
+        port = int(rest[1:])
+        return (host, port) if 1 <= port <= 65535 else None
+    if ":" in text:
+        host_part, port_part = text.rsplit(":", 1)
+        if not host_part or ":" in host_part or not port_part.isdigit():
+            return None
+        port = int(port_part)
+        return (host_part.lower(), port) if 1 <= port <= 65535 else None
+    return text.lower(), None
+
+
+def _parse_origin_like(raw: str) -> Optional[tuple[str, int]]:
+    text = (raw or "").strip()
+    if not text or text.lower() == "null":
+        return None
+    parsed = urlsplit(text)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return parsed.hostname.lower(), port
+
+
+def _check_host_and_origin(
+    headers: Any,
+    *,
+    method: str,
+    is_websocket: bool = False,
+) -> Optional[str]:
+    host_info = _parse_host_header(headers.get("host", ""))
+    if host_info is None or host_info[0] not in LOOPBACK_HOSTS:
+        return "非法的 Host 请求头，已拒绝访问。"
+
+    sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+        return "检测到跨站请求来源，已拒绝访问。"
+
+    if is_websocket or method.upper() not in _SAFE_METHODS:
+        host_name, host_port = host_info
+        origin_raw = headers.get("origin")
+        if origin_raw is not None:
+            origin_info = _parse_origin_like(origin_raw)
+            if origin_info is None or origin_info[0] not in LOOPBACK_HOSTS:
+                return "非法的 Origin 请求头，已拒绝访问。"
+            if host_port is not None:
+                if origin_info != (host_name, host_port):
+                    return "Origin 与目标 Host 不匹配，已拒绝访问。"
+            elif origin_info[0] != host_name:
+                return "Origin 与目标 Host 不匹配，已拒绝访问。"
+        else:
+            referer_raw = headers.get("referer")
+            if referer_raw is not None:
+                ref_info = _parse_origin_like(referer_raw)
+                if ref_info is None or ref_info[0] not in LOOPBACK_HOSTS:
+                    return "非法的 Referer 请求头，已拒绝访问。"
+                if host_port is not None and ref_info != (host_name, host_port):
+                    return "Referer 与目标 Host 不匹配，已拒绝访问。"
+                if host_port is None and ref_info[0] != host_name:
+                    return "Referer 与目标 Host 不匹配，已拒绝访问。"
+    return None
+
+
+def _redact_secret(text: str, secret: Optional[str]) -> str:
+    if not text or not secret:
+        return text
+    cleaned = secret.strip()
+    if len(cleaned) < 4:
+        return text
+    return text.replace(cleaned, mask_secret(cleaned))
+
+
+def _read_git_branch(working_dir: Path) -> str:
+    current = working_dir.resolve()
+    for candidate in (current, *current.parents):
+        dot_git = candidate / ".git"
+        if not dot_git.exists():
+            continue
+        git_dir = dot_git
+        if dot_git.is_file():
+            try:
+                content = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                return ""
+            if content.lower().startswith("gitdir:"):
+                raw_target = content.split(":", 1)[1].strip()
+                target = Path(raw_target)
+                git_dir = target if target.is_absolute() else (candidate / target)
+            else:
+                return ""
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return ""
+        try:
+            head = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            return ""
+        if head.startswith("ref: "):
+            ref = head[5:].strip()
+            return ref.removeprefix("refs/heads/")
+        return head[:7] if head else ""
+    return ""
+
+
+def _serialize_work_history(work_history: Any) -> dict[str, list[str]]:
+    return {
+        "files_created": list(getattr(work_history, "files_created", [])),
+        "files_modified": list(getattr(work_history, "files_modified", [])),
+        "files_deleted": list(getattr(work_history, "files_deleted", [])),
+        "commands_run": list(getattr(work_history, "commands_run", [])),
+    }
+
+
+def _placeholder_html() -> str:
+    return """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hydra Code 工作台</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 48px auto; max-width: 640px; padding: 0 20px; line-height: 1.6; color: #1f2937; }
+  code { background: #f3f4f6; padding: 2px 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+  <h1>Hydra Code 本地工作台后端已就绪</h1>
+  <p>静态前端资源尚未部署到 <code>hydra_code/web/static/index.html</code>，当前 API 与 WebSocket 服务可正常运行。</p>
+</body>
+</html>"""
+
+
+class WebAuthManager:
+    """管理一次性引导令牌与 HttpOnly 会话 Cookie。"""
+
+    def __init__(self, bootstrap_token: Optional[str] = None):
+        self._bootstrap_token: Optional[str] = bootstrap_token or secrets.token_urlsafe(32)
+        self._sessions: set[str] = set()
+
+    @property
+    def bootstrap_token(self) -> Optional[str]:
+        return self._bootstrap_token
+
+    def redeem_bootstrap_token(self, token: str) -> Optional[str]:
+        if not self._bootstrap_token or not token:
+            return None
+        if not hmac.compare_digest(self._bootstrap_token, token):
+            return None
+        self._bootstrap_token = None
+        session_id = secrets.token_urlsafe(32)
+        self._sessions.add(session_id)
+        return session_id
+
+    def is_valid_session(self, cookie_val: Optional[str]) -> bool:
+        if not cookie_val:
+            return False
+        for sid in self._sessions:
+            if hmac.compare_digest(sid, cookie_val):
+                return True
+        return False
+
+    def set_session_cookie(self, response: Response, session_id: str) -> None:
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=session_id,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+
+
+class ModelCreateRequest(BaseModel):
+    name: str
+    provider: str = "openai"
+    base_url: str
+    model_name: str
+    api_key: Optional[str] = None
+    api_key_ref: Optional[str] = None
+    max_tokens: Optional[int] = Field(default=None, gt=0)
+    description: Optional[str] = None
+    input_price_per_1m: Optional[float] = Field(default=None, ge=0.0)
+    output_price_per_1m: Optional[float] = Field(default=None, ge=0.0)
+    cached_price_per_1m: Optional[float] = Field(default=None, ge=0.0)
+    currency: str = "USD"
+    request_timeout: Optional[float] = Field(default=None, gt=0.0)
+    context_window: Optional[int] = Field(default=None, gt=0)
+    api_version: Optional[str] = None
+
+
+class ModelUpdateRequest(BaseModel):
+    provider: Optional[str] = None
+    base_url: Optional[str] = None
+    model_name: Optional[str] = None
+    api_key: Optional[str] = None
+    api_key_ref: Optional[str] = None
+    clear_api_key: bool = False
+    max_tokens: Optional[int] = Field(default=None, gt=0)
+    description: Optional[str] = None
+    input_price_per_1m: Optional[float] = Field(default=None, ge=0.0)
+    output_price_per_1m: Optional[float] = Field(default=None, ge=0.0)
+    cached_price_per_1m: Optional[float] = Field(default=None, ge=0.0)
+    currency: Optional[str] = None
+    request_timeout: Optional[float] = Field(default=None, gt=0.0)
+    context_window: Optional[int] = Field(default=None, gt=0)
+    api_version: Optional[str] = None
+
+
+class RolesUpdateRequest(BaseModel):
+    roles: dict[str, Optional[str]]
+
+
+class SettingsUpdateRequest(BaseModel):
+    default_work_mode: Optional[str] = None
+    single_model_mode: Optional[bool] = None
+    max_tokens: Optional[int] = Field(default=None, gt=0)
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    auto_approve: Optional[bool] = None
+    max_turns: Optional[int] = Field(default=None, ge=0)
+    request_timeout: Optional[float] = Field(default=None, gt=0.0)
+    auto_compact: Optional[bool] = None
+
+
+class WorkspaceUpdateRequest(BaseModel):
+    working_dir: str
+
+
+class ModeUpdateRequest(BaseModel):
+    mode: Optional[str] = None
+    leader_role: Optional[str] = None
+    plan_mode: Optional[bool] = None
+    auto_approve: Optional[bool] = None
+
+
+class ResumeRequest(BaseModel):
+    include_all: bool = False
+
+
+class UndoRequest(BaseModel):
+    steps: int = Field(default=1, gt=0)
+    force: bool = False
+
+
+class CompactRequest(BaseModel):
+    focus: str = ""
+
+
+class WorkbenchState:
+    """持有本地工作台共享的配置、会话实例、认证与运行任务锁。"""
+
+    def __init__(
+        self,
+        config: Config,
+        working_dir: Path,
+        *,
+        auto_approve: Optional[bool] = None,
+        bootstrap_token: Optional[str] = None,
+    ):
+        self.config = config
+        self.working_dir = working_dir.resolve()
+        self.auto_approve_override = auto_approve
+        self.auth = WebAuthManager(bootstrap_token=bootstrap_token)
+        self.turn_lock = asyncio.Lock()
+        self.active_adapter: Optional[WebUIAdapter] = None
+        self.active_task: Optional[asyncio.Task[Any]] = None
+        self.session = self._build_session()
+
+    def _build_session(self) -> ChatSession:
+        session = ChatSession(
+            config=self.config,
+            working_dir=str(self.working_dir),
+            interactive=True,
+        )
+        if self.auto_approve_override is not None:
+            session.auto_approve = bool(self.auto_approve_override)
+        return session
+
+    def is_running(self) -> bool:
+        return self.active_task is not None and not self.active_task.done()
+
+    def reload_config_and_agents(self) -> None:
+        self.session.config = self.config
+        self.session.coordinator.config = self.config
+        self.session.coordinator.reload_agents()
+        stats.configure_pricing(self.config.get_all_role_pricing())
+
+    def _serialize_model(self, model: ModelProfile) -> dict[str, Any]:
+        return {
+            "name": model.name,
+            "provider": model.provider,
+            "base_url": model.base_url or "",
+            "model_name": model.model_name or "",
+            "max_tokens": model.max_tokens,
+            "description": model.description or "",
+            "input_price_per_1m": model.input_price_per_1m,
+            "output_price_per_1m": model.output_price_per_1m,
+            "cached_price_per_1m": model.cached_price_per_1m,
+            "currency": model.currency or "USD",
+            "request_timeout": model.request_timeout,
+            "context_window": model.context_window,
+            "api_version": model.api_version or "",
+            "secret": self.config.get_model_secret_info(model.name),
+        }
+
+    def serialize_config(self) -> dict[str, Any]:
+        roles_payload: dict[str, dict[str, Any]] = {}
+        for role in VALID_ROLES:
+            cfg = self.config.role_configs[role]
+            _, base_url, model_name, provider, max_tokens = self.config.get_role_config(role)
+            roles_payload[role] = {
+                "role": role,
+                "use_model": cfg.use_model or "",
+                "configured": self.config.has_role_configured(role),
+                "provider": provider or cfg.provider,
+                "base_url": base_url or "",
+                "model_name": model_name or "",
+                "max_tokens": max_tokens,
+                "request_timeout": self.config.get_role_timeout(role),
+                "context_window": self.config.get_role_context_window(role),
+                "secret": self.config.get_role_secret_info(role),
+            }
+        return {
+            "config_path": str(get_config_path()),
+            "credential_backend": credential_store.get_backend_info(),
+            "supported_providers": list(SUPPORTED_PROVIDERS),
+            "valid_roles": list(VALID_ROLES),
+            "models": [self._serialize_model(m) for m in self.config.models.values()],
+            "roles": roles_payload,
+            "settings": {
+                "default_work_mode": self.config.default_work_mode,
+                "single_model_mode": self.config.single_model_mode,
+                "max_tokens": self.config.max_tokens,
+                "temperature": self.config.temperature,
+                "auto_approve": self.config.auto_approve,
+                "max_turns": self.config.max_turns,
+                "request_timeout": self.config.request_timeout,
+                "auto_compact": self.config.auto_compact,
+            },
+        }
+
+    def get_session_snapshot(self) -> dict[str, Any]:
+        non_sys = [m for m in self.session.messages if m.role != Role.SYSTEM]
+        return {
+            "session_id": self.session.session_id,
+            "working_dir": str(self.working_dir),
+            "git_branch": _read_git_branch(self.working_dir),
+            "instruction_files": list(self.session.loaded_instruction_files),
+            "mode": self.session.mode,
+            "mode_label": self.session.mode_label,
+            "leader_role": self.session.leader_role.value,
+            "plan_mode": self.session.plan_mode,
+            "auto_approve": self.session.auto_approve,
+            "available_roles": list(self.session.available_roles),
+            "checkpoint_count": self.session.coordinator.tool_registry.checkpoints.checkpoint_count,
+            "running": self.is_running(),
+            "last_error": self.session.last_error,
+            "messages": [session_store.serialize_message(m) for m in non_sys],
+            "stats": stats.get_session_stats().to_dict(),
+            "turn_stats": stats.get_stats().to_dict(),
+            "memory": self.session.memory.get_stats(),
+            "work_history": _serialize_work_history(self.session.work_history),
+        }
+
+    def is_secret_ref_shared(self, ref: Optional[str], *, exclude_model: Optional[str] = None) -> bool:
+        if not ref:
+            return False
+        target = ref.strip()
+        for name, model in self.config.models.items():
+            if name == exclude_model:
+                continue
+            if (model.api_key_ref or "").strip() == target:
+                return True
+        for role_cfg in self.config.role_configs.values():
+            if not role_cfg.use_model and (role_cfg.api_key_ref or "").strip() == target:
+                return True
+        return False
+
+    async def switch_workspace(self, new_dir: str) -> None:
+        raw = (new_dir or "").strip()
+        if not raw:
+            raise ValueError("工作目录路径不能为空。")
+        candidate = Path(raw).expanduser().resolve()
+        if not candidate.exists() or not candidate.is_dir():
+            raise ValueError(f"目录不存在或不可访问：{candidate}")
+        old_session = self.session
+        self.working_dir = candidate
+        stats.reset_session_stats()
+        self.session = self._build_session()
+        await old_session.aclose()
+
+    def apply_mode(
+        self,
+        *,
+        mode: Optional[str] = None,
+        leader_role: Optional[str] = None,
+        plan_mode: Optional[bool] = None,
+        auto_approve: Optional[bool] = None,
+    ) -> None:
+        if mode is not None:
+            normalized = mode.strip().lower()
+            allowed_modes = (*VALID_ROLES, "auto", "leader", "parallel")
+            if normalized not in allowed_modes:
+                raise ValueError(f"不支持的模式：{mode}")
+            self.session.set_mode(normalized, leader_role=leader_role)
+        elif leader_role is not None:
+            try:
+                self.session.leader_role = ModelRole(leader_role.strip().lower())
+            except ValueError:
+                raise ValueError(f"无效的 Leader 角色：{leader_role}")
+        if plan_mode is not None:
+            self.session.plan_mode = bool(plan_mode)
+        if auto_approve is not None:
+            self.session.auto_approve = bool(auto_approve)
+
+    async def aclose(self) -> None:
+        if self.active_adapter is not None:
+            self.active_adapter.close()
+        task = self.active_task
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        await self.session.aclose()
+
+
+def _require_auth(state: WorkbenchState, request: Request) -> None:
+    cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+    if not state.auth.is_valid_session(cookie_val):
+        raise HTTPException(status_code=401, detail="未登录或会话已失效，请通过启动链接重新打开工作台。")
+
+
+def _ensure_idle(state: WorkbenchState) -> None:
+    if state.is_running():
+        raise HTTPException(status_code=409, detail="当前有任务正在执行，请等待完成或先取消后再操作。")
+
+
+def _normalize_optional_str(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _format_storage_error(exc: OSError) -> str:
+    if isinstance(exc, PermissionError):
+        return (
+            f"写入配置文件或凭据文件被拒绝：{exc}。"
+            "请检查安全软件/受控文件夹访问或当前终端写入权限，"
+            "或设置环境变量 HYDRA_HOME 指向可写目录（如 %LOCALAPPDATA%\\hydra-code）后重试。"
+        )
+    return f"写入配置文件或凭据文件失败：{exc}"
+
+
+def create_app(
+    config: Optional[Config] = None,
+    working_dir: Optional[Path | str] = None,
+    *,
+    auto_approve: Optional[bool] = None,
+    bootstrap_token: Optional[str] = None,
+) -> FastAPI:
+    """构建并返回 Hydra Code 本地工作台 FastAPI 应用。"""
+    if config is None:
+        loaded, _ = load_config_with_error()
+        config = loaded
+    resolved_dir = Path(working_dir).resolve() if working_dir else Path.cwd().resolve()
+    state = WorkbenchState(
+        config=config,
+        working_dir=resolved_dir,
+        auto_approve=auto_approve,
+        bootstrap_token=bootstrap_token,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await state.aclose()
+
+    app = FastAPI(title="Hydra Code Workbench", version=__version__, lifespan=lifespan)
+    app.state.workbench = state
+
+    @app.middleware("http")
+    async def _security_middleware(request: Request, call_next):
+        error = _check_host_and_origin(request.headers, method=request.method, is_websocket=False)
+        if error:
+            return JSONResponse(status_code=403, content={"detail": error})
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
+
+    @app.get("/api/health")
+    async def api_health():
+        return {"status": "ok", "version": __version__}
+
+    @app.get("/", response_model=None)
+    async def index(token: Optional[str] = Query(default=None)):
+        if token is not None:
+            session_id = state.auth.redeem_bootstrap_token(token)
+            if session_id is None:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "引导令牌无效或已被使用。"},
+                )
+            redirect = RedirectResponse(url="/", status_code=303)
+            state.auth.set_session_cookie(redirect, session_id)
+            return redirect
+        index_file = STATIC_DIR / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file, headers={"Cache-Control": "no-store"})
+        return HTMLResponse(_placeholder_html(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/auth/bootstrap")
+    async def api_auth_bootstrap(response: Response, token: str = Query(default="")):
+        session_id = state.auth.redeem_bootstrap_token(token)
+        if session_id is None:
+            raise HTTPException(status_code=403, detail="引导令牌无效或已被使用。")
+        state.auth.set_session_cookie(response, session_id)
+        return {"ok": True}
+
+    @app.get("/api/config")
+    async def api_get_config(request: Request):
+        _require_auth(state, request)
+        return state.serialize_config()
+
+    @app.post("/api/models")
+    async def api_create_model(request: Request, body: ModelCreateRequest):
+        _require_auth(state, request)
+        name = body.name.strip()
+        if not name or any(ch in name for ch in _MODEL_NAME_BAD_CHARS):
+            raise HTTPException(status_code=400, detail="模型名称无效。")
+        if name in state.config.models:
+            raise HTTPException(status_code=409, detail=f"模型 '{name}' 已存在。")
+        provider = body.provider.strip().lower()
+        if provider not in SUPPORTED_PROVIDERS:
+            raise HTTPException(status_code=400, detail=f"不支持的 provider：{body.provider}")
+        base_url = body.base_url.strip()
+        model_name = body.model_name.strip()
+        if not base_url or not model_name:
+            raise HTTPException(status_code=400, detail="base_url 与 model_name 不能为空。")
+
+        api_key_ref: Optional[str] = None
+        created_secret_ref: Optional[str] = None
+        raw_key = (body.api_key or "").strip()
+        raw_ref = (body.api_key_ref or "").strip()
+        if raw_key:
+            try:
+                api_key_ref = credential_store.set_secret(name, raw_key)
+                created_secret_ref = api_key_ref
+            except OSError as exc:
+                raise HTTPException(status_code=400, detail=_format_storage_error(exc))
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        elif raw_ref:
+            if not is_valid_secret_ref(raw_ref):
+                raise HTTPException(status_code=400, detail="api_key_ref 格式非法，仅支持 dpapi:/keyring:/env: 引用。")
+            api_key_ref = raw_ref
+
+        profile = ModelProfile(
+            name=name,
+            provider=provider,
+            api_key_ref=api_key_ref,
+            base_url=base_url,
+            model_name=model_name,
+            max_tokens=body.max_tokens,
+            description=_normalize_optional_str(body.description),
+            input_price_per_1m=body.input_price_per_1m,
+            output_price_per_1m=body.output_price_per_1m,
+            cached_price_per_1m=body.cached_price_per_1m,
+            currency=(body.currency or "USD").strip() or "USD",
+            request_timeout=body.request_timeout,
+            context_window=body.context_window,
+            api_version=_normalize_optional_str(body.api_version),
+        )
+        state.config.models[name] = profile
+        try:
+            save_config(state.config)
+        except OSError as exc:
+            state.config.models.pop(name, None)
+            if created_secret_ref and not state.is_secret_ref_shared(created_secret_ref):
+                with suppress(OSError):
+                    credential_store.delete_secret(created_secret_ref)
+            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
+        state.reload_config_and_agents()
+        return {
+            "ok": True,
+            "model": state._serialize_model(profile),
+            "config": state.serialize_config(),
+        }
+
+    @app.put("/api/models/{name}")
+    async def api_update_model(request: Request, name: str, body: ModelUpdateRequest):
+        _require_auth(state, request)
+        profile = state.config.models.get(name)
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"未找到模型 '{name}'。")
+
+        fields_set = body.model_fields_set
+        if "provider" in fields_set and body.provider is not None:
+            provider = body.provider.strip().lower()
+            if provider not in SUPPORTED_PROVIDERS:
+                raise HTTPException(status_code=400, detail=f"不支持的 provider：{body.provider}")
+            profile.provider = provider
+        if "base_url" in fields_set and body.base_url is not None:
+            val = body.base_url.strip()
+            if not val:
+                raise HTTPException(status_code=400, detail="base_url 不能为空。")
+            profile.base_url = val
+        if "model_name" in fields_set and body.model_name is not None:
+            val = body.model_name.strip()
+            if not val:
+                raise HTTPException(status_code=400, detail="model_name 不能为空。")
+            profile.model_name = val
+        if "max_tokens" in fields_set:
+            profile.max_tokens = body.max_tokens
+        if "description" in fields_set:
+            profile.description = _normalize_optional_str(body.description)
+        if "input_price_per_1m" in fields_set:
+            profile.input_price_per_1m = body.input_price_per_1m
+        if "output_price_per_1m" in fields_set:
+            profile.output_price_per_1m = body.output_price_per_1m
+        if "cached_price_per_1m" in fields_set:
+            profile.cached_price_per_1m = body.cached_price_per_1m
+        if "currency" in fields_set and body.currency is not None:
+            profile.currency = body.currency.strip() or "USD"
+        if "request_timeout" in fields_set:
+            profile.request_timeout = body.request_timeout
+        if "context_window" in fields_set:
+            profile.context_window = body.context_window
+        if "api_version" in fields_set:
+            profile.api_version = _normalize_optional_str(body.api_version)
+
+        backup = copy.deepcopy(profile)
+        old_ref = profile.api_key_ref
+        delete_old_ref: Optional[str] = None
+        if body.clear_api_key:
+            profile.api_key_ref = None
+            if old_ref and not state.is_secret_ref_shared(old_ref, exclude_model=name):
+                delete_old_ref = old_ref
+        elif body.api_key and body.api_key.strip():
+            try:
+                new_ref = credential_store.set_secret(name, body.api_key.strip())
+            except OSError as exc:
+                raise HTTPException(status_code=400, detail=_format_storage_error(exc))
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            profile.api_key_ref = new_ref
+            if old_ref and old_ref != new_ref and not state.is_secret_ref_shared(old_ref, exclude_model=name):
+                delete_old_ref = old_ref
+        elif "api_key_ref" in fields_set:
+            raw_ref = (body.api_key_ref or "").strip()
+            if not raw_ref:
+                profile.api_key_ref = None
+            elif not is_valid_secret_ref(raw_ref):
+                raise HTTPException(status_code=400, detail="api_key_ref 格式非法，仅支持 dpapi:/keyring:/env: 引用。")
+            else:
+                profile.api_key_ref = raw_ref
+
+        try:
+            save_config(state.config)
+        except OSError as exc:
+            state.config.models[name] = backup
+            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
+        if delete_old_ref:
+            with suppress(OSError):
+                credential_store.delete_secret(delete_old_ref)
+        state.reload_config_and_agents()
+        return {
+            "ok": True,
+            "model": state._serialize_model(profile),
+            "config": state.serialize_config(),
+        }
+
+    @app.delete("/api/models/{name}")
+    async def api_delete_model(request: Request, name: str):
+        _require_auth(state, request)
+        profile = state.config.models.pop(name, None)
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"未找到模型 '{name}'。")
+        old_roles = [r for r, cfg in state.config.role_configs.items() if cfg.use_model == name]
+        for role_name in old_roles:
+            state.config.role_configs[role_name].use_model = None
+        try:
+            save_config(state.config)
+        except OSError as exc:
+            state.config.models[name] = profile
+            for role_name in old_roles:
+                state.config.role_configs[role_name].use_model = name
+            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
+        if profile.api_key_ref and not state.is_secret_ref_shared(profile.api_key_ref):
+            with suppress(OSError):
+                credential_store.delete_secret(profile.api_key_ref)
+        state.reload_config_and_agents()
+        return {"ok": True, "config": state.serialize_config()}
+
+    @app.post("/api/models/{name}/test")
+    async def api_test_model(request: Request, name: str):
+        _require_auth(state, request)
+        profile = state.config.models.get(name)
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"未找到模型 '{name}'。")
+        secret = credential_store.get_secret(profile.api_key_ref)
+        if not secret:
+            raise HTTPException(status_code=400, detail="该模型尚未配置可用凭据或对应环境变量未设置。")
+        if not profile.base_url or not profile.model_name:
+            raise HTTPException(status_code=400, detail="模型缺少 base_url 或 model_name。")
+
+        timeout = min(20.0, float(profile.request_timeout or state.config.request_timeout or 20.0))
+        client = create_client(
+            api_key=secret,
+            base_url=profile.base_url,
+            model_name=profile.model_name,
+            enable_reasoning=False,
+            provider=profile.provider,
+            request_timeout=timeout,
+            api_version=profile.api_version,
+        )
+        started = time.perf_counter()
+        try:
+            reply = await client.chat(
+                [Message(role=Role.USER, content="Hi")],
+                max_tokens=16,
+                temperature=0.0,
+            )
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            preview = _redact_secret((reply.content or "").strip()[:120], secret)
+            return {
+                "ok": True,
+                "latency_ms": latency_ms,
+                "model_name": profile.model_name,
+                "reply_preview": preview,
+                "error": "",
+            }
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            return {
+                "ok": False,
+                "latency_ms": latency_ms,
+                "model_name": profile.model_name,
+                "reply_preview": "",
+                "error": _redact_secret(str(exc), secret),
+            }
+        finally:
+            await client.aclose()
+
+    @app.put("/api/roles")
+    async def api_update_roles(request: Request, body: RolesUpdateRequest):
+        _require_auth(state, request)
+        prev_roles = {k: v.use_model for k, v in state.config.role_configs.items()}
+        for role_name, model_name in body.roles.items():
+            role_key = role_name.strip().lower()
+            if role_key not in VALID_ROLES:
+                raise HTTPException(status_code=400, detail=f"无效的角色名：{role_name}")
+            cleaned_model = (model_name or "").strip() if model_name is not None else ""
+            if cleaned_model and cleaned_model not in state.config.models:
+                raise HTTPException(status_code=400, detail=f"未找到模型 '{cleaned_model}'。")
+            state.config.role_configs[role_key].use_model = cleaned_model or None
+        try:
+            save_config(state.config)
+        except OSError as exc:
+            for role_key, old_model in prev_roles.items():
+                state.config.role_configs[role_key].use_model = old_model
+            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
+        state.reload_config_and_agents()
+        return {"ok": True, "config": state.serialize_config()}
+
+    @app.put("/api/settings")
+    async def api_update_settings(request: Request, body: SettingsUpdateRequest):
+        _require_auth(state, request)
+        prev_cfg = copy.deepcopy(state.config)
+        prev_auto_approve = state.session.auto_approve
+        fields_set = body.model_fields_set
+        if "default_work_mode" in fields_set and body.default_work_mode is not None:
+            mode = body.default_work_mode.strip().lower()
+            if mode not in (*VALID_ROLES, "auto", "leader", "parallel"):
+                raise HTTPException(status_code=400, detail=f"无效的默认模式：{mode}")
+            state.config.default_work_mode = mode
+        if "single_model_mode" in fields_set and body.single_model_mode is not None:
+            state.config.single_model_mode = bool(body.single_model_mode)
+        if "max_tokens" in fields_set and body.max_tokens is not None:
+            state.config.max_tokens = body.max_tokens
+        if "temperature" in fields_set and body.temperature is not None:
+            state.config.temperature = body.temperature
+        if "auto_approve" in fields_set and body.auto_approve is not None:
+            state.config.auto_approve = bool(body.auto_approve)
+            state.session.auto_approve = bool(body.auto_approve)
+        if "max_turns" in fields_set and body.max_turns is not None:
+            state.config.max_turns = body.max_turns
+        if "request_timeout" in fields_set:
+            state.config.request_timeout = body.request_timeout
+        if "auto_compact" in fields_set and body.auto_compact is not None:
+            state.config.auto_compact = bool(body.auto_compact)
+        try:
+            save_config(state.config)
+        except OSError as exc:
+            state.config = prev_cfg
+            state.session.auto_approve = prev_auto_approve
+            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
+        state.reload_config_and_agents()
+        return {"ok": True, "config": state.serialize_config(), "state": state.get_session_snapshot()}
+
+    @app.get("/api/state")
+    async def api_get_state(request: Request):
+        _require_auth(state, request)
+        return state.get_session_snapshot()
+
+    @app.put("/api/workspace")
+    async def api_switch_workspace(request: Request, body: WorkspaceUpdateRequest):
+        _require_auth(state, request)
+        _ensure_idle(state)
+        try:
+            await state.switch_workspace(body.working_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, "state": state.get_session_snapshot()}
+
+    @app.post("/api/session/new")
+    async def api_new_session(request: Request):
+        _require_auth(state, request)
+        _ensure_idle(state)
+        state.session.clear_history()
+        state.session.session_id = session_store.generate_session_id()
+        state.session.last_error = None
+        state.session.last_response = ""
+        return {"ok": True, "state": state.get_session_snapshot()}
+
+    @app.put("/api/session/mode")
+    async def api_session_mode(request: Request, body: ModeUpdateRequest):
+        _require_auth(state, request)
+        try:
+            state.apply_mode(
+                mode=body.mode,
+                leader_role=body.leader_role,
+                plan_mode=body.plan_mode,
+                auto_approve=body.auto_approve,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, "state": state.get_session_snapshot()}
+
+    @app.get("/api/sessions")
+    async def api_list_sessions(
+        request: Request,
+        all: bool = Query(default=False),
+        limit: int = Query(default=20, ge=1, le=100),
+    ):
+        _require_auth(state, request)
+        target_dir = None if all else str(state.working_dir)
+        sessions, corrupted = session_store.list_sessions_with_report(
+            working_dir=target_dir,
+            limit=limit,
+        )
+        return {
+            "sessions": sessions,
+            "corrupted": corrupted,
+            "include_all": all,
+            "working_dir": str(state.working_dir),
+        }
+
+    @app.post("/api/sessions/{session_id}/resume")
+    async def api_resume_session(request: Request, session_id: str, body: ResumeRequest):
+        _require_auth(state, request)
+        _ensure_idle(state)
+        ok, message = state.session.load_from_store(session_id, include_all=body.include_all)
+        if not ok:
+            raise HTTPException(status_code=404, detail=message)
+        return {"ok": True, "message": message, "state": state.get_session_snapshot()}
+
+    @app.get("/api/diff")
+    async def api_diff(request: Request):
+        _require_auth(state, request)
+        checkpoints = state.session.coordinator.tool_registry.checkpoints
+        items = checkpoints.get_latest_diff(str(state.working_dir))
+        return {
+            "checkpoint_count": checkpoints.checkpoint_count,
+            "files": [
+                {"path": rel, "status": status, "diff_lines": lines}
+                for rel, status, lines in items
+            ],
+        }
+
+    @app.post("/api/undo")
+    async def api_undo(request: Request, body: UndoRequest):
+        _require_auth(state, request)
+        _ensure_idle(state)
+        checkpoints = state.session.coordinator.tool_registry.checkpoints
+        ok, logs = checkpoints.undo(steps=body.steps, force=body.force)
+        return {
+            "ok": ok,
+            "logs": logs,
+            "checkpoint_count": checkpoints.checkpoint_count,
+        }
+
+    @app.post("/api/compact")
+    async def api_compact(request: Request, body: CompactRequest):
+        _require_auth(state, request)
+        _ensure_idle(state)
+        ok, message = await state.session.compact_conversation(body.focus)
+        if ok:
+            state.session.save_to_store()
+        return {"ok": ok, "message": message, "state": state.get_session_snapshot()}
+
+    @app.get("/api/files")
+    async def api_files(
+        request: Request,
+        prefix: str = Query(default=""),
+        limit: int = Query(default=30, ge=1, le=200),
+    ):
+        _require_auth(state, request)
+        files = _collect_workspace_files(state.working_dir, prefix, limit=limit)
+        return {"files": files}
+
+    @app.get("/api/stats")
+    async def api_stats(request: Request):
+        _require_auth(state, request)
+        return {
+            "turn": stats.get_stats().to_dict(),
+            "session": stats.get_session_stats().to_dict(),
+            "memory": state.session.memory.get_stats(),
+        }
+
+    @app.websocket("/ws/session")
+    async def ws_session(websocket: WebSocket):
+        sec_error = _check_host_and_origin(websocket.headers, method="GET", is_websocket=True)
+        if sec_error:
+            await websocket.close(code=4403, reason=sec_error)
+            return
+        cookie_val = websocket.cookies.get(SESSION_COOKIE_NAME)
+        if not state.auth.is_valid_session(cookie_val):
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+
+        await websocket.accept()
+        adapter = WebUIAdapter()
+        conn_task: Optional[asyncio.Task[Any]] = None
+
+        async def _sender():
+            while True:
+                event = await adapter.queue.get()
+                await websocket.send_json(event)
+
+        sender_task = asyncio.create_task(_sender())
+        adapter.emit({"type": "connected", "state": state.get_session_snapshot()})
+
+        def _emit_turn_complete():
+            adapter.emit({
+                "type": "turn_complete",
+                "mode": state.session.mode_label,
+                "response": state.session.last_response,
+                "error": state.session.last_error,
+                "save_error": state.session.last_save_error,
+                "stats": stats.get_session_stats().to_dict(),
+                "turn_stats": stats.get_stats().to_dict(),
+                "memory": state.session.memory.get_stats(),
+                "checkpoint_count": state.session.coordinator.tool_registry.checkpoints.checkpoint_count,
+                "work_history": _serialize_work_history(state.session.work_history),
+            })
+
+        async def _run_turn(content: str) -> None:
+            async with state.turn_lock:
+                state.active_adapter = adapter
+                try:
+                    with use_ui(adapter, suppress_console=True):
+                        await state.session.process_message(content)
+                        state.session.save_to_store()
+                except asyncio.CancelledError:
+                    adapter.emit({"type": "cancelled", "message": "已取消当前生成。"})
+                    raise
+                except Exception as exc:
+                    state.session.last_error = str(exc)
+                    adapter.emit({"type": "error", "message": str(exc)})
+                finally:
+                    state.active_adapter = None
+                    _emit_turn_complete()
+
+        async def _run_plan(requirement: str) -> None:
+            async with state.turn_lock:
+                state.active_adapter = adapter
+                try:
+                    with use_ui(adapter, suppress_console=True):
+                        stats.reset_stats()
+                        state.session.coordinator.tool_registry.begin_turn(requirement[:60])
+                        adapter.print_turn_header("只读规划模式 (/plan)")
+                        feedback = ""
+                        prev_plan = ""
+                        while True:
+                            plan_text = await state.session.generate_plan(
+                                requirement,
+                                revision_feedback=feedback,
+                                previous_plan=prev_plan,
+                            )
+                            adapter.emit({"type": "plan_ready", "plan_text": plan_text})
+                            choice, feedback = await adapter.confirm_plan_execution(plan_text)
+                            if choice == "execute":
+                                state.session.plan_mode = False
+                                exec_prompt = (
+                                    f"{requirement}\n\n"
+                                    f"请严格按以下已批准方案执行并完成验证：\n{plan_text}"
+                                )
+                                await state.session.process_message(exec_prompt)
+                                state.session.save_to_store()
+                                break
+                            if choice == "revise":
+                                prev_plan = plan_text
+                                continue
+                            adapter.emit({"type": "plan_cancelled", "message": "已取消执行该方案。"})
+                            break
+                except asyncio.CancelledError:
+                    adapter.emit({"type": "cancelled", "message": "已取消当前规划。"})
+                    raise
+                except Exception as exc:
+                    state.session.last_error = str(exc)
+                    adapter.emit({"type": "error", "message": str(exc)})
+                finally:
+                    state.active_adapter = None
+                    _emit_turn_complete()
+
+        try:
+            while True:
+                msg = await websocket.receive_json()
+                if not isinstance(msg, dict):
+                    continue
+                msg_type = str(msg.get("type") or "").strip()
+
+                if msg_type == "user_message":
+                    content = str(msg.get("content") or "").strip()
+                    if not content:
+                        adapter.emit({"type": "error", "message": "消息内容不能为空。"})
+                        continue
+                    if state.is_running():
+                        adapter.emit({"type": "error", "message": "当前已有任务正在执行，请等待完成或先取消。"})
+                        continue
+                    conn_task = asyncio.create_task(_run_turn(content))
+                    state.active_task = conn_task
+
+                elif msg_type == "plan_request":
+                    requirement = str(msg.get("content") or "").strip()
+                    if not requirement:
+                        adapter.emit({"type": "error", "message": "规划需求不能为空。"})
+                        continue
+                    if state.is_running():
+                        adapter.emit({"type": "error", "message": "当前已有任务正在执行，请等待完成或先取消。"})
+                        continue
+                    conn_task = asyncio.create_task(_run_plan(requirement))
+                    state.active_task = conn_task
+
+                elif msg_type == "cancel":
+                    adapter.cancel_pending()
+                    if conn_task is not None and not conn_task.done():
+                        conn_task.cancel()
+
+                elif msg_type == "mode_switch":
+                    try:
+                        state.apply_mode(
+                            mode=msg.get("mode"),
+                            leader_role=msg.get("leader_role"),
+                            plan_mode=msg.get("plan_mode"),
+                            auto_approve=msg.get("auto_approve"),
+                        )
+                        adapter.emit({"type": "state_update", "state": state.get_session_snapshot()})
+                    except ValueError as exc:
+                        adapter.emit({"type": "error", "message": str(exc)})
+
+                elif msg_type == "approval_response":
+                    req_id = str(msg.get("request_id") or "")
+                    adapter.resolve_interaction(req_id, msg.get("decision"))
+
+                elif msg_type == "ask_user_response":
+                    req_id = str(msg.get("request_id") or "")
+                    adapter.resolve_interaction(req_id, msg.get("answer", ""))
+
+                elif msg_type in ("loop_response", "plan_response"):
+                    req_id = str(msg.get("request_id") or "")
+                    adapter.resolve_interaction(
+                        req_id,
+                        {"action": msg.get("action"), "text": msg.get("text", "")},
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            adapter.close()
+            if conn_task is not None and not conn_task.done():
+                conn_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await conn_task
+            if state.active_task is conn_task:
+                state.active_task = None
+            sender_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await sender_task
+
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    return app
+
+
+def _bind_loopback_socket(host: str, port: int) -> socket.socket:
+    family = socket.AF_INET6 if host == "::1" else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    sock.listen(128)
+    return sock
+
+
+def run_web_server(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    open_browser: bool = True,
+    working_dir: Optional[Path | str] = None,
+    auto_approve: Optional[bool] = None,
+) -> None:
+    """启动仅监听回环地址的 Hydra Code 本地工作台服务。"""
+    import uvicorn
+
+    safe_host = validate_bind_host(host)
+    if port < 0 or port > 65535:
+        raise ValueError("端口必须在 0 到 65535 之间。")
+
+    config, config_err = load_config_with_error()
+    if config_err:
+        print(f"提示：{config_err}，将在默认配置下启动工作台。")
+
+    app = create_app(
+        config=config,
+        working_dir=working_dir,
+        auto_approve=auto_approve,
+    )
+    bootstrap_token = app.state.workbench.auth.bootstrap_token
+
+    sock = _bind_loopback_socket(safe_host, port)
+    actual_port = sock.getsockname()[1]
+    url_host = f"[{safe_host}]" if ":" in safe_host else safe_host
+    launch_url = f"http://{url_host}:{actual_port}/?token={bootstrap_token}"
+
+    print(f"Hydra Code 本地工作台已启动（仅限本机访问）：{launch_url}")
+    print("提示：访问链接为一次性引导令牌，浏览器打开后会自动换取安全会话 Cookie。")
+
+    if open_browser:
+        timer = threading.Timer(0.4, lambda: webbrowser.open(launch_url))
+        timer.daemon = True
+        timer.start()
+
+    uvicorn_config = uvicorn.Config(
+        app,
+        host=safe_host,
+        port=actual_port,
+        log_level="warning",
+        access_log=False,
+    )
+    server = uvicorn.Server(uvicorn_config)
+    try:
+        asyncio.run(server.serve(sockets=[sock]))
+    finally:
+        sock.close()

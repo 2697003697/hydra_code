@@ -1,0 +1,193 @@
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from hydra_code.clients.base import ToolCall
+from hydra_code.todo import TaskStatus, TodoList
+from hydra_code.tools.base import ToolRegistry
+from hydra_code.tools.file_tools import WriteFileTool
+from hydra_code.tools.todo_tools import TodoWriteTool
+from hydra_code.ui import HydraUI, console, ui, use_ui
+from hydra_code.web import WebUIAdapter
+
+
+def _drain(queue: asyncio.Queue) -> list[dict]:
+    events: list[dict] = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    return events
+
+
+class UIAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_contextvar_isolates_concurrent_sessions_and_suppresses_console(self):
+        self.assertIsInstance(ui, HydraUI)
+        adapter_a = WebUIAdapter()
+        adapter_b = WebUIAdapter()
+
+        async def worker(adapter: WebUIAdapter, label: str):
+            with use_ui(adapter, suppress_console=True):
+                ui.print_phase(label)
+                console.print("SHOULD_BE_SUPPRESSED")
+                await asyncio.sleep(0.01)
+                ui.print_thinking(f"thought-{label}")
+
+        with patch.object(console.__class__.__bases__[0], "print") as mock_console_print:
+            await asyncio.gather(worker(adapter_a, "A"), worker(adapter_b, "B"))
+            mock_console_print.assert_not_called()
+
+        events_a = _drain(adapter_a.queue)
+        events_b = _drain(adapter_b.queue)
+        self.assertEqual([e["type"] for e in events_a], ["phase", "thinking"])
+        self.assertEqual(events_a[0]["phase"], "A")
+        self.assertEqual(events_a[1]["text"], "thought-A")
+        self.assertEqual([e["type"] for e in events_b], ["phase", "thinking"])
+        self.assertEqual(events_b[0]["phase"], "B")
+        self.assertEqual(events_b[1]["text"], "thought-B")
+
+        # 退出 use_ui 后应恢复默认终端 UI
+        with patch.object(ui, "print_phase") as mock_default:
+            ui.print_phase("RESTORED")
+            mock_default.assert_called_once_with("RESTORED")
+
+    async def test_streaming_monitors_and_todo_emit_structured_events(self):
+        adapter = WebUIAdapter()
+        with use_ui(adapter):
+            with ui.create_live_session() as live:
+                live.update_thinking("思考")
+                live.update_content("正文")
+                live.update_tool("write_file", "a" * 300)
+                live.update_tool("write_file", "b" * 10)
+                live.update_tool("write_file", "c" * 300)
+
+            leader_mon = ui.create_leader_monitor("opus", max_rounds=10)
+            with ui.live_monitor(leader_mon):
+                leader_mon.update_round(1, 10)
+                leader_mon.add_task("t1", "写代码", "sonnet", "running")
+                leader_mon.update_task("t1", "completed", detail="通过")
+                ui.print_tool_start("write_file", {"file_path": "secret.py"}, role="sonnet")
+                ui.print_tool_result("write_file", True, "", role="sonnet")
+                todo_tool = TodoWriteTool(TodoList(title="步骤"))
+                await todo_tool.execute(
+                    {"items": [{"content": "完成适配", "status": "completed"}]},
+                    ".",
+                )
+
+            parallel_mon = ui.create_parallel_monitor("并发批次")
+            with ui.live_monitor(parallel_mon):
+                parallel_mon.update_task("mod_a", "执行中")
+                parallel_mon.add_log("mod_a 启动")
+
+        events = _drain(adapter.queue)
+        types = [e["type"] for e in events]
+        self.assertIn("stream_start", types)
+        self.assertIn("thinking_delta", types)
+        self.assertIn("content_delta", types)
+        self.assertIn("stream_end", types)
+        tool_preps = [e for e in events if e["type"] == "tool_preparing"]
+        self.assertEqual(len(tool_preps), 2)
+        self.assertEqual(tool_preps[0]["args_chars"], 300)
+        self.assertEqual(tool_preps[1]["args_chars"], 610)
+
+        monitor_tool_start = next(e for e in events if e["type"] == "tool_start")
+        self.assertEqual(monitor_tool_start["target"], "")
+
+        todo_event = next(e for e in events if e["type"] == "todo_update")
+        self.assertEqual(todo_event["completed"], 1)
+        self.assertEqual(todo_event["total"], 1)
+        self.assertEqual(todo_event["items"][0]["status"], TaskStatus.COMPLETED.value)
+
+        leader_updates = [e for e in events if e["type"] == "monitor_update" and e["monitor"]["kind"] == "leader"]
+        self.assertTrue(any(u["monitor"]["tasks"] and u["monitor"]["tasks"][0]["status"] == "completed" for u in leader_updates))
+        parallel_updates = [e for e in events if e["type"] == "monitor_update" and e["monitor"]["kind"] == "parallel"]
+        self.assertTrue(any(u["monitor"]["title"] == "并发批次" for u in parallel_updates))
+
+    async def test_interaction_bridges_and_high_risk_rejects_forged_session(self):
+        adapter = WebUIAdapter()
+
+        # 高危工具拒绝伪造的 "session" 授权
+        task_high = asyncio.create_task(
+            adapter.confirm_tool("opus", "delete_file", {"file_path": "a.txt"}, ".")
+        )
+        req_high = await adapter.queue.get()
+        self.assertEqual(req_high["type"], "approval_request")
+        self.assertEqual(req_high["risk_level"], "high")
+        self.assertFalse(req_high["allow_session"])
+        self.assertTrue(adapter.resolve_interaction(req_high["request_id"], "session"))
+        self.assertIs(await task_high, False)
+
+        # 高危工具接受单次确认
+        task_high_once = asyncio.create_task(
+            adapter.confirm_tool("opus", "delete_file", {"file_path": "a.txt"}, ".")
+        )
+        req_high_once = await adapter.queue.get()
+        adapter.resolve_interaction(req_high_once["request_id"], "once")
+        self.assertIs(await task_high_once, True)
+
+        # ask_user
+        task_ask = asyncio.create_task(
+            adapter.ask_user("opus", "选哪个方案？", options=["A", "B"], default_assumption="A")
+        )
+        req_ask = await adapter.queue.get()
+        self.assertEqual(req_ask["type"], "ask_user_request")
+        adapter.resolve_interaction(req_ask["request_id"], "")
+        self.assertIn("A", await task_ask)
+
+        # loop intervention
+        task_loop = asyncio.create_task(
+            adapter.prompt_loop_intervention("sonnet", 8, "重复失败", "calls=8")
+        )
+        req_loop = await adapter.queue.get()
+        self.assertEqual(req_loop["type"], "loop_intervention_request")
+        adapter.resolve_interaction(req_loop["request_id"], {"action": "guide", "text": "换个思路"})
+        self.assertEqual(await task_loop, ("guide", "换个思路"))
+
+        # plan confirmation
+        task_plan = asyncio.create_task(adapter.confirm_plan_execution("方案正文"))
+        req_plan = await adapter.queue.get()
+        self.assertEqual(req_plan["type"], "plan_confirm_request")
+        adapter.resolve_interaction(req_plan["request_id"], {"action": "revise", "text": "拆分任务"})
+        self.assertEqual(await task_plan, ("revise", "拆分任务"))
+
+        # 关闭连接后挂起的交互应安全退出且默认拒绝/中止/取消
+        t1 = asyncio.create_task(adapter.confirm_tool("fast", "write_file", {"file_path": "x.py", "content": "1"}, "."))
+        t2 = asyncio.create_task(adapter.ask_user("fast", "继续？", default_assumption="保持现状"))
+        t3 = asyncio.create_task(adapter.prompt_loop_intervention("fast", 5, "停滞"))
+        t4 = asyncio.create_task(adapter.confirm_plan_execution("计划"))
+        await asyncio.sleep(0)
+        adapter.close()
+        self.assertIs(await t1, False)
+        self.assertIn("保持现状", await t2)
+        self.assertEqual(await t3, ("abort", ""))
+        self.assertEqual(await t4, ("cancel", ""))
+
+    async def test_tool_registry_write_file_approval_via_web_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "hello.txt"
+            target.write_text("old line\n", encoding="utf-8")
+            registry = ToolRegistry(auto_approve=False, interactive=True)
+            registry.register(WriteFileTool())
+            adapter = WebUIAdapter()
+
+            async def approve_once():
+                req = await adapter.queue.get()
+                while req["type"] != "approval_request":
+                    req = await adapter.queue.get()
+                self.assertEqual(req["tool_name"], "write_file")
+                self.assertTrue(req["allow_session"])
+                self.assertTrue(any("-old line" in item["text"] for item in req["preview"]))
+                self.assertTrue(any("+new line" in item["text"] for item in req["preview"]))
+                adapter.resolve_interaction(req["request_id"], "once")
+
+            approver = asyncio.create_task(approve_once())
+            with use_ui(adapter):
+                call = ToolCall(
+                    id="c1",
+                    name="write_file",
+                    arguments={"file_path": "hello.txt", "content": "new line\n"},
+                )
+                result = await registry.execute(call, tmp, role="sonnet")
+            await approver
+            self.assertTrue(result.success)
+            self.assertEqual(target.read_text(encoding="utf-8"), "new line\n")

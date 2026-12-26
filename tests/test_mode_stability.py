@@ -447,7 +447,7 @@ class ConfigAndToolBoundaryTests(IsolatedAsyncioTestCase):
 
             cfg = config_module.parse_config({
                 "models": {
-                    "m1": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "m1"}
+                    "m1": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "m1"}
                 },
                 "roles": {"fast": "m1"},
             })

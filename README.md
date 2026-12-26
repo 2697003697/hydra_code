@@ -41,7 +41,11 @@ pip install -e .
 
 ## 配置
 
-在终端运行 `hydra --init` 创建示例配置文件 `~/.hydra-code`。请将示例密钥和模型信息替换为真实配置，不要把密钥提交到仓库。
+在终端运行 `hydra --init` 创建示例配置文件 `~/.hydra-code`。配置文件**不保存明文 API 密钥**，仅支持 `api_key_ref` 引用（`dpapi:` / `env:` / 可选 `keyring:`）：
+
+- **本机零环境变量使用（推荐）**：在交互模式执行 `/key set <模型名>`，或运行 `hydra web` 在本地工作台录入；Windows 下自动通过原生 DPAPI 加密写入 `~/.hydra-code-secrets.json`（安装 `keyring` 后优先使用系统凭据库）。
+- **CI / 容器环境**：使用 `env:<环境变量名>` 引用进程环境变量。
+- **自定义数据目录（可选）**：设置环境变量 `HYDRA_HOME` 可将配置文件、加密凭据文件与历史会话目录统一切换至指定路径（默认位于用户主目录）。
 
 你可以配置**模型库 (models)**，然后在**角色 (roles)** 中引用它们：
 
@@ -52,20 +56,21 @@ max_tokens: 4096
 temperature: 0.0
 auto_approve: false
 
-# 1. 定义模型库（存储所有可用的 API 配置）
+# 1. 定义模型库（仅存 api_key_ref，不存放明文密钥）
 models:
   deepseek-official:
     provider: deepseek
-    api_key: "sk-..."
+    api_key_ref: "env:DEEPSEEK_API_KEY"
     base_url: "https://api.deepseek.com"
     model_name: "deepseek-chat"
     description: "DeepSeek 官方接口"
 
   gpt-4-azure:
     provider: azure
-    api_key: "..."
+    api_key_ref: "env:AZURE_OPENAI_API_KEY"
     base_url: "https://my-azure.openai.azure.com"
     model_name: "gpt-4"
+    api_version: "2024-05-01-preview"
     description: "Azure 美东区域"
 
 # 2. 分配角色（引用上面的模型名称，或直接内联配置）
@@ -74,9 +79,9 @@ roles:
   pro: gpt-4-azure         # 引用模型库
   sonnet: deepseek-official
   opus:
-    # 也可以直接在这里配置（旧方式）
+    # 也可以直接在这里内联配置
     provider: openai
-    api_key: "sk-..."
+    api_key_ref: "env:OPENAI_API_KEY"
     base_url: "https://api.openai.com/v1"
     model_name: "gpt-4"
 ```
@@ -126,6 +131,24 @@ git diff | hydra "审查这些改动"
 - `hydra --config` 查看配置文件中的默认值；只有将 `auto_approve` 设为 `true` 才会默认跳过全部确认。
 
 `run_command` 不读取终端输入，也不会在命令失败后自行安装依赖或重跑。工具确认不是沙箱，也不控制工作区扫描或发送给模型的上下文。请在可信的工作目录中使用，并检查命令的完整内容。
+
+## 本地可视化工作台（`hydra web`）
+
+对于不想手动编辑 YAML 或配置环境变量的使用者，可以直接启动本地可视化工作台（无需安装 Node.js）：
+
+```bash
+# 启动并自动在默认浏览器打开（随机空闲回环端口）
+hydra web
+
+# 指定工作目录与端口，且不自动打开浏览器
+hydra web -d ./demo -p 8765 --no-browser
+```
+
+工作台与 CLI 共享同一套多模型协作引擎，主要能力包括：
+
+- **可视化模型与凭据中心**：增删改模型库、掩码录入密钥（本机加密存储或 `env:` 引用）、一键测试连通性、四级角色映射与全局参数保存。
+- **三栏协作工作台**：左侧管理工作目录、模式切换与历史会话（含跨目录副本恢复）；主区展示流式思考/回复、嵌入式 Leader/Parallel/Todo 看板与交互式工具审批/Diff/澄清/`/plan` 卡片（支持 `@文件` 自动补全与代码块复制）；右侧查看分角色 Token、缓存命中、估算费用与文件变更。
+- **四道本地安全护栏**：仅允许绑定回环地址（`127.0.0.1` / `localhost` / `::1`）；启动生成一次性引导令牌并兑换 `HttpOnly; SameSite=Strict` 会话 Cookie；校验 `Host` / `Origin` / `Referer` / `Sec-Fetch-Site` 防御 DNS 重绑定与跨站调用；任何接口、错误与日志均严禁回显完整明文密钥。
 
 ## 协作模式
 
@@ -197,6 +220,7 @@ Leader 会根据用户意图调整行为：
 | `/config` | 显示当前配置 |
 | `/model list` | 列出模型库 |
 | `/model use <role> <model_name>` | 切换角色绑定的模型并保存配置；就地重建客户端，保留当前模式和历史 |
+| `/key status` / `set <model>` / `delete <model>` | 查看脱敏凭据状态、安全录入或清除模型 API 密钥（写入本机加密存储，不在配置文件落明文） |
 | `/fast` `/pro` `/sonnet` `/opus` | 切换到对应单模型档位 |
 | `/leader [role]` | 切换到 Leader 主从模式（默认 `opus`） |
 | `/parallel` | 切换到 Parallel 并行模式 |
@@ -239,22 +263,22 @@ Leader 会根据用户意图调整行为：
 ```yaml
 roles:
   fast:
-    api_key: "stepfun-key"
+    api_key_ref: "env:STEPFUN_API_KEY"
     base_url: "https://api.stepfun.com/v1"
     model_name: "step-3.5-flash"
 
   pro:
-    api_key: "qwen-key"
+    api_key_ref: "env:DASHSCOPE_API_KEY"
     base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
     model_name: "qwen-plus"
 
   sonnet:
-    api_key: "deepseek-key"
+    api_key_ref: "env:DEEPSEEK_API_KEY"
     base_url: "https://api.deepseek.com/v1"
     model_name: "deepseek-chat"
 
   opus:
-    api_key: "glm-key"
+    api_key_ref: "env:ZHIPU_API_KEY"
     base_url: "https://open.bigmodel.cn/api/paas/v4"
     model_name: "glm-4-plus"
 ```
@@ -266,7 +290,7 @@ single_model_mode: true
 default_work_mode: fast
 models:
   example:
-    api_key: "your-key"
+    api_key_ref: "dpapi:example"
     base_url: "https://api.example.com/v1"
     model_name: "example"
 roles:

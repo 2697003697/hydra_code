@@ -43,7 +43,11 @@ def _api_response(status_code: int, headers: dict | None = None) -> httpx.Respon
 
 class NewResetAndNoColorTests(IsolatedAsyncioTestCase):
     async def test_slash_new_resets_in_place_reloads_config_and_keeps_overrides(self):
-        with TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)):
+        with (
+            TemporaryDirectory() as root,
+            patch.object(Path, "home", return_value=Path(root)),
+            patch.dict(os.environ, {"HYDRA_TEST_KEY": "test-key"}),
+        ):
             workdir = Path(root) / "proj"
             workdir.mkdir()
             cfg = parse_config({
@@ -52,8 +56,8 @@ class NewResetAndNoColorTests(IsolatedAsyncioTestCase):
                 "single_model_mode": True,
                 "roles": {"fast": "m1"},
                 "models": {
-                    "m1": {"api_key": "k1", "base_url": "https://test.invalid", "model_name": "model-1"},
-                    "m2": {"api_key": "k2", "base_url": "https://test.invalid", "model_name": "model-2"},
+                    "m1": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "model-1"},
+                    "m2": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "model-2"},
                 },
             })
             save_config(cfg)
@@ -74,8 +78,8 @@ class NewResetAndNoColorTests(IsolatedAsyncioTestCase):
                     "single_model_mode": True,
                     "roles": {"fast": "m2"},
                     "models": {
-                        "m1": {"api_key": "k1", "base_url": "https://test.invalid", "model_name": "model-1"},
-                        "m2": {"api_key": "k2", "base_url": "https://test.invalid", "model_name": "model-2"},
+                        "m1": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "model-1"},
+                        "m2": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "model-2"},
                     },
                 })
                 save_config(updated)
@@ -274,13 +278,13 @@ class RetryAndTimeoutTests(IsolatedAsyncioTestCase):
         cfg = parse_config({
             "request_timeout": 90,
             "models": {
-                "m1": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "m1", "request_timeout": 180},
-                "m2": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "m2"},
+                "m1": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "m1", "request_timeout": 180},
+                "m2": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "m2"},
             },
             "roles": {
                 "fast": "m1",
                 "pro": "m2",
-                "sonnet": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "s", "request_timeout": 30},
+                "sonnet": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "s", "request_timeout": 30},
             },
         })
         self.assertEqual(cfg.get_role_timeout("fast"), 180.0)

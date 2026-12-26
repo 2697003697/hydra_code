@@ -1,0 +1,459 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from hydra_code import session_store, stats
+from hydra_code.clients.base import Message, Role, TokenUsage, ToolCall
+from hydra_code.config import Config, ModelProfile, RoleConfig, save_config
+from hydra_code.web.server import create_app, validate_bind_host
+
+
+class _FakeStreamClient:
+    """用于 WebSocket 端到端审批测试的最小流式模型桩。"""
+
+    def __init__(self, responses: list[Message]):
+        self._responses = list(responses)
+        self._idx = 0
+
+    async def chat_stream(
+        self,
+        messages,
+        tools=None,
+        max_tokens=4096,
+        temperature=0.0,
+        on_content=None,
+        on_thinking=None,
+        on_tool_update=None,
+    ):
+        resp = self._responses[self._idx]
+        self._idx += 1
+        if resp.reasoning_content and on_thinking:
+            on_thinking(resp.reasoning_content)
+        if resp.content and on_content:
+            on_content(resp.content)
+        if resp.tool_calls and on_tool_update:
+            on_tool_update(resp.tool_calls[0].name, "{}")
+        return resp
+
+    async def aclose(self):
+        return None
+
+
+class WebServerTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home_dir = Path(self._tmp.name) / "home"
+        self.work_dir = Path(self._tmp.name) / "proj"
+        self.other_dir = Path(self._tmp.name) / "other"
+        self.home_dir.mkdir(parents=True)
+        self.work_dir.mkdir(parents=True)
+        self.other_dir.mkdir(parents=True)
+        self._home_patch = patch.object(Path, "home", return_value=self.home_dir)
+        self._home_patch.start()
+        stats.reset_session_stats()
+
+    def tearDown(self):
+        self._home_patch.stop()
+        self._tmp.cleanup()
+
+    def _make_client(self, config: Config | None = None, *, auto_approve: bool | None = None):
+        cfg = config if config is not None else Config(single_model_mode=True, default_work_mode="fast")
+        app = create_app(
+            config=cfg,
+            working_dir=self.work_dir,
+            auto_approve=auto_approve,
+            bootstrap_token="test-bootstrap-token-123",
+        )
+        return TestClient(app, base_url="http://127.0.0.1:8765"), app
+
+    def _login(self, client: TestClient) -> None:
+        resp = client.get("/api/auth/bootstrap?token=test-bootstrap-token-123")
+        self.assertEqual(resp.status_code, 200)
+        set_cookie = resp.headers.get("set-cookie", "").lower()
+        self.assertIn("httponly", set_cookie)
+        self.assertIn("samesite=strict", set_cookie)
+
+    def test_auth_bootstrap_one_time_token_and_redirect(self):
+        client, _ = self._make_client()
+        self.assertEqual(client.get("/api/health").status_code, 200)
+        self.assertEqual(client.get("/api/config").status_code, 401)
+        with self.assertRaises(WebSocketDisconnect) as ctx:
+            with client.websocket_connect("/ws/session", headers={"host": "127.0.0.1:8765"}):
+                pass
+        self.assertEqual(ctx.exception.code, 4401)
+
+        # 通过 /?token= 兑换后应 303 重定向去除地址栏令牌并签发 Cookie
+        redirect_resp = client.get("/?token=test-bootstrap-token-123", follow_redirects=False)
+        self.assertEqual(redirect_resp.status_code, 303)
+        self.assertEqual(redirect_resp.headers["location"], "/")
+        self.assertEqual(client.get("/api/config").status_code, 200)
+
+        # 一次性令牌不可二次复用
+        client2 = TestClient(client.app, base_url="http://127.0.0.1:8765")
+        reuse_resp = client2.get("/api/auth/bootstrap?token=test-bootstrap-token-123")
+        self.assertEqual(reuse_resp.status_code, 403)
+
+    def test_host_origin_and_loopback_guardrails(self):
+        with self.assertRaises(ValueError):
+            validate_bind_host("0.0.0.0")
+        with self.assertRaises(ValueError):
+            validate_bind_host("192.168.1.10")
+        self.assertEqual(validate_bind_host("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(validate_bind_host("localhost"), "localhost")
+        self.assertEqual(validate_bind_host("::1"), "::1")
+
+        client, _ = self._make_client()
+        self._login(client)
+
+        bad_host = client.get("/api/config", headers={"host": "evil.com:8765"})
+        self.assertEqual(bad_host.status_code, 403)
+
+        bad_origin = client.post(
+            "/api/models",
+            json={
+                "name": "m1",
+                "provider": "openai",
+                "base_url": "https://example.com/v1",
+                "model_name": "gpt-4o",
+            },
+            headers={"origin": "https://evil.com"},
+        )
+        self.assertEqual(bad_origin.status_code, 403)
+
+        bad_port_origin = client.post(
+            "/api/models",
+            json={
+                "name": "m1",
+                "provider": "openai",
+                "base_url": "https://example.com/v1",
+                "model_name": "gpt-4o",
+            },
+            headers={"origin": "http://127.0.0.1:9999"},
+        )
+        self.assertEqual(bad_port_origin.status_code, 403)
+
+        with self.assertRaises(WebSocketDisconnect) as ctx:
+            with client.websocket_connect(
+                "/ws/session",
+                headers={"host": "127.0.0.1:8765", "origin": "https://evil.com"},
+            ):
+                pass
+        self.assertEqual(ctx.exception.code, 4403)
+
+    def test_models_credentials_never_echoed_and_test_connection_redacts_errors(self):
+        secret_value = "sk-super-secret-value-9876"
+        client, app = self._make_client()
+        self._login(client)
+
+        create_resp = client.post(
+            "/api/models",
+            json={
+                "name": "ds-main",
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com/v1",
+                "model_name": "deepseek-chat",
+                "api_key": secret_value,
+                "input_price_per_1m": 0.27,
+                "output_price_per_1m": 1.1,
+            },
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        self.assertNotIn(secret_value, create_resp.text)
+        cfg_resp = client.get("/api/config")
+        self.assertEqual(cfg_resp.status_code, 200)
+        self.assertNotIn(secret_value, cfg_resp.text)
+
+        cfg_data = cfg_resp.json()
+        model_info = cfg_data["models"][0]
+        self.assertTrue(model_info["secret"]["configured"])
+        self.assertTrue(model_info["secret"]["ref"].startswith(("dpapi:", "keyring:")))
+        self.assertIn("****", model_info["secret"]["hint"])
+
+        config_path = self.home_dir / ".hydra-code"
+        self.assertTrue(config_path.exists())
+        disk_text = config_path.read_text(encoding="utf-8")
+        self.assertNotIn(secret_value, disk_text)
+        self.assertNotIn("api_key:", disk_text)
+
+        # 绑定角色后，更新描述不应丢失原有密钥
+        role_resp = client.put("/api/roles", json={"roles": {"fast": "ds-main"}})
+        self.assertEqual(role_resp.status_code, 200)
+        self.assertTrue(role_resp.json()["config"]["roles"]["fast"]["configured"])
+
+        upd_resp = client.put("/api/models/ds-main", json={"description": "主力模型"})
+        self.assertEqual(upd_resp.status_code, 200)
+        self.assertTrue(upd_resp.json()["model"]["secret"]["configured"])
+
+        # 测试连通性：成功与异常均不泄露明文密钥
+        ok_client = MagicMock()
+        ok_client.chat = AsyncMock(return_value=Message(role=Role.ASSISTANT, content="pong"))
+        ok_client.aclose = AsyncMock()
+        with patch("hydra_code.web.server.create_client", return_value=ok_client):
+            test_ok = client.post("/api/models/ds-main/test")
+        self.assertEqual(test_ok.status_code, 200)
+        self.assertTrue(test_ok.json()["ok"])
+        self.assertEqual(test_ok.json()["reply_preview"], "pong")
+
+        fail_client = MagicMock()
+        fail_client.chat = AsyncMock(side_effect=RuntimeError(f"auth failed for {secret_value}"))
+        fail_client.aclose = AsyncMock()
+        with patch("hydra_code.web.server.create_client", return_value=fail_client):
+            test_fail = client.post("/api/models/ds-main/test")
+        self.assertEqual(test_fail.status_code, 200)
+        self.assertFalse(test_fail.json()["ok"])
+        self.assertNotIn(secret_value, test_fail.text)
+        self.assertIn("****", test_fail.json()["error"])
+
+        # clear_api_key 清除密钥
+        clr_resp = client.put("/api/models/ds-main", json={"clear_api_key": True})
+        self.assertEqual(clr_resp.status_code, 200)
+        self.assertFalse(clr_resp.json()["model"]["secret"]["configured"])
+
+        # 删除模型应自动解绑角色
+        del_resp = client.delete("/api/models/ds-main")
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertEqual(del_resp.json()["config"]["models"], [])
+        self.assertEqual(del_resp.json()["config"]["roles"]["fast"]["use_model"], "")
+
+    def test_settings_files_diff_undo_and_cross_dir_resume(self):
+        (self.work_dir / ".gitignore").write_text("ignored.log\n", encoding="utf-8")
+        (self.work_dir / "main.py").write_text("print('hi')\n", encoding="utf-8")
+        (self.work_dir / "ignored.log").write_text("noise\n", encoding="utf-8")
+
+        # 保存一条属于 other_dir 的历史会话
+        session_store.save_session(
+            "other-sess-01",
+            {
+                "working_dir": str(self.other_dir.resolve()),
+                "mode": "fast",
+                "leader_role": "opus",
+                "messages": [{"role": "user", "content": "来自其他目录的消息"}],
+            },
+        )
+
+        client, app = self._make_client()
+        self._login(client)
+
+        settings_resp = client.put(
+            "/api/settings",
+            json={"max_turns": 20, "auto_compact": False, "auto_approve": True},
+        )
+        self.assertEqual(settings_resp.status_code, 200)
+        self.assertEqual(settings_resp.json()["config"]["settings"]["max_turns"], 20)
+        self.assertFalse(settings_resp.json()["config"]["settings"]["auto_compact"])
+        self.assertTrue(settings_resp.json()["state"]["auto_approve"])
+
+        files_resp = client.get("/api/files?prefix=")
+        self.assertEqual(files_resp.status_code, 200)
+        files = files_resp.json()["files"]
+        self.assertIn("main.py", files)
+        self.assertNotIn("ignored.log", files)
+
+        # 制造一个检查点并验证 /api/diff 与 /api/undo
+        target = self.work_dir / "main.py"
+        cp = app.state.workbench.session.coordinator.tool_registry.checkpoints
+        cp.begin_turn("edit")
+        paths = cp.capture_before("write_file", {"file_path": str(target)}, str(self.work_dir))
+        target.write_text("print('changed')\n", encoding="utf-8")
+        cp.mark_mutated(paths)
+
+        diff_resp = client.get("/api/diff")
+        self.assertEqual(diff_resp.status_code, 200)
+        self.assertEqual(diff_resp.json()["checkpoint_count"], 1)
+        self.assertTrue(any("changed" in line for line in diff_resp.json()["files"][0]["diff_lines"]))
+
+        undo_resp = client.post("/api/undo", json={"steps": 1, "force": False})
+        self.assertEqual(undo_resp.status_code, 200)
+        self.assertTrue(undo_resp.json()["ok"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "print('hi')\n")
+
+        # 默认仅列当前目录；all=true 可跨目录恢复并创建副本
+        local_list = client.get("/api/sessions")
+        self.assertEqual(local_list.json()["sessions"], [])
+        all_list = client.get("/api/sessions?all=true")
+        self.assertEqual(len(all_list.json()["sessions"]), 1)
+
+        resume_fail = client.post("/api/sessions/other-sess-01/resume", json={"include_all": False})
+        self.assertEqual(resume_fail.status_code, 404)
+        resume_ok = client.post("/api/sessions/other-sess-01/resume", json={"include_all": True})
+        self.assertEqual(resume_ok.status_code, 200)
+        new_sid = resume_ok.json()["state"]["session_id"]
+        self.assertNotEqual(new_sid, "other-sess-01")
+        self.assertEqual(len(resume_ok.json()["state"]["messages"]), 1)
+
+    def test_websocket_turn_with_diff_approval_and_turn_complete(self):
+        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+            cfg = Config(
+                single_model_mode=True,
+                default_work_mode="fast",
+                auto_approve=False,
+                models={
+                    "mock-fast": ModelProfile(
+                        name="mock-fast",
+                        provider="openai",
+                        api_key_ref="env:HYDRA_WEB_TEST_KEY",
+                        base_url="https://example.com/v1",
+                        model_name="mock-model",
+                    )
+                },
+                role_configs={"fast": RoleConfig(role="fast", use_model="mock-fast")},
+            )
+            save_config(cfg)
+            target = self.work_dir / "note.txt"
+            target.write_text("before\n", encoding="utf-8")
+
+            fake_client = _FakeStreamClient([
+                Message(
+                    role=Role.ASSISTANT,
+                    content="",
+                    reasoning_content="准备更新文件",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-1",
+                            name="write_file",
+                            arguments={"file_path": str(target), "content": "after\n"},
+                        )
+                    ],
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5),
+                ),
+                Message(
+                    role=Role.ASSISTANT,
+                    content="已更新 note.txt。",
+                    usage=TokenUsage(prompt_tokens=12, completion_tokens=6),
+                ),
+            ])
+            with patch("hydra_code.orchestration.coordinator.create_client", return_value=fake_client):
+                client, _ = self._make_client(cfg, auto_approve=False)
+                self._login(client)
+
+                seen_types: list[str] = []
+                approval_checked = False
+                final_event = None
+                cookie_val = client.cookies.get("hydra_web_session")
+                with client.websocket_connect(
+                    "/ws/session",
+                    headers={
+                        "host": "127.0.0.1:8765",
+                        "origin": "http://127.0.0.1:8765",
+                        "cookie": f"hydra_web_session={cookie_val}",
+                    },
+                ) as ws:
+                    welcome = ws.receive_json()
+                    self.assertEqual(welcome["type"], "connected")
+                    ws.send_json({"type": "user_message", "content": "把 note.txt 改成 after"})
+                    while True:
+                        ev = ws.receive_json()
+                        seen_types.append(ev["type"])
+                        if ev["type"] == "approval_request":
+                            self.assertEqual(ev["tool_name"], "write_file")
+                            self.assertTrue(ev["allow_session"])
+                            self.assertTrue(any("-before" in line["text"] for line in ev["preview"]))
+                            self.assertTrue(any("+after" in line["text"] for line in ev["preview"]))
+                            approval_checked = True
+                            ws.send_json({
+                                "type": "approval_response",
+                                "request_id": ev["request_id"],
+                                "decision": "once",
+                            })
+                        elif ev["type"] == "turn_complete":
+                            final_event = ev
+                            break
+
+                self.assertTrue(approval_checked)
+                self.assertEqual(target.read_text(encoding="utf-8"), "after\n")
+                self.assertIn("thinking_delta", seen_types)
+                self.assertIn("tool_result", seen_types)
+                self.assertIsNotNone(final_event)
+                self.assertEqual(final_event["response"], "已更新 note.txt。")
+                self.assertIsNone(final_event["error"])
+                self.assertEqual(final_event["checkpoint_count"], 1)
+
+    def test_cli_web_help_runs_without_config(self):
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["HOME"] = str(self.home_dir)
+        env["USERPROFILE"] = str(self.home_dir)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "hydra_code", "web", "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("--no-browser", proc.stdout)
+        self.assertIn("--port", proc.stdout)
+
+    def test_static_workbench_assets_served(self):
+        client, _ = self._make_client()
+        index_resp = client.get("/")
+        self.assertEqual(index_resp.status_code, 200)
+        self.assertIn("no-store", index_resp.headers.get("cache-control", "").lower())
+        self.assertIn("Hydra Code", index_resp.text)
+        self.assertIn("/static/styles.css", index_resp.text)
+        self.assertIn("/static/app.js", index_resp.text)
+
+        for path, expected_mime in (
+            ("/static/styles.css", "text/css"),
+            ("/static/render.js", "javascript"),
+            ("/static/app.js", "javascript"),
+        ):
+            resp = client.get(path)
+            self.assertEqual(resp.status_code, 200, msg=path)
+            self.assertIn(expected_mime, resp.headers.get("content-type", "").lower(), msg=path)
+            self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+
+    def test_storage_permission_error_returns_hint_and_rolls_back(self):
+        client, _ = self._make_client()
+        self._login(client)
+
+        with patch(
+            "hydra_code.web.server.credential_store.set_secret",
+            side_effect=PermissionError(13, "Permission denied", "C:\\blocked\\.hydra-code-secrets.json.tmp"),
+        ):
+            r1 = client.post(
+                "/api/models",
+                json={
+                    "name": "perm-fail-1",
+                    "provider": "openai",
+                    "base_url": "https://example.com/v1",
+                    "model_name": "gpt-4o",
+                    "api_key": "sk-test-permission-1234",
+                },
+            )
+        self.assertEqual(r1.status_code, 400)
+        self.assertIn("HYDRA_HOME", r1.json()["detail"])
+        self.assertNotIn("sk-test-permission-1234", r1.text)
+        self.assertEqual(client.get("/api/config").json()["models"], [])
+
+        with patch(
+            "hydra_code.web.server.save_config",
+            side_effect=PermissionError(13, "Permission denied", "C:\\blocked\\.hydra-code.tmp"),
+        ):
+            r2 = client.post(
+                "/api/models",
+                json={
+                    "name": "perm-fail-2",
+                    "provider": "openai",
+                    "base_url": "https://example.com/v1",
+                    "model_name": "gpt-4o",
+                    "api_key": "sk-test-rollback-5678",
+                },
+            )
+        self.assertEqual(r2.status_code, 400)
+        self.assertIn("HYDRA_HOME", r2.json()["detail"])
+        self.assertEqual(client.get("/api/config").json()["models"], [])
+        from hydra_code.credentials import credential_store
+
+        self.assertIsNone(credential_store.get_secret("dpapi:perm-fail-2"))
+

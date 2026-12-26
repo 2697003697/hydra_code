@@ -4,7 +4,7 @@ from typing import Any, Optional
 
 from ..clients.base import ToolDefinition
 from ..todo import TaskStatus, TodoItem, TodoList
-from ..ui import TodoListRenderer, console, ui
+from ..ui import ui
 from .base import Tool, ToolResult
 
 _VALID_STATUSES = {status.value: status for status in TaskStatus}
@@ -93,10 +93,7 @@ class TodoWriteTool(Tool):
 
         total = len(parsed_items)
         completed = sum(1 for item in parsed_items if item.status == TaskStatus.COMPLETED)
-        if ui.is_monitor_active:
-            ui.log_monitor(f"更新任务清单 ({completed}/{total})")
-        elif parsed_items:
-            console.print(TodoListRenderer(self.todo_list))
+        ui.print_todo_list(self.todo_list)
 
         summary_lines = [f"已更新任务清单（{completed}/{total} 已完成）："]
         for item in parsed_items:

@@ -1,6 +1,7 @@
 """第二批工程改进回归测试：Token 窗口与自动压缩、超长输出落盘分页、ripgrep 与分页、批量编辑、后台长任务与 Azure api_version。"""
 
 import json
+import os
 import sys
 from contextlib import redirect_stdout
 from io import StringIO
@@ -61,16 +62,16 @@ class ContextWindowAndAutoCompactTests(IsolatedAsyncioTestCase):
         cfg = parse_config({
             "auto_compact": False,
             "models": {
-                "big": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "deepseek-chat"},
+                "big": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "deepseek-chat"},
                 "override": {
-                    "api_key": "k", "base_url": "https://test.invalid",
+                    "api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid",
                     "model_name": "unknown-custom", "context_window": 64000,
                 },
             },
             "roles": {
                 "fast": "big",
                 "pro": "override",
-                "sonnet": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "gpt-4o", "context_window": 16000},
+                "sonnet": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "gpt-4o", "context_window": 16000},
             },
         })
         self.assertFalse(cfg.auto_compact)
@@ -86,7 +87,7 @@ class ContextWindowAndAutoCompactTests(IsolatedAsyncioTestCase):
             cfg_128k = parse_config({
                 "single_model_mode": True,
                 "default_work_mode": "fast",
-                "models": {"d": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "deepseek-chat"}},
+                "models": {"d": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "deepseek-chat"}},
                 "roles": {"fast": "d"},
             })
             sess_big = ChatSession(cfg_128k, root, interactive=False)
@@ -100,7 +101,7 @@ class ContextWindowAndAutoCompactTests(IsolatedAsyncioTestCase):
                 "single_model_mode": True,
                 "default_work_mode": "fast",
                 "auto_compact": True,
-                "models": {"s": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "gpt-4", "context_window": 8192}},
+                "models": {"s": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "gpt-4", "context_window": 8192}},
                 "roles": {"fast": "s"},
             })
             sess_small = ChatSession(cfg_8k, root, interactive=False)
@@ -360,7 +361,7 @@ class AzureProviderConfigTests(TestCase):
                 "models": {
                     "az": {
                         "provider": "azure",
-                        "api_key": "k",
+                        "api_key_ref": "env:HYDRA_TEST_KEY",
                         "base_url": "https://example.openai.azure.com",
                         "model_name": "dep",
                         "api_version": "2024-10-21",

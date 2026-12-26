@@ -1,6 +1,7 @@
 """Offline regression tests covering tier-1 hardening and tier-2 UX capabilities."""
 
 import json
+import os
 import socket
 from contextlib import asynccontextmanager, redirect_stdout
 from io import StringIO
@@ -408,7 +409,7 @@ class SessionPersistenceAndPipeTests(IsolatedAsyncioTestCase):
             (base / ".venv").mkdir()
             (base / ".venv" / "alpha_skip.py").write_text("x=1\n", encoding="utf-8")
             cfg = parse_config({
-                "models": {"m1": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "m1"}},
+                "models": {"m1": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "m1"}},
             })
             completer = HydraCompleter(base, cfg)
             cmd_items = [x[0] for x in completer.iter_suggestions("/un")]
@@ -425,12 +426,16 @@ class SessionPersistenceAndPipeTests(IsolatedAsyncioTestCase):
             captured.append(prompt)
             session.last_error = "boom"
 
-        with TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)):
+        with (
+            TemporaryDirectory() as root,
+            patch.object(Path, "home", return_value=Path(root)),
+            patch.dict(os.environ, {"HYDRA_TEST_KEY": "test-key"}),
+        ):
             cfg = parse_config({
                 "working_directory": root,
                 "single_model_mode": True,
                 "roles": {"fast": "m1"},
-                "models": {"m1": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "m1"}},
+                "models": {"m1": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "m1"}},
             })
             cli.save_config(cfg)
             with (

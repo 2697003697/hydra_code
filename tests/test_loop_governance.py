@@ -1,5 +1,6 @@
 """Offline regression tests for tiered loop governance and Leader ask_user clarification."""
 
+import os
 import unicodedata
 from contextlib import redirect_stdout
 from io import StringIO
@@ -389,12 +390,16 @@ class UIInteractionAndCLITests(IsolatedAsyncioTestCase):
         assert_clean(buf2.getvalue())
 
     def test_cli_max_turns_does_not_mutate_config_and_rejects_negative(self):
-        with TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)):
+        with (
+            TemporaryDirectory() as root,
+            patch.object(Path, "home", return_value=Path(root)),
+            patch.dict(os.environ, {"HYDRA_TEST_KEY": "test-key"}),
+        ):
             cfg = parse_config({
                 "working_directory": root,
                 "single_model_mode": True,
                 "roles": {"fast": "m1"},
-                "models": {"m1": {"api_key": "k", "base_url": "https://test.invalid", "model_name": "m1"}},
+                "models": {"m1": {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": "m1"}},
             })
             cli.save_config(cfg)
             seen = {}

@@ -36,6 +36,7 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/parallel", "切换到 Parallel 并行模式"),
     ("/auto", "切换到 Auto 自动路由模式"),
     ("/model", "管理模型绑定（list / use）"),
+    ("/key", "安全管理模型 API 密钥（status / set / delete）"),
     ("/yes", "切换自动确认"),
     ("/exit", "退出程序"),
 )
@@ -169,6 +170,27 @@ class HydraCompleter(Completer):  # type: ignore[misc]
                         ]
                     if (len(parts) == 3 and ends_with_space) or (len(parts) == 4 and not ends_with_space):
                         current = "" if ends_with_space else parts[3]
+                        return [
+                            (name, -len(current), profile.model_name or "模型")
+                            for name, profile in self.config.models.items()
+                            if name.startswith(current)
+                        ]
+
+            if cmd == "/key":
+                if (len(parts) == 1 and ends_with_space) or (len(parts) == 2 and not ends_with_space):
+                    current = "" if ends_with_space else parts[1].lower()
+                    return [
+                        (sub, -len(current), desc)
+                        for sub, desc in (
+                            ("status", "查看凭据存储状态"),
+                            ("set", "加密保存模型 API 密钥"),
+                            ("delete", "删除已保存的密钥"),
+                        )
+                        if sub.startswith(current)
+                    ]
+                if len(parts) >= 2 and parts[1].lower() in ("set", "delete"):
+                    if (len(parts) == 2 and ends_with_space) or (len(parts) == 3 and not ends_with_space):
+                        current = "" if ends_with_space else parts[2]
                         return [
                             (name, -len(current), profile.model_name or "模型")
                             for name, profile in self.config.models.items()

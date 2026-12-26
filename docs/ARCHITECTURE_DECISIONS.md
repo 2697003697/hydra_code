@@ -396,3 +396,26 @@ flowchart TD
    - 将固定重试升级为指数退避 + jitter + `Retry-After`（秒数与 HTTP-date）+ 总时长封顶，并分离 connect/read 超时以适配思考模型。
    - 在配置与文档中明确 `provider` 仅承担协议适配（`openai`/`openai-compatible`/`deepseek`/`azure`），开放 Azure `api_version` 配置，消除误导。
    - `/new` 改为原地关闭旧客户端、按需重载配置并保留启动覆盖参数；新增免确认 `todo_write` 工具使单模型/Leader 具备自建任务清单能力；补齐 `--no-color` 与 `NO_COLOR` 同步关闭 Rich 及 `prompt_toolkit` 着色。
+
+---
+
+## 24. 凭据安全存储与 `hydra web` 本地可视化工作台架构决策
+
+针对“配置 API 密钥既不能明文落盘、又不能强迫普通用户折腾系统环境变量”的现实需求，同时为 CLI 与图形化体验提供统一底座，做出以下四项核心决策：
+
+1. **淘汰磁盘明文密钥，采用 Windows DPAPI + `env:`（可选 `keyring`）双轨模型**：
+   - `~/.hydra-code` 仅允许存储非敏感的 `api_key_ref` 引用，不再兼容旧版明文 `api_key` 或保留迁移包袱，从根源上杜绝配置文件被误提交/分享时泄露密钥。
+   - 在 Windows 上通过 `ctypes` 调用内置 `crypt32.CryptProtectData`/`CryptUnprotectData` 实现零额外依赖的本机用户绑定加密文件（`~/.hydra-code-secrets.json`），若系统已安装可用 `keyring` 则自动优先使用 OS 凭据库；同时保留 `env:<VAR_NAME>` 服务于无桌面 CI 与容器部署。
+   - 任何配置 API、连通性测试报错、日志与 Web 事件均贯彻“只写不读与零回显”契约，仅返回 `configured`、`source` 与首尾脱敏 `hint`。
+   - 配置文件、加密凭据与历史会话默认位于用户主目录，同时支持通过 `HYDRA_HOME` 统一重定向至自定义可写目录；原子写盘临时文件统一去除前导点后加单点号前缀（如 `.hydra-code-secrets.json.<id>.tmp`），避免双点号异常命名触发安全策略拦截，且 Web 端保存失败时完整回滚内存状态与新建凭据。
+2. **基于 `ContextVar` 的 UI 代理实现 CLI / Web 双前端零侵入复用同一引擎**：
+   - 核查发现核心编排与工具层对 `ui` 的调用仅收敛在十余个渲染与 4 个阻塞交互方法（`confirm_tool`、`ask_user`、`prompt_loop_intervention`、`confirm_plan_execution`）。
+   - 通过在全局默认 `HydraUI(_is_default_proxy=True)` 上使用 `ContextVar` 转发（同时配合 `_ContextConsole` 按上下文静默终端输出），既保留 `isinstance(ui, HydraUI)` 与既有 `patch.object(ui, ...)` 测试 100% 兼容，又使多个并发异步会话拥有彼此隔离的 `WebUIAdapter` 事件队列与 `Future` 交互桥；`todo_tools.py` 与 `parallel.py` 也同步改用 `ui.print_todo_list()` 消除终端硬编码分支。
+   - `WebUIAdapter.confirm_tool` 复用 `build_tool_preview()` 生成统一 Diff 预览，并在服务端再次拦截高危工具上可能被伪造的 `session` 授权；连接取消/断开时通过 `cancel_pending()` / `close()` 自动释放挂起 `Future` 并按拒绝/中止/取消收尾，防止后台协程永久死锁。
+3. **为本机工作台服务施加四道安全护栏**：
+   - 本地 Web 服务具备本机文件读写、命令执行与密钥写入能力，因此默认强制仅监听回环地址（拒绝 `0.0.0.0` 等非回环绑定），启动时使用 `socket` 预绑定端口避免竞态；
+   - 通过一次性 `bootstrap_token` 兑换 `HttpOnly; SameSite=Strict` 会话 Cookie（浏览器访问 `/?token=...` 后立即 `303` 重定向抹去地址栏令牌，令牌兑换即作废）；
+   - 在 HTTP 中间件与 WebSocket 握手入口统一校验 `Host`、`Sec-Fetch-Site` 与 `Origin`/`Referer`，阻断 DNS 重绑定与恶意网页跨站调用；
+   - 错误响应统一执行 `_redact_secret()` 脱敏，防止上游 SDK 异常文本带回明文密钥。
+4. **前端采用零构建纯静态 ES Modules**：
+   - 相比引入 React/Vite + Node.js 构建链，`hydra_code/web/static/` 下的纯 HTML5 + CSS3 + 原生 ES Modules 可直接随 Python 包分发，离线/内网可用、零额外安装门槛，且更便于代码审查与毕设展示；所有 Markdown 与 Diff 渲染均采用“先全量 HTML 转义、再受限协议解析”的防御式实现，消除 XSS 风险。

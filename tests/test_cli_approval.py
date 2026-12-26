@@ -1,5 +1,6 @@
 """Offline checks for session-only tool approval in the CLI."""
 
+import os
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -20,14 +21,18 @@ class CliApprovalTests(TestCase):
             states.append((session.mode, session.auto_approve))
             self.session = session
 
-        with TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)):
+        with (
+            TemporaryDirectory() as root,
+            patch.object(Path, "home", return_value=Path(root)),
+            patch.dict(os.environ, {"HYDRA_TEST_KEY": "fake"}),
+        ):
             config = parse_config({
                 "working_directory": root,
                 "auto_approve": default,
                 "single_model_mode": True,
                 "roles": {"fast": "first"},
                 "models": {
-                    name: {"api_key": "fake", "base_url": "https://test.invalid", "model_name": name}
+                    name: {"api_key_ref": "env:HYDRA_TEST_KEY", "base_url": "https://test.invalid", "model_name": name}
                     for name in ("first", "second")
                 },
             })

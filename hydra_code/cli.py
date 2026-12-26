@@ -4,6 +4,7 @@ Hydra Code 的主 CLI 入口点。
 
 import argparse
 import asyncio
+import getpass
 import json
 import os
 import sys
@@ -32,6 +33,7 @@ from .codebase import get_smart_context
 from .input_handler import build_prompt_message, create_prompt_session, is_prompt_toolkit_available
 from .orchestration import ModelRole, ROLE_PROFILES
 from . import __version__, session_store, stats
+from .credentials import credential_store
 from .ui import configure_console, console, ui
 
 # 记录原始 Prompt.ask 底层函数，避免 classmethod 每次绑定生成新对象且兼容测试 patch Prompt.ask
@@ -69,6 +71,7 @@ def print_help():
   [cyan]/sessions \\[--all][/cyan] - 列出已保存的会话（默认仅当前目录）
   [cyan]/resume \\[id] \\[--all][/cyan] - 恢复历史会话（默认仅当前目录）
   [cyan]/model[/cyan]       - 管理模型配置（list / use）
+  [cyan]/key \\[cmd][/cyan]  - 安全管理 API 密钥（status / set <model> / delete <model>）
   [cyan]/yes[/cyan]         - 开启/关闭全量自动确认
   [cyan]/exit[/cyan]        - 退出程序
 
@@ -204,11 +207,52 @@ def show_models(config: Config):
             info += f"\n地址：{model.base_url}"
         if model.max_tokens:
             info += f"\n最大 Token：{model.max_tokens}"
+        sec = config.get_model_secret_info(name)
+        if sec["configured"]:
+            info += f"\n凭据：已配置 ({sec['source']} · {sec['hint']})"
+        elif sec["ref"]:
+            info += f"\n凭据：未找到 ({sec['ref']})"
+        else:
+            info += f"\n凭据：未配置（运行 /key set {name} 设置）"
 
         table.add_row(name, model.provider, info)
 
     console.print(table)
-    console.print("\n[dim]用法: /model list 或 /model use <role> <model_name>[/dim]")
+    console.print("\n[dim]用法: /model list 或 /model use <role> <model_name> | /key set <model_name>[/dim]")
+
+
+def show_credentials_status(config: Config) -> None:
+    """展示当前本机加密后端与各模型/内联角色的脱敏凭据状态。"""
+    backend_info = credential_store.get_backend_info()
+    console.print(
+        f"[cyan]当前默认凭据存储后端：[/cyan]{backend_info['backend']}"
+        f"（Windows DPAPI: {'可用' if backend_info['dpapi_available'] else '不可用'}，"
+        f"keyring: {'可用' if backend_info['keyring_available'] else '不可用'}）"
+    )
+    table = Table(title="凭据状态（脱敏）", show_header=True, header_style="bold cyan")
+    table.add_column("条目", style="yellow")
+    table.add_column("引用", style="dim")
+    table.add_column("状态", style="green")
+    table.add_column("脱敏提示", style="white")
+
+    has_row = False
+    for name in config.models:
+        sec = config.get_model_secret_info(name)
+        status = "已配置" if sec["configured"] else "未配置"
+        table.add_row(f"model:{name}", sec["ref"] or "-", status, sec["hint"] or "-")
+        has_row = True
+    for role_name, role_cfg in config.role_configs.items():
+        if role_cfg.use_model or not role_cfg.model_name:
+            continue
+        sec = config.get_role_secret_info(role_name)
+        status = "已配置" if sec["configured"] else "未配置"
+        table.add_row(f"role:{role_name}", sec["ref"] or "-", status, sec["hint"] or "-")
+        has_row = True
+    if not has_row:
+        console.print("[dim]暂无模型定义，可先在 ~/.hydra-code 或 hydra web 工作台中添加模型。[/dim]")
+        return
+    console.print(table)
+    console.print("[dim]用法: /key status | /key set <model_name> | /key delete <model_name>[/dim]")
 
 
 def _create_session(
@@ -502,6 +546,48 @@ async def run_interactive(
                             stats.configure_pricing(config.get_all_role_pricing())
                         else:
                             console.print("[yellow]用法: /model list 或 /model use <role> <model_name>[/yellow]")
+                    elif command == "/key":
+                        key_parts = user_input.split()
+                        if len(key_parts) == 1 or (len(key_parts) == 2 and key_parts[1].lower() == "status"):
+                            show_credentials_status(config)
+                        elif len(key_parts) == 3 and key_parts[1].lower() == "set":
+                            model_name = key_parts[2]
+                            if model_name not in config.models:
+                                console.print(f"[red]配置中未找到模型 '{model_name}'。[/red]")
+                                continue
+                            try:
+                                secret = getpass.getpass("请输入 API 密钥（输入时不回显）: ").strip()
+                            except (EOFError, KeyboardInterrupt):
+                                console.print("[dim]已取消设置。[/dim]")
+                                continue
+                            if not secret:
+                                console.print("[yellow]API 密钥为空，未更改。[/yellow]")
+                                continue
+                            try:
+                                ref = credential_store.set_secret(model_name, secret)
+                            except (RuntimeError, ValueError, OSError) as exc:
+                                console.print(f"保存凭据失败：{exc}", style="red", markup=False)
+                                continue
+                            config.models[model_name].api_key_ref = ref
+                            save_config(config)
+                            session.coordinator.reload_agents()
+                            sec = config.get_model_secret_info(model_name)
+                            console.print(
+                                f"[green]已加密保存模型 '{model_name}' 的 API 密钥（{sec['ref']} · {sec['hint']}）。[/green]"
+                            )
+                        elif len(key_parts) == 3 and key_parts[1].lower() == "delete":
+                            model_name = key_parts[2]
+                            if model_name not in config.models:
+                                console.print(f"[red]配置中未找到模型 '{model_name}'。[/red]")
+                                continue
+                            old_ref = config.models[model_name].api_key_ref
+                            credential_store.delete_secret(old_ref)
+                            config.models[model_name].api_key_ref = None
+                            save_config(config)
+                            session.coordinator.reload_agents()
+                            console.print(f"[green]已清除模型 '{model_name}' 的凭据引用。[/green]")
+                        else:
+                            console.print("[yellow]用法: /key status | /key set <model_name> | /key delete <model_name>[/yellow]")
                     elif command == "/yes":
                         session.auto_approve = not session.auto_approve
                         msg = "自动确认模式已启用" if session.auto_approve else "自动确认模式已禁用"
@@ -759,10 +845,44 @@ async def _run_once(
             await session.aclose()
 
 
+def _run_web_cli(argv: list[str]) -> None:
+    """解析 `hydra web` 子命令参数并启动本地工作台。"""
+    parser = argparse.ArgumentParser(
+        prog="hydra web",
+        description="启动 Hydra Code 本地可视化工作台（仅限本机回环地址访问）",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="监听的回环地址（默认 127.0.0.1）")
+    parser.add_argument("--port", "-p", type=int, default=0, help="监听端口（0 表示自动分配空闲端口）")
+    parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    parser.add_argument("--directory", "-d", type=str, help="初始工作目录")
+    parser.add_argument("--yes", "-y", action="store_true", default=None, help="本次工作台默认开启自动确认")
+    web_args = parser.parse_args(argv)
+
+    from .web.server import run_web_server
+
+    working_dir = Path(web_args.directory) if web_args.directory else Path.cwd()
+    try:
+        run_web_server(
+            host=web_args.host,
+            port=web_args.port,
+            open_browser=not web_args.no_browser,
+            working_dir=working_dir,
+            auto_approve=web_args.yes,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        sys.exit(2)
+
+
 def main():
     """CLI 命令行参数解析与程序启动入口。"""
+    if len(sys.argv) >= 2 and sys.argv[1] == "web":
+        _run_web_cli(sys.argv[2:])
+        return
+
     parser = _HydraArgumentParser(
         description="Hydra Code - 动态多模型 AI 编程助手",
+        epilog="子命令：hydra web [--host 127.0.0.1] [--port 0] [--no-browser] [-d DIR]  启动本地可视化工作台",
         json_errors=_wants_json_output(sys.argv[1:]),
     )
     parser.add_argument(

@@ -13,6 +13,7 @@ import time
 import unicodedata
 from collections import deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Deque, Optional
 
@@ -62,9 +63,34 @@ def is_no_color_env() -> bool:
     return bool(os.environ.get("NO_COLOR", ""))
 
 
+_CURRENT_UI: ContextVar[Optional[Any]] = ContextVar("hydra_current_ui", default=None)
+_SUPPRESS_CONSOLE: ContextVar[bool] = ContextVar("hydra_suppress_console", default=False)
+
+
+class _ContextConsole(Console):
+    """支持按异步上下文静默终端输出，避免 Web 会话污染 CLI 控制台。"""
+
+    def print(self, *objects: Any, **kwargs: Any) -> None:
+        if _SUPPRESS_CONSOLE.get():
+            return
+        super().print(*objects, **kwargs)
+
+
 if not is_no_color_env():
     _enable_windows_vt_mode()
-console = Console(no_color=is_no_color_env())
+console = _ContextConsole(no_color=is_no_color_env())
+
+
+@contextmanager
+def use_ui(backend: Any, *, suppress_console: bool = True):
+    """在当前异步任务或线程上下文内临时切换 UI 后端，退出时自动恢复。"""
+    ui_token = _CURRENT_UI.set(backend)
+    console_token = _SUPPRESS_CONSOLE.set(suppress_console)
+    try:
+        yield backend
+    finally:
+        _SUPPRESS_CONSOLE.reset(console_token)
+        _CURRENT_UI.reset(ui_token)
 
 
 def configure_console(*, no_color: bool = False) -> None:
@@ -555,13 +581,84 @@ class LiveStreamSession:
         self.renderer.update_tool(tool_name, args_chunk)
 
 
+def build_tool_preview(
+    name: str,
+    args: dict,
+    working_dir: str,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """构建工具调用的摘要信息行与带样式的变更预览行，供终端与 Web 审批共用。"""
+    lines: list[str] = []
+    preview_lines: list[tuple[str, str]] = []
+    if name == "run_command":
+        lines.append(f"完整命令：{args.get('command', '')}")
+    else:
+        for key in ("file_path", "path", "directory_path", "source", "destination", "pattern", "url"):
+            if key in args:
+                lines.append(f"{key}：{args[key]}")
+        if name == "write_file":
+            target = args.get("file_path") or args.get("path")
+            new_content = args.get("content")
+            if isinstance(target, str) and target:
+                target_path = Path(target)
+                if not target_path.is_absolute():
+                    target_path = Path(working_dir) / target
+                exists = target_path.exists()
+                lines.append("操作类型：覆盖已有文件" if exists else "操作类型：创建文件")
+                if exists and isinstance(new_content, str):
+                    try:
+                        if target_path.is_file() and target_path.stat().st_size <= 100_000:
+                            old_text = target_path.read_text(encoding="utf-8", errors="replace")
+                            preview_lines = _build_diff_preview(old_text, new_content, max_lines=20)
+                    except OSError:
+                        pass
+                elif not exists and isinstance(new_content, str):
+                    raw_lines = new_content.splitlines()
+                    lines.append(f"写入行数：{len(raw_lines)}")
+                    for sample in raw_lines[:10]:
+                        preview_lines.append((f"+ {_visible(sample[:120])}", "green"))
+                    if len(raw_lines) > 10:
+                        preview_lines.append((f"... 其余 {len(raw_lines) - 10} 行已省略", "dim"))
+        elif name == "edit_file":
+            edits = args.get("edits")
+            if isinstance(edits, list) and edits:
+                lines.append(f"批量编辑段数：{len(edits)}")
+                for idx, item in enumerate(edits, 1):
+                    if not isinstance(item, dict):
+                        continue
+                    old_text = item.get("old_content") if "old_content" in item else item.get("old_str")
+                    new_text = item.get("new_content") if "new_content" in item else item.get("new_str")
+                    if isinstance(old_text, str) and isinstance(new_text, str):
+                        if len(preview_lines) >= 24:
+                            preview_lines.append(("... 其余编辑预览已省略", "dim"))
+                            break
+                        preview_lines.append((f"--- 第 {idx} 处 ---", "cyan"))
+                        seg = _build_diff_preview(old_text, new_text, max_lines=max(2, 24 - len(preview_lines)))
+                        preview_lines.extend(seg)
+            else:
+                old_text = args.get("old_content") if "old_content" in args else args.get("old_str")
+                new_text = args.get("new_content") if "new_content" in args else args.get("new_str")
+                if isinstance(old_text, str) and isinstance(new_text, str):
+                    preview_lines = _build_diff_preview(old_text, new_text, max_lines=24)
+    return lines, preview_lines
+
+
 class HydraUI:
     """Hydra Code 统一终端界面管理器。"""
 
-    def __init__(self):
+    def __init__(self, *, _is_default_proxy: bool = False):
+        self._is_default_proxy = _is_default_proxy
         self._thinking = False
         self._monitor: Optional[Live] = None
         self._monitor_obj: Any = None
+
+    def __getattribute__(self, name: str) -> Any:
+        # 仅全局默认实例在 ContextVar 生效时转发，保留 isinstance 与 patch.object 兼容性
+        if name != "_is_default_proxy" and not name.startswith("__"):
+            if object.__getattribute__(self, "_is_default_proxy"):
+                active = _CURRENT_UI.get()
+                if active is not None:
+                    return getattr(active, name)
+        return object.__getattribute__(self, name)
 
     @property
     def is_monitor_active(self) -> bool:
@@ -570,6 +667,14 @@ class HydraUI:
     def log_monitor(self, message: str) -> None:
         if self._monitor_obj is not None and hasattr(self._monitor_obj, "add_log"):
             self._monitor_obj.add_log(message)
+
+    def print_todo_list(self, todo_list: TodoList) -> None:
+        if self.is_monitor_active:
+            total = len(todo_list.items)
+            completed = sum(1 for item in todo_list.items if item.status == TaskStatus.COMPLETED)
+            self.log_monitor(f"更新任务清单 ({completed}/{total})")
+        elif todo_list.items:
+            console.print(TodoListRenderer(todo_list))
 
     def create_live_session(self) -> LiveStreamSession:
         # 监控面板活跃时禁止再嵌套第二个 Live
@@ -891,58 +996,8 @@ class HydraUI:
 
         risk_level, risk_reason = assess_tool_risk(name, args, working_dir)
         _, scope_label = get_session_allow_scope(name, args)
-        lines = [f"请求角色：{role}", f"执行工具：{name}", f"工作目录：{working_dir}"]
-        preview_lines: list[tuple[str, str]] = []
-        if name == "run_command":
-            lines.append(f"完整命令：{args.get('command', '')}")
-        else:
-            for key in ("file_path", "path", "directory_path", "source", "destination", "pattern", "url"):
-                if key in args:
-                    lines.append(f"{key}：{args[key]}")
-            if name == "write_file":
-                target = args.get("file_path") or args.get("path")
-                new_content = args.get("content")
-                if isinstance(target, str) and target:
-                    target_path = Path(target)
-                    if not target_path.is_absolute():
-                        target_path = Path(working_dir) / target
-                    exists = target_path.exists()
-                    lines.append("操作类型：覆盖已有文件" if exists else "操作类型：创建文件")
-                    if exists and isinstance(new_content, str):
-                        try:
-                            if target_path.is_file() and target_path.stat().st_size <= 100_000:
-                                old_text = target_path.read_text(encoding="utf-8", errors="replace")
-                                preview_lines = _build_diff_preview(old_text, new_content, max_lines=20)
-                        except OSError:
-                            pass
-                    elif not exists and isinstance(new_content, str):
-                        raw_lines = new_content.splitlines()
-                        lines.append(f"写入行数：{len(raw_lines)}")
-                        for sample in raw_lines[:10]:
-                            preview_lines.append((f"+ {_visible(sample[:120])}", "green"))
-                        if len(raw_lines) > 10:
-                            preview_lines.append((f"... 其余 {len(raw_lines) - 10} 行已省略", "dim"))
-            elif name == "edit_file":
-                edits = args.get("edits")
-                if isinstance(edits, list) and edits:
-                    lines.append(f"批量编辑段数：{len(edits)}")
-                    for idx, item in enumerate(edits, 1):
-                        if not isinstance(item, dict):
-                            continue
-                        old_text = item.get("old_content") if "old_content" in item else item.get("old_str")
-                        new_text = item.get("new_content") if "new_content" in item else item.get("new_str")
-                        if isinstance(old_text, str) and isinstance(new_text, str):
-                            if len(preview_lines) >= 24:
-                                preview_lines.append(("... 其余编辑预览已省略", "dim"))
-                                break
-                            preview_lines.append((f"--- 第 {idx} 处 ---", "cyan"))
-                            seg = _build_diff_preview(old_text, new_text, max_lines=max(2, 24 - len(preview_lines)))
-                            preview_lines.extend(seg)
-                else:
-                    old_text = args.get("old_content") if "old_content" in args else args.get("old_str")
-                    new_text = args.get("new_content") if "new_content" in args else args.get("new_str")
-                    if isinstance(old_text, str) and isinstance(new_text, str):
-                        preview_lines = _build_diff_preview(old_text, new_text, max_lines=24)
+        detail_lines, preview_lines = build_tool_preview(name, args, working_dir)
+        lines = [f"请求角色：{role}", f"执行工具：{name}", f"工作目录：{working_dir}", *detail_lines]
 
         details = Text()
         if risk_level == "high":
@@ -1103,4 +1158,4 @@ class HydraUI:
         ))
 
 
-ui = HydraUI()
+ui = HydraUI(_is_default_proxy=True)

@@ -40,7 +40,7 @@ from ..tools import READ_ONLY_TOOLS, ToolRegistry, ToolResult
 from ..tools.base import is_readonly_command
 from .. import stats
 from ..todo import TodoList, TaskStatus as TodoStatus
-from ..ui import console, ui, TodoListRenderer
+from ..ui import console, ui
 
 MAX_HELP_CALLS_PER_MODULE = 2
 MAX_HELPER_STEPS = 4
@@ -454,7 +454,7 @@ class ParallelCollaborator:
         ui.print_phase("整合验证", f"{integrator_label} 整合所有模块")
         result = await self._integrate_modules(user_request, context)
         
-        console.print(TodoListRenderer(self.todo_list))
+        ui.print_todo_list(self.todo_list)
         
         return result
     
@@ -628,7 +628,7 @@ class ParallelCollaborator:
                     content=f"{module.name}: {module.description}", 
                     id=module.name
                 )
-            console.print(TodoListRenderer(self.todo_list))
+            ui.print_todo_list(self.todo_list)
             
             return self.architecture
             

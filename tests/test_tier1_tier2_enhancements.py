@@ -354,7 +354,7 @@ class PricingSessionStatsAndJsonOutputTests(IsolatedAsyncioTestCase):
             cfg = parse_config({
                 "models": {
                     "m-fast": {
-                        "api_key": "k",
+                        "api_key_ref": "env:HYDRA_TEST_KEY",
                         "base_url": "https://test.invalid",
                         "model_name": "fast-m",
                         "input_price_per_1m": 1.0,
@@ -363,7 +363,7 @@ class PricingSessionStatsAndJsonOutputTests(IsolatedAsyncioTestCase):
                         "currency": "USD",
                     },
                     "m-plain": {
-                        "api_key": "k",
+                        "api_key_ref": "env:HYDRA_TEST_KEY",
                         "base_url": "https://test.invalid",
                         "model_name": "plain-m",
                     },
@@ -397,14 +397,18 @@ class PricingSessionStatsAndJsonOutputTests(IsolatedAsyncioTestCase):
             stats.reset_session_stats()
 
     def test_cli_output_format_json_and_interactive_rejection(self):
-        with TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)):
+        with (
+            TemporaryDirectory() as root,
+            patch.object(Path, "home", return_value=Path(root)),
+            patch.dict(os.environ, {"HYDRA_TEST_KEY": "test-key"}),
+        ):
             cfg = parse_config({
                 "working_directory": root,
                 "single_model_mode": True,
                 "roles": {"fast": "m1"},
                 "models": {
                     "m1": {
-                        "api_key": "k",
+                        "api_key_ref": "env:HYDRA_TEST_KEY",
                         "base_url": "https://test.invalid",
                         "model_name": "m1",
                         "input_price_per_1m": 1.0,

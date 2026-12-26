@@ -1,6 +1,7 @@
 """Offline regression tests for the tiered Leader-Worker architecture."""
 
 import asyncio
+import os
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -324,20 +325,23 @@ class LeaderArchitectureTests(IsolatedAsyncioTestCase):
         config = parse_config({
             "models": {
                 "m-fast": {
-                    "api_key": "k",
+                    "api_key_ref": "env:HYDRA_TEST_KEY",
                     "base_url": "https://test.invalid",
                     "model_name": "fast-model",
                     "description": "fast desc",
                 },
                 "m-opus": {
-                    "api_key": "k",
+                    "api_key_ref": "env:HYDRA_TEST_KEY",
                     "base_url": "https://test.invalid",
                     "model_name": "opus-model",
                 },
             },
             "roles": {"chat": "m-fast", "fast": "m-fast", "opus": "m-opus"},
         })
-        with patch("hydra_code.orchestration.coordinator.create_client"):
+        with (
+            patch.dict(os.environ, {"HYDRA_TEST_KEY": "test-key"}),
+            patch("hydra_code.orchestration.coordinator.create_client"),
+        ):
             coordinator = DynamicCoordinator(config, str(self.root))
         self.assertEqual(set(coordinator.agents.keys()), {ModelRole.FAST, ModelRole.OPUS})
 

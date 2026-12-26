@@ -2,7 +2,14 @@
 
 所有重要变更将在此文件中记录。
 
-## [未发布]
+## [2.0.0] - 2026-12-26
+
+### 凭据安全与本地工作台（`hydra web`）
+
+- **零明文凭据安全存储（破坏性变更，Phase 1）**：新增 `hydra_code/credentials.py`（`CredentialStore`），支持 Windows 原生 DPAPI 零依赖加密文件（`~/.hydra-code-secrets.json`）、`env:<变量名>`（CI/容器）与可选系统 `keyring`；`config.py` 移除旧明文 `api_key` 支持，配置文件仅解析与写入 `api_key_ref`（升级前需通过 `/key set` 或 `hydra web` 重新录入或改为 `env:` 引用）；支持 `HYDRA_HOME` 自定义配置/凭据/会话目录，修复原子写临时文件双点号前缀并增强 Web 端写盘失败回滚与权限排查提示；CLI 新增 `/key status | set <model> | delete <model>`（`getpass` 掩码录入）并在 `/model list` 中脱敏展示凭据状态。
+- **`ContextVar` UI 代理与事件适配器（Phase 2）**：`hydra_code/ui.py` 新增 `_CURRENT_UI` / `_SUPPRESS_CONSOLE` 上下文变量、`_ContextConsole`、`use_ui()` 与共享预览函数 `build_tool_preview()`，在零破坏既有 `HydraUI` 与单测 mock 的前提下支持并发多会话隔离；`todo_tools.py` 与 `parallel.py` 统一走 `ui.print_todo_list()`；新增 `hydra_code/web/ui_adapter.py` 将流式思考/正文、Leader/Parallel 看板、Todo 清单及 4 类阻塞交互桥接为事件队列与异步 `Future`（高危操作在服务端再次拒绝伪造 `session` 授权，`cancel_pending()` / `close()` 安全释放挂起交互）。
+- **`hydra web` 本地后端与四道安全护栏（Phase 3）**：新增 `fastapi` + `uvicorn` 依赖、`hydra_code/web/server.py` 与 `hydra web` CLI 子命令；强制仅绑定回环地址、一次性引导令牌兑换 `HttpOnly; SameSite=Strict` 会话 Cookie、校验 `Host`/`Origin`/`Referer`/`Sec-Fetch-Site` 防御 DNS 重绑定与 CSRF，并在模型测通等全部输出中对密钥做零回显与错误脱敏；提供模型 CRUD、角色与全局设置、会话管理、Diff/Undo、Compact、`@文件` 检索与 `/ws/session` 双向实时协作接口。
+- **零构建静态工作台前端（Phase 4）**：新增 `hydra_code/web/static/`（`index.html`、`styles.css`、`render.js`、`app.js`，纯 HTML/CSS/原生 ES Modules，零外部 CDN 与 Node.js 依赖），实现暗/亮主题三栏工作台、安全 Markdown 渲染与代码块复制、嵌入式协作看板、彩色 Diff 交互审批与高危预警卡片、`ask_user`/环路停滞/`/plan` 卡片、`@文件` 补全、模型与凭据配置中心以及 Token/费用仪表盘。
 
 ### 上下文窗口、工具输出落盘、并发只读与长任务能力
 

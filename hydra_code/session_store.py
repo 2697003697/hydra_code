@@ -22,8 +22,10 @@ _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 
 def get_sessions_dir() -> Path:
-    """动态返回会话存储目录路径（便于测试覆盖 Path.home）。"""
-    return Path.home() / SESSIONS_DIR_NAME
+    """动态返回会话存储目录路径（支持 HYDRA_HOME 覆盖，默认位于用户主目录）。"""
+    override = os.environ.get("HYDRA_HOME", "").strip()
+    base = Path(override).expanduser() if override else Path.home()
+    return base / SESSIONS_DIR_NAME
 
 
 def generate_session_id() -> str:

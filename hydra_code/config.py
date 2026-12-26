@@ -6,11 +6,14 @@ Hydra Code 配置管理。
 import math
 import os
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 import yaml
+
+from .credentials import credential_store, is_valid_secret_ref
 
 
 def _parse_bool(value: Any, default: bool) -> bool:
@@ -103,7 +106,7 @@ class RoleConfig:
     """角色配置。"""
     role: str
     provider: str = "openai"
-    api_key: Optional[str] = None
+    api_key_ref: Optional[str] = None
     base_url: Optional[str] = None
     model_name: Optional[str] = None
     max_tokens: Optional[int] = None
@@ -123,7 +126,7 @@ class ModelProfile:
     """可复用的模型配置项。"""
     name: str
     provider: str = "openai"
-    api_key: Optional[str] = None
+    api_key_ref: Optional[str] = None
     base_url: Optional[str] = None
     model_name: Optional[str] = None
     max_tokens: Optional[int] = None
@@ -214,7 +217,7 @@ class Config:
             model = self.models.get(config.use_model)
             if model:
                 return (
-                    model.api_key,
+                    credential_store.get_secret(model.api_key_ref),
                     model.base_url,
                     model.model_name,
                     model.provider,
@@ -223,7 +226,29 @@ class Config:
                 )
             return None, None, None, None, None
 
-        return config.api_key, config.base_url, config.model_name, config.provider, config.max_tokens
+        return (
+            credential_store.get_secret(config.api_key_ref),
+            config.base_url,
+            config.model_name,
+            config.provider,
+            config.max_tokens,
+        )
+
+    def get_model_secret_info(self, model_name: str) -> dict[str, Any]:
+        """返回指定模型的脱敏凭据状态。"""
+        model = self.models.get(model_name)
+        if not model:
+            return {"configured": False, "ref": "", "source": "none", "hint": ""}
+        return credential_store.describe_ref(model.api_key_ref)
+
+    def get_role_secret_info(self, role: str) -> dict[str, Any]:
+        """返回指定角色的脱敏凭据状态。"""
+        cfg = self.role_configs.get(role.lower())
+        if not cfg:
+            return {"configured": False, "ref": "", "source": "none", "hint": ""}
+        if cfg.use_model:
+            return self.get_model_secret_info(cfg.use_model)
+        return credential_store.describe_ref(cfg.api_key_ref)
 
     def get_role_description(self, role: str) -> str:
         """获取角色关联模型的描述文本。"""
@@ -261,16 +286,9 @@ class Config:
         return result
 
     def has_role_configured(self, role: str) -> bool:
-        """判断指定角色是否具备完整的 API 配置。"""
-        config = self.role_configs.get(role.lower())
-        if not config:
-            return False
-
-        if config.use_model:
-            model = self.models.get(config.use_model)
-            return bool(model and model.api_key and model.base_url and model.model_name)
-
-        return bool(config.api_key and config.base_url and config.model_name)
+        """判断指定角色是否具备完整的 API 配置与可解析凭据。"""
+        api_key, base_url, model_name, _, _ = self.get_role_config(role)
+        return bool(api_key and base_url and model_name)
 
     def get_role_timeout(self, role: str) -> float:
         """按 角色 -> 模型库 -> 全局 -> 默认 120s 解析请求超时秒数。"""
@@ -325,8 +343,10 @@ CONFIG_FILE_NAME = ".hydra-code"
 
 
 def get_config_path() -> Path:
-    """返回配置文件路径（固定为 ~/.hydra-code）。"""
-    return Path.home() / CONFIG_FILE_NAME
+    """返回配置文件路径（支持 HYDRA_HOME 覆盖，默认位于 ~/.hydra-code）。"""
+    override = os.environ.get("HYDRA_HOME", "").strip()
+    base = Path(override).expanduser() if override else Path.home()
+    return base / CONFIG_FILE_NAME
 
 
 def _apply_private_file_permissions(path: Path) -> None:
@@ -372,10 +392,12 @@ def parse_config(data: dict) -> Config:
         for name, model_data in raw_models.items():
             if not isinstance(model_data, dict):
                 continue
+            raw_ref = model_data.get("api_key_ref")
+            api_key_ref = raw_ref.strip() if is_valid_secret_ref(raw_ref) else None
             models[str(name)] = ModelProfile(
                 name=str(name),
                 provider=str(model_data.get("provider") or "openai"),
-                api_key=model_data.get("api_key"),
+                api_key_ref=api_key_ref,
                 base_url=model_data.get("base_url"),
                 model_name=model_data.get("model_name"),
                 max_tokens=_parse_optional_positive_int(model_data.get("max_tokens")),
@@ -407,11 +429,13 @@ def parse_config(data: dict) -> Config:
                     use_model=role_data.strip() or None,
                 )
             elif isinstance(role_data, dict):
-                # 内联格式：角色名: { provider, api_key, base_url, model_name, max_tokens }
+                # 内联格式：角色名: { provider, api_key_ref, base_url, model_name, max_tokens }
+                raw_ref = role_data.get("api_key_ref")
+                api_key_ref = raw_ref.strip() if is_valid_secret_ref(raw_ref) else None
                 role_configs[role_key] = RoleConfig(
                     role=role_key,
                     provider=str(role_data.get("provider") or "openai"),
-                    api_key=role_data.get("api_key"),
+                    api_key_ref=api_key_ref,
                     base_url=role_data.get("base_url"),
                     model_name=role_data.get("model_name"),
                     max_tokens=_parse_optional_positive_int(role_data.get("max_tokens")),
@@ -475,10 +499,11 @@ def save_config(config: Config) -> None:
         for name, model in config.models.items():
             model_data: dict[str, Any] = {
                 "provider": model.provider,
-                "api_key": model.api_key,
                 "base_url": model.base_url,
                 "model_name": model.model_name,
             }
+            if model.api_key_ref and is_valid_secret_ref(model.api_key_ref):
+                model_data["api_key_ref"] = model.api_key_ref.strip()
             if model.max_tokens:
                 model_data["max_tokens"] = model.max_tokens
             if model.description:
@@ -510,8 +535,8 @@ def save_config(config: Config) -> None:
             data["roles"][role_name] = role_config.use_model
         else:
             role_data: dict[str, Any] = {}
-            if role_config.api_key:
-                role_data["api_key"] = role_config.api_key
+            if role_config.api_key_ref and is_valid_secret_ref(role_config.api_key_ref):
+                role_data["api_key_ref"] = role_config.api_key_ref.strip()
             if role_config.base_url:
                 role_data["base_url"] = role_config.base_url
             if role_config.model_name:
@@ -542,9 +567,23 @@ def save_config(config: Config) -> None:
                 role_data["provider"] = role_config.provider
             data["roles"][role_name] = role_data
 
-    with open(config_path, "w", encoding="utf-8") as f:
-        yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-    _apply_private_file_permissions(config_path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    content = yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    tmp_path = config_path.parent / f".{config_path.name.lstrip('.')}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        _apply_private_file_permissions(tmp_path)
+        os.replace(tmp_path, config_path)
+        _apply_private_file_permissions(config_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def create_sample_config() -> None:
@@ -554,7 +593,9 @@ def create_sample_config() -> None:
         return
 
     sample_config = """# Hydra Code 配置文件
-# 路径：~/.hydra-code，请将占位 API 密钥替换为你的真实配置，切勿提交到版本库。
+# 路径：~/.hydra-code。此文件不存放明文 API 密钥，仅允许 api_key_ref 引用：
+# - 本机加密存储：在交互模式运行 /key set <模型名>（Windows DPAPI 加密）或使用 hydra web 工作台配置；
+# - CI / 容器环境：使用 env:<环境变量名> 引用。
 # 说明：provider 仅用于协议适配，目前支持 openai / openai-compatible / deepseek / azure；
 # 其他兼容 OpenAI 协议的服务商统一填 provider: "openai" 并配置对应的 base_url。
 
@@ -582,7 +623,7 @@ roles:
 models:
   deepseek-chat:
     provider: "deepseek"
-    api_key: "sk-..."
+    api_key_ref: "env:DEEPSEEK_API_KEY"
     base_url: "https://api.deepseek.com/v1"
     model_name: "deepseek-chat"
     description: "DeepSeek 官方 OpenAI 兼容接口"
@@ -597,7 +638,7 @@ models:
 
   qwen-plus:
     provider: "openai"
-    api_key: "sk-..."
+    api_key_ref: "env:DASHSCOPE_API_KEY"
     base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
     model_name: "qwen-plus"
     description: "通义千问 OpenAI 兼容接口"
@@ -605,7 +646,7 @@ models:
 
   glm-4:
     provider: "openai"
-    api_key: "..."
+    api_key_ref: "env:ZHIPU_API_KEY"
     base_url: "https://open.bigmodel.cn/api/paas/v4"
     model_name: "glm-4-plus"
     description: "智谱 GLM OpenAI 兼容接口"
@@ -613,7 +654,7 @@ models:
 
   azure-openai:
     provider: "azure"
-    api_key: "..."
+    api_key_ref: "env:AZURE_OPENAI_API_KEY"
     base_url: "https://your-resource.openai.azure.com"
     model_name: "your-deployment-name"
     api_version: "2024-05-01-preview"
