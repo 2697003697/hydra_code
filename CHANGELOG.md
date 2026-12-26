@@ -2,6 +2,15 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.1.0] - 2026-12-26
+
+### Claude 风格二栏工作台重构与四档权限模式
+
+- **温暖双栏视觉与自适应布局**：`hydra web` 静态工作台切换为暖象牙白默认亮色主题（`data-theme="light"`，可切换暖炭灰暗色主题）与陶土色强调色，引入衬线标题与 SVG 图标并移除常驻右侧配置栏；新增左侧可拖拽调整宽度（`200–420px`，双击恢复默认、支持键盘方向键微调）且可收起的侧边栏（`Ctrl+B`，布局持久化于 `hydra-layout-v2`），配合原生 CSS Container Queries（`@container`）实现侧栏与主区内容自适应，并支持窄屏抽屉与回到底部按钮。
+- **左下角设置弹窗与交互直觉优化**：将原常驻右侧的模型与凭据、角色映射、全局参数及统计与变更整合至左下角「设置」双栏弹窗（`Ctrl+,`），表单开关改为拨动开关；移除与 `/plan` 重复的输入框规划发送按钮及复选框，在输入框底栏提供两个上弹胶囊选择器，直接展示当前选中的权限模式与协作模式（切换规划模式不再自动发送，在规划模式下提交自动走规划流程），顶栏精简展示 Token 胶囊、`Diff / Undo` 与「压缩对话」。
+- **后端四档互斥权限状态机**：`ToolRegistry`（`hydra_code/tools/base.py`）、`ChatSession` 与 `hydra_code/web/server.py` 统一新增 `permission_mode`（`plan` / `review` / `auto` / `turbo`），保留 `plan_mode` 与 `auto_approve` 兼容属性；其中 `auto` 仅自动放行工作区常规文件修改工具（`write_file`、`edit_file`、`create_directory`、`move_file`、`copy_file`），高危操作、非只读 `run_command`、`fetch_url` 与敏感文件读取仍须人工确认；在 Web 端批准规划方案执行后自动恢复切换规划前的非规划权限档位（`last_non_plan_permission_mode`）。
+- **渲染与回归测试补齐**：`render.js` 补充 HTML 转义后的 Markdown 水平分割线（`---`/`***`/`___`）渲染；`tests/test_web_server.py` 更新静态工作台断言并新增 `test_four_permission_modes_enforcement_and_api` 覆盖四档权限状态机与 API 校验。
+
 ## [2.0.0] - 2026-12-26
 
 ### 凭据安全与本地工作台（`hydra web`）

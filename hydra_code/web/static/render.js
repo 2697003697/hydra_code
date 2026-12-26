@@ -91,6 +91,13 @@ export function renderMarkdown(source) {
       continue;
     }
 
+    if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+      flushParagraph();
+      closeList();
+      out.push("<hr>");
+      continue;
+    }
+
     const quote = line.match(/^>\s?(.*)$/);
     if (quote) {
       flushParagraph();

@@ -400,8 +400,21 @@ class WebServerTests(unittest.TestCase):
         self.assertEqual(index_resp.status_code, 200)
         self.assertIn("no-store", index_resp.headers.get("cache-control", "").lower())
         self.assertIn("Hydra Code", index_resp.text)
+        self.assertIn('data-theme="light"', index_resp.text)
         self.assertIn("/static/styles.css", index_resp.text)
         self.assertIn("/static/app.js", index_resp.text)
+        for element_id in (
+            "leftResizer",
+            "toggleLeftSidebarBtn",
+            "openSettingsBtn",
+            "settingsModal",
+            "permMenuBtn",
+            "collabMenuBtn",
+            "scrollBottomBtn",
+        ):
+            self.assertIn(f'id="{element_id}"', index_resp.text)
+        for removed_id in ("planSendBtn", "rightResizer"):
+            self.assertNotIn(f'id="{removed_id}"', index_resp.text)
 
         for path, expected_mime in (
             ("/static/styles.css", "text/css"),
@@ -412,6 +425,49 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 200, msg=path)
             self.assertIn(expected_mime, resp.headers.get("content-type", "").lower(), msg=path)
             self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+
+    def test_four_permission_modes_enforcement_and_api(self):
+        client, app = self._make_client()
+        self._login(client)
+        registry = app.state.workbench.session.coordinator.tool_registry
+        wd = str(self.work_dir)
+
+        # 默认 B 方案（review）：只读免确认，写入/命令/高危均需确认
+        self.assertEqual(client.get("/api/state").json()["permission_mode"], "review")
+        self.assertFalse(registry._needs_approval("read_file", "readonly", {"file_path": "main.py"}))
+        self.assertTrue(registry._needs_approval("write_file", "standard", {"file_path": "main.py"}))
+        self.assertTrue(registry._needs_approval("run_command", "standard", {"command": "pytest"}))
+        self.assertTrue(registry._needs_approval("delete_file", "high", {"file_path": "main.py"}))
+
+        # 自动模式：自动放行工作区常规文件编辑，但仍拦截命令、联网、敏感读取与高危操作
+        r_auto = client.put("/api/session/mode", json={"permission_mode": "auto"})
+        self.assertEqual(r_auto.status_code, 200)
+        self.assertEqual(r_auto.json()["state"]["permission_mode"], "auto")
+        self.assertFalse(registry._needs_approval("write_file", "standard", {"file_path": "main.py"}))
+        self.assertFalse(registry._needs_approval("edit_file", "standard", {"file_path": "main.py"}))
+        self.assertTrue(registry._needs_approval("run_command", "standard", {"command": "pytest"}))
+        self.assertTrue(registry._needs_approval("fetch_url", "standard", {"url": "https://example.com"}))
+        self.assertTrue(registry._needs_approval("read_file", "standard", {"file_path": ".env"}))
+        self.assertTrue(registry._needs_approval("delete_file", "high", {"file_path": "main.py"}))
+
+        # 极速模式：全量免确认
+        r_turbo = client.put("/api/session/mode", json={"permission_mode": "turbo"})
+        self.assertEqual(r_turbo.status_code, 200)
+        self.assertEqual(r_turbo.json()["state"]["permission_mode"], "turbo")
+        self.assertFalse(registry._needs_approval("delete_file", "high", {"file_path": "main.py"}))
+        self.assertFalse(registry._needs_approval("run_command", "standard", {"command": "pytest"}))
+
+        # 规划模式：只读标志开启且关闭免确认
+        r_plan = client.put("/api/session/mode", json={"permission_mode": "plan"})
+        self.assertEqual(r_plan.status_code, 200)
+        self.assertEqual(r_plan.json()["state"]["permission_mode"], "plan")
+        self.assertTrue(registry.plan_mode)
+        self.assertFalse(registry.auto_approve)
+        self.assertEqual(app.state.workbench.last_non_plan_permission_mode, "turbo")
+        self.assertTrue(wd)
+
+        bad_mode = client.put("/api/session/mode", json={"permission_mode": "invalid"})
+        self.assertEqual(bad_mode.status_code, 400)
 
     def test_storage_permission_error_returns_hint_and_rolls_back(self):
         client, _ = self._make_client()

@@ -16,23 +16,71 @@ const LEADER_STATUS_LABELS = {
   failed: "失败",
 };
 
+const PERMISSION_MODES = [
+  {
+    id: "plan",
+    label: "规划模式",
+    desc: "只读调研代码，先输出方案待确认后执行",
+  },
+  {
+    id: "review",
+    label: "请求审查",
+    desc: "本地只读自动放行，修改与命令每次确认",
+  },
+  {
+    id: "auto",
+    label: "自动模式",
+    desc: "自动放行工作区文件编辑，高危/命令/敏感文件仍确认",
+  },
+  {
+    id: "turbo",
+    label: "极速模式",
+    desc: "全部工具免确认直接执行（请确认目录可信）",
+  },
+];
+
+const COLLAB_MODES = [
+  { id: "auto", label: "Auto", desc: "按任务复杂度自动分流" },
+  { id: "leader", label: "Leader", desc: "旗舰统筹规划，经济模型执行" },
+  { id: "parallel", label: "Parallel", desc: "按模块分批并发实现与整合" },
+];
+
+const SINGLE_MODEL_MODES = [
+  { id: "fast", label: "Fast", desc: "轻量经济档单模型" },
+  { id: "pro", label: "Pro", desc: "均衡主力档单模型" },
+  { id: "sonnet", label: "Sonnet", desc: "强编码调试档单模型" },
+  { id: "opus", label: "Opus", desc: "旗舰统筹档单模型" },
+];
+
+const LAYOUT_STORAGE_KEY = "hydra-layout-v2";
+const DEFAULT_LEFT_W = 260;
+const MIN_LEFT_W = 200;
+const MAX_LEFT_W = 420;
+const MIN_MAIN_W = 400;
+const DRAWER_BREAKPOINT = 820;
+
 const appState = {
   config: null,
   session: null,
   sessions: [],
   corrupted: [],
+  showAllSessions: false,
+  credMode: "local",
   ws: null,
   wsRetries: 0,
   wsStopped: false,
   reconnectTimer: null,
   authFailed: false,
   running: false,
-  currentTurnEl: null,
   currentAssistant: null,
   turnHadStreamContent: false,
   monitorSnapshot: null,
   todoSnapshot: null,
   modelTests: {},
+  layout: {
+    leftWidth: DEFAULT_LEFT_W,
+    leftCollapsed: false,
+  },
   atState: {
     active: false,
     items: [],
@@ -55,25 +103,149 @@ function showToast(message, kind = "info") {
 }
 
 function setTheme(theme) {
-  const next = theme === "light" ? "light" : "dark";
+  const next = theme === "dark" ? "dark" : "light";
   document.documentElement.setAttribute("data-theme", next);
   try {
     localStorage.setItem("hydra-theme", next);
   } catch {
     // 忽略受限环境下的 localStorage 写入失败
   }
-  const btn = $("themeToggleBtn");
-  if (btn) btn.textContent = next === "dark" ? "☀" : "☾";
 }
 
 function initTheme() {
-  let saved = "dark";
+  let saved = "light";
   try {
-    saved = localStorage.getItem("hydra-theme") || "dark";
+    saved = localStorage.getItem("hydra-theme") || "light";
   } catch {
-    saved = "dark";
+    saved = "light";
   }
   setTheme(saved);
+}
+
+function isDrawerViewport() {
+  return window.innerWidth <= DRAWER_BREAKPOINT;
+}
+
+function clamp(val, min, max) {
+  return Math.min(max, Math.max(min, val));
+}
+
+function loadLayout() {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return;
+    if (Number.isFinite(parsed.leftWidth)) appState.layout.leftWidth = parsed.leftWidth;
+    if (typeof parsed.leftCollapsed === "boolean") appState.layout.leftCollapsed = parsed.leftCollapsed;
+  } catch {
+    // 忽略损坏的本地布局缓存
+  }
+}
+
+function saveLayout() {
+  try {
+    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(appState.layout));
+  } catch {
+    // 忽略写入失败
+  }
+}
+
+function applyLayout() {
+  const l = appState.layout;
+  const maxAllowed = isDrawerViewport() ? MAX_LEFT_W : Math.min(MAX_LEFT_W, Math.max(MIN_LEFT_W, window.innerWidth - MIN_MAIN_W));
+  l.leftWidth = clamp(Math.round(l.leftWidth), MIN_LEFT_W, maxAllowed);
+  const root = $("workbench");
+  root.style.setProperty("--left-w", `${l.leftWidth}px`);
+  root.classList.toggle("left-collapsed", l.leftCollapsed);
+  $("toggleLeftSidebarBtn").setAttribute("aria-expanded", String(!l.leftCollapsed));
+  $("drawerBackdrop").classList.toggle("hidden", !(isDrawerViewport() && !l.leftCollapsed));
+}
+
+function toggleLeftSidebar() {
+  appState.layout.leftCollapsed = !appState.layout.leftCollapsed;
+  applyLayout();
+  saveLayout();
+}
+
+function closeDrawers() {
+  if (!isDrawerViewport()) return;
+  appState.layout.leftCollapsed = true;
+  applyLayout();
+  saveLayout();
+}
+
+function initLayout() {
+  loadLayout();
+  if (isDrawerViewport()) {
+    appState.layout.leftCollapsed = true;
+  }
+  applyLayout();
+
+  const handle = $("leftResizer");
+  const root = $("workbench");
+  let dragging = false;
+  let startX = 0;
+  let startWidth = 0;
+
+  handle.addEventListener("pointerdown", (ev) => {
+    if (isDrawerViewport() || ev.button !== 0) return;
+    dragging = true;
+    startX = ev.clientX;
+    startWidth = appState.layout.leftWidth;
+    handle.setPointerCapture(ev.pointerId);
+    handle.classList.add("active");
+    root.classList.add("is-resizing");
+  });
+
+  handle.addEventListener("pointermove", (ev) => {
+    if (!dragging) return;
+    appState.layout.leftWidth = startWidth + (ev.clientX - startX);
+    applyLayout();
+  });
+
+  const endDrag = (ev) => {
+    if (!dragging) return;
+    dragging = false;
+    if (ev && handle.hasPointerCapture(ev.pointerId)) {
+      handle.releasePointerCapture(ev.pointerId);
+    }
+    handle.classList.remove("active");
+    root.classList.remove("is-resizing");
+    saveLayout();
+  };
+
+  handle.addEventListener("pointerup", endDrag);
+  handle.addEventListener("pointercancel", endDrag);
+
+  handle.addEventListener("dblclick", () => {
+    appState.layout.leftWidth = DEFAULT_LEFT_W;
+    applyLayout();
+    saveLayout();
+  });
+
+  handle.addEventListener("keydown", (ev) => {
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+    ev.preventDefault();
+    appState.layout.leftWidth += ev.key === "ArrowRight" ? 16 : -16;
+    applyLayout();
+    saveLayout();
+  });
+}
+
+function autoGrowPrompt() {
+  const input = $("promptInput");
+  if (!input) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(220, Math.max(48, input.scrollHeight))}px`;
+}
+
+function formatCompactTokens(n) {
+  const val = Number(n || 0);
+  if (!Number.isFinite(val) || val <= 0) return "0 tokens";
+  if (val >= 1000000) return `${(val / 1000000).toFixed(1)}M tokens`;
+  if (val >= 1000) return `${(val / 1000).toFixed(1)}k tokens`;
+  return `${val} tokens`;
 }
 
 async function apiFetch(path, options = {}) {
@@ -114,16 +286,28 @@ function setConnStatus(status, label) {
 function setRunning(running) {
   appState.running = Boolean(running);
   $("sendBtn").classList.toggle("hidden", appState.running);
-  $("planSendBtn").disabled = appState.running;
   $("stopBtn").classList.toggle("hidden", !appState.running);
   $("composerHint").textContent = appState.running
-    ? "任务执行中，如遇工具审批或提问请直接在此处卡片操作"
-    : "支持单模型流式、Auto、Leader 与 Parallel 协作";
+    ? "任务执行中，如需审批或澄清请直接在上方卡片操作"
+    : "Enter 发送 · Shift+Enter 换行 · @ 引用文件 · Ctrl+B 收起侧栏 · Ctrl+, 设置";
 }
 
-function scrollTimelineToBottom() {
+function updateScrollBottomButton() {
   const el = $("timeline");
-  el.scrollTop = el.scrollHeight;
+  const btn = $("scrollBottomBtn");
+  if (!el || !btn) return;
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  btn.classList.toggle("hidden", dist <= 120);
+}
+
+function scrollTimelineToBottom(smooth = false) {
+  const el = $("timeline");
+  if (smooth) {
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  } else {
+    el.scrollTop = el.scrollHeight;
+  }
+  updateScrollBottomButton();
 }
 
 function clearEmptyState() {
@@ -137,7 +321,7 @@ function ensureEmptyStateIfNeeded() {
   const div = document.createElement("div");
   div.id = "emptyState";
   div.className = "empty-state";
-  div.innerHTML = `<div class="empty-title">会话已就绪</div><p class="empty-desc">输入编程任务开始协作，支持 <code>@文件名</code> 附加代码上下文；高风险操作与文件修改均会先在此处发起确认。</p>`;
+  div.innerHTML = `<div class="empty-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M3 12h18M6.2 6.2l11.6 11.6M17.8 6.2L6.2 17.8"/></svg></div><div class="empty-title">有什么可以一起构建的？</div><p class="empty-desc">输入编程任务即可开始协作，支持 <code>@文件名</code> 附加代码上下文。在输入框下方可随时切换权限模式与协作策略。</p>`;
   timeline.appendChild(div);
 }
 
@@ -245,18 +429,15 @@ function renderStoredMessages(messages) {
   const timeline = $("timeline");
   timeline.innerHTML = "";
   appState.currentAssistant = null;
-  appState.currentTurnEl = null;
 
   if (!Array.isArray(messages) || !messages.length) {
     ensureEmptyStateIfNeeded();
     return;
   }
 
-  let pendingCard = null;
   for (const msg of messages) {
     if (!msg || typeof msg !== "object") continue;
     if (msg.role === "user") {
-      pendingCard = null;
       renderUserMessage(msg.content || "");
     } else if (msg.role === "assistant") {
       const card = createAssistantCard({ streaming: false, roleLabel: "助手" });
@@ -272,9 +453,6 @@ function renderStoredMessages(messages) {
           addToolPill(card, "", tc.name || "tool", "", "ok");
         }
       }
-      pendingCard = card;
-    } else if (msg.role === "tool" && pendingCard) {
-      // 工具回执已附在助手消息卡片上，避免刷屏展示长输出
     }
   }
   scrollTimelineToBottom();
@@ -368,6 +546,146 @@ function sendWs(payload) {
   return true;
 }
 
+function closePopovers() {
+  $("permMenu").classList.add("hidden");
+  $("permMenuBtn").setAttribute("aria-expanded", "false");
+  $("collabMenu").classList.add("hidden");
+  $("collabMenuBtn").setAttribute("aria-expanded", "false");
+}
+
+function renderPermPillAndMenu() {
+  const current = appState.session?.permission_mode || "review";
+  const meta = PERMISSION_MODES.find((p) => p.id === current) || PERMISSION_MODES[1];
+  const btn = $("permMenuBtn");
+  btn.classList.remove("perm-plan", "perm-review", "perm-auto", "perm-turbo");
+  btn.classList.add(`perm-${meta.id}`);
+  $("permPillLabel").textContent = meta.label;
+
+  const composerCard = document.querySelector(".composer-card");
+  if (composerCard) composerCard.classList.toggle("plan-active", meta.id === "plan");
+  const promptInput = $("promptInput");
+  if (promptInput) {
+    promptInput.placeholder = meta.id === "plan"
+      ? "描述需要规划的需求，我将先只读调研并给出执行方案..."
+      : "输入任务或问题，@ 可引用工作区文件...";
+  }
+
+  const menu = $("permMenu");
+  menu.innerHTML = PERMISSION_MODES.map((item) => {
+    const selected = item.id === current;
+    return `
+      <button type="button" class="popover-item ${selected ? "selected" : ""}" data-perm-mode="${item.id}" role="menuitemradio" aria-checked="${selected}">
+        <span class="popover-item-main">
+          <span class="popover-item-title">${escapeHtml(item.label)}</span>
+          <span class="popover-item-desc">${escapeHtml(item.desc)}</span>
+        </span>
+        ${selected ? `<span class="popover-check">✓</span>` : ""}
+      </button>
+    `;
+  }).join("");
+
+  menu.querySelectorAll("[data-perm-mode]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const targetMode = el.getAttribute("data-perm-mode");
+      closePopovers();
+      if (appState.session) {
+        appState.session.permission_mode = targetMode;
+        renderPermPillAndMenu();
+      }
+      sendWs({ type: "mode_switch", permission_mode: targetMode });
+    });
+  });
+}
+
+function getCollabLabel(session) {
+  const mode = session?.mode || "auto";
+  if (mode === "leader") return `Leader · ${session?.leader_role || "opus"}`;
+  const all = [...COLLAB_MODES, ...SINGLE_MODEL_MODES];
+  const hit = all.find((m) => m.id === mode);
+  return hit ? hit.label : mode;
+}
+
+function renderCollabPillAndMenu() {
+  const s = appState.session;
+  const curMode = s?.mode || "auto";
+  const curLeader = s?.leader_role || "opus";
+  const readySet = new Set(s?.available_roles || []);
+  $("collabPillLabel").textContent = getCollabLabel(s);
+
+  const collabHtml = COLLAB_MODES.map((item) => {
+    const selected = item.id === curMode;
+    let extra = "";
+    if (item.id === "leader") {
+      const chips = ["opus", "sonnet", "pro", "fast"]
+        .map((r) => `<button type="button" class="role-chip-btn ${curLeader === r ? "active" : ""}" data-leader-chip="${r}">${r}</button>`)
+        .join("");
+      extra = `<div class="leader-subbar"><span class="leader-subbar-label">Leader 角色</span>${chips}</div>`;
+    }
+    return `
+      <button type="button" class="popover-item ${selected ? "selected" : ""}" data-collab-mode="${item.id}" role="menuitemradio" aria-checked="${selected}">
+        <span class="popover-item-main">
+          <span class="popover-item-title">${escapeHtml(item.label)}</span>
+          <span class="popover-item-desc">${escapeHtml(item.desc)}</span>
+        </span>
+        ${selected ? `<span class="popover-check">✓</span>` : ""}
+      </button>
+      ${extra}
+    `;
+  }).join("");
+
+  const singleHtml = SINGLE_MODEL_MODES.map((item) => {
+    const selected = item.id === curMode;
+    const isReady = readySet.has(item.id);
+    return `
+      <button type="button" class="popover-item ${selected ? "selected" : ""}" data-collab-mode="${item.id}" role="menuitemradio" aria-checked="${selected}">
+        <span class="popover-item-main">
+          <span class="popover-item-title">
+            <span class="ready-dot ${isReady ? "on" : ""}" title="${isReady ? "已配置可用" : "未配置"}"></span>
+            ${escapeHtml(item.label)}
+          </span>
+          <span class="popover-item-desc">${escapeHtml(item.desc)}</span>
+        </span>
+        ${selected ? `<span class="popover-check">✓</span>` : ""}
+      </button>
+    `;
+  }).join("");
+
+  const menu = $("collabMenu");
+  menu.innerHTML = `
+    <div class="popover-group-label">多模型协作</div>
+    ${collabHtml}
+    <div class="popover-sep"></div>
+    <div class="popover-group-label">单模型直连</div>
+    ${singleHtml}
+  `;
+
+  menu.querySelectorAll("[data-collab-mode]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const mode = el.getAttribute("data-collab-mode");
+      closePopovers();
+      if (appState.session) {
+        appState.session.mode = mode;
+        renderCollabPillAndMenu();
+      }
+      sendWs({ type: "mode_switch", mode, leader_role: curLeader });
+    });
+  });
+
+  menu.querySelectorAll("[data-leader-chip]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const role = el.getAttribute("data-leader-chip");
+      closePopovers();
+      if (appState.session) {
+        appState.session.mode = "leader";
+        appState.session.leader_role = role;
+        renderCollabPillAndMenu();
+      }
+      sendWs({ type: "mode_switch", mode: "leader", leader_role: role });
+    });
+  });
+}
+
 function renderApprovalCard(ev) {
   const isHigh = ev.risk_level === "high";
   const card = document.createElement("section");
@@ -418,7 +736,7 @@ function renderAskUserCard(ev) {
         .join("")}</div>`
     : "";
   const defaultHint = ev.default_assumption
-    ? `<div class="composer-hint">默认方案：${escapeHtml(ev.default_assumption)}</div>`
+    ? `<div class="popover-item-desc">默认方案：${escapeHtml(ev.default_assumption)}</div>`
     : "";
   card.innerHTML = `
     <div class="interaction-head">
@@ -486,7 +804,7 @@ function renderPlanConfirmCard(ev) {
   card.className = "interaction-card info";
   card.innerHTML = `
     <div class="interaction-head"><span>执行计划确认</span></div>
-    <div class="composer-hint">请审阅上方方案，选择立即执行、提交修改意见继续规划，或取消。</div>
+    <div class="popover-item-desc">请审阅上方方案，选择立即执行、提交修改意见继续规划，或取消。</div>
     <input type="text" class="control control-sm plan-input" placeholder="如需修订方案，请输入修改意见">
     <div class="card-actions">
       <button type="button" class="btn btn-sm btn-primary" data-action="execute">立即执行</button>
@@ -654,7 +972,6 @@ function handleWsEvent(ev) {
       break;
     }
     case "turn_complete": {
-      // Leader/Parallel 等非流式路径只在 turn_complete 带回最终正文
       if (ev.response && !appState.turnHadStreamContent) {
         const card = ensureAssistantCard(ev.mode || "助手");
         updateAssistantContent(card, ev.response);
@@ -735,15 +1052,15 @@ function updateWorkspaceBadges() {
     chips.push(`<span class="chip chip-green">${escapeHtml(file)}</span>`);
   }
   $("workspaceMeta").innerHTML = chips.join("");
-  $("modeSelect").value = s.mode;
-  $("leaderRoleSelect").value = s.leader_role || "opus";
-  $("leaderRoleRow").classList.toggle("hidden", s.mode !== "leader");
-  $("planModeToggle").checked = Boolean(s.plan_mode);
-  $("autoApproveToggle").checked = Boolean(s.auto_approve);
-  $("modeBadge").textContent = s.plan_mode ? `${s.mode_label} | 规划` : s.mode_label;
   $("checkpointBadge").textContent = String(s.checkpoint_count || 0);
+  $("usagePillText").textContent = formatCompactTokens(s.stats?.total_tokens || 0);
+
   const noRoles = !Array.isArray(s.available_roles) || s.available_roles.length === 0;
   $("setupBanner").classList.toggle("hidden", !noRoles);
+  $("settingsDot").classList.toggle("hidden", !noRoles);
+
+  renderPermPillAndMenu();
+  renderCollabPillAndMenu();
 }
 
 function applySessionState(state, { renderMessages = false } = {}) {
@@ -877,7 +1194,7 @@ function renderStats() {
         ? `<table class="monitor-table"><thead><tr><th>角色</th><th>次数</th><th>Tokens</th></tr></thead><tbody>${byRoleEntries
             .map(([role, info]) => `<tr><td>${escapeHtml(role)}</td><td>${formatNumber(info.calls)}</td><td>${formatNumber(info.total_tokens)}</td></tr>`)
             .join("")}</tbody></table>`
-        : `<div class="composer-hint">暂无调用记录</div>`
+        : `<div class="popover-item-desc">暂无调用记录</div>`
     }
   `;
 
@@ -892,12 +1209,12 @@ function renderStats() {
 
   const wh = s.work_history || {};
   const listSection = (label, arr) =>
-    arr && arr.length ? `<div class="stat-label" style="margin-top:6px">${label}</div><ul class="stat-list">${arr.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : "";
+    arr && arr.length ? `<div class="stat-label" style="margin-top:8px">${label}</div><ul class="stat-list">${arr.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>` : "";
   const body =
     listSection("新建文件", wh.files_created) +
     listSection("修改文件", wh.files_modified) +
     listSection("删除文件", wh.files_deleted);
-  $("workHistoryCard").innerHTML = `<div class="stat-title">本会话文件变更</div>${body || `<div class="composer-hint">暂无变更记录</div>`}`;
+  $("workHistoryCard").innerHTML = `<div class="stat-title">本会话文件变更</div>${body || `<div class="popover-item-desc">暂无变更记录</div>`}`;
 }
 
 function renderSessions() {
@@ -911,7 +1228,7 @@ function renderSessions() {
 
   const listEl = $("sessionList");
   if (!appState.sessions.length) {
-    listEl.innerHTML = `<div class="composer-hint">暂无已保存会话</div>`;
+    listEl.innerHTML = `<div class="popover-item-desc">暂无已保存会话</div>`;
     return;
   }
   const currentId = appState.session?.session_id;
@@ -936,6 +1253,21 @@ function renderSessions() {
   });
 }
 
+function setCredMode(mode) {
+  appState.credMode = mode === "env" ? "env" : "local";
+  $("credModeGroup").querySelectorAll(".seg-btn").forEach((b) => {
+    const active = b.getAttribute("data-cred-mode") === appState.credMode;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
+  $("credLocalRow").classList.toggle("hidden", appState.credMode !== "local");
+  $("credEnvRow").classList.toggle("hidden", appState.credMode !== "env");
+}
+
+function syncProviderUI() {
+  $("mApiVersionWrap").classList.toggle("hidden", $("mProvider").value !== "azure");
+}
+
 function resetModelForm() {
   $("modelForm").reset();
   $("editingModelName").value = "";
@@ -945,7 +1277,7 @@ function resetModelForm() {
   $("cancelEditModelBtn").classList.add("hidden");
   $("clearKeyWrap").classList.add("hidden");
   $("mClearApiKey").checked = false;
-  syncCredModeUI();
+  setCredMode("local");
   syncProviderUI();
 }
 
@@ -971,24 +1303,13 @@ function fillModelForm(name) {
   $("mClearApiKey").checked = false;
 
   const isEnv = model.secret?.source === "env";
-  document.querySelector(`input[name="credMode"][value="${isEnv ? "env" : "local"}"]`).checked = true;
+  setCredMode(isEnv ? "env" : "local");
   $("mApiKeyRef").value = isEnv ? model.secret.ref : "";
   $("clearKeyWrap").classList.toggle("hidden", !model.secret?.configured);
   $("modelFormTitle").textContent = `编辑模型：${model.name}`;
   $("cancelEditModelBtn").classList.remove("hidden");
-  syncCredModeUI();
   syncProviderUI();
   $("modelForm").scrollIntoView({ behavior: "smooth", block: "nearest" });
-}
-
-function syncCredModeUI() {
-  const mode = document.querySelector('input[name="credMode"]:checked')?.value || "local";
-  $("credLocalRow").classList.toggle("hidden", mode !== "local");
-  $("credEnvRow").classList.toggle("hidden", mode !== "env");
-}
-
-function syncProviderUI() {
-  $("mApiVersionWrap").classList.toggle("hidden", $("mProvider").value !== "azure");
 }
 
 function optionalNumber(id, parseFn = Number) {
@@ -1001,7 +1322,6 @@ function optionalNumber(id, parseFn = Number) {
 async function handleModelSubmit(ev) {
   ev.preventDefault();
   const editing = $("editingModelName").value.trim();
-  const credMode = document.querySelector('input[name="credMode"]:checked')?.value || "local";
   const payload = {
     provider: $("mProvider").value,
     base_url: $("mBaseUrl").value.trim(),
@@ -1019,7 +1339,7 @@ async function handleModelSubmit(ev) {
 
   if (editing && $("mClearApiKey").checked) {
     payload.clear_api_key = true;
-  } else if (credMode === "local") {
+  } else if (appState.credMode === "local") {
     const rawKey = $("mApiKey").value.trim();
     if (rawKey) payload.api_key = rawKey;
   } else {
@@ -1118,9 +1438,8 @@ async function refreshState() {
 }
 
 async function loadSessions() {
-  const showAll = $("showAllSessionsToggle").checked;
   try {
-    const res = await apiFetch(`/api/sessions?all=${showAll ? "true" : "false"}&limit=30`);
+    const res = await apiFetch(`/api/sessions?all=${appState.showAllSessions ? "true" : "false"}&limit=30`);
     appState.sessions = res.sessions || [];
     appState.corrupted = res.corrupted || [];
     renderSessions();
@@ -1130,16 +1449,16 @@ async function loadSessions() {
 }
 
 async function resumeSession(sessionId) {
-  const includeAll = $("showAllSessionsToggle").checked;
   try {
     const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/resume`, {
       method: "POST",
-      body: { include_all: includeAll },
+      body: { include_all: appState.showAllSessions },
     });
     appState.monitorSnapshot = null;
     appState.todoSnapshot = null;
     renderBoardArea();
     applySessionState(res.state, { renderMessages: true });
+    closeDrawers();
     await loadSessions();
     showToast(res.message || "已恢复会话", "success");
   } catch (err) {
@@ -1154,6 +1473,7 @@ async function newSession() {
     appState.todoSnapshot = null;
     renderBoardArea();
     applySessionState(res.state, { renderMessages: true });
+    closeDrawers();
     await loadSessions();
     showToast("已开启新会话", "success");
   } catch (err) {
@@ -1172,7 +1492,7 @@ async function openDiffModal() {
     $("undoBtn").disabled = !data.checkpoint_count;
     $("undoForceBtn").disabled = !data.checkpoint_count;
     if (!hasChanges) {
-      $("diffContent").innerHTML = `<div class="composer-hint">当前检查点数：${data.checkpoint_count || 0}，暂无可展示的文本 Diff。</div>`;
+      $("diffContent").innerHTML = `<div class="popover-item-desc">当前检查点数：${data.checkpoint_count || 0}，暂无可展示的文本 Diff。</div>`;
       return;
     }
     $("diffContent").innerHTML = data.files
@@ -1234,7 +1554,7 @@ async function switchWorkspace(ev) {
   }
 }
 
-function submitPrompt(asPlan = false) {
+function submitPrompt() {
   const input = $("promptInput");
   const text = input.value.trim();
   if (!text) return;
@@ -1242,24 +1562,34 @@ function submitPrompt(asPlan = false) {
     showToast("当前已有任务正在执行，请先等待或停止。", "error");
     return;
   }
-  const type = asPlan ? "plan_request" : "user_message";
+  const isPlan = appState.session?.permission_mode === "plan";
+  const type = isPlan ? "plan_request" : "user_message";
   if (!sendWs({ type, content: text })) return;
+  closePopovers();
   hideAtPopup();
   appState.monitorSnapshot = null;
   renderBoardArea();
-  renderUserMessage(asPlan ? `/plan ${text}` : text);
+  renderUserMessage(isPlan ? `[规划] ${text}` : text);
   input.value = "";
+  autoGrowPrompt();
   setRunning(true);
 }
 
-function switchTab(tabName) {
-  document.querySelectorAll(".tab").forEach((t) => {
+function switchSettingsTab(tabName) {
+  document.querySelectorAll(".settings-tab").forEach((t) => {
     t.classList.toggle("active", t.getAttribute("data-tab") === tabName);
   });
-  ["models", "roles", "stats"].forEach((name) => {
+  ["models", "roles", "globals", "stats"].forEach((name) => {
     $(`tab-${name}`).classList.toggle("hidden", name !== tabName);
   });
   if (tabName === "stats") renderStats();
+}
+
+function openSettingsModal(tabName = "models") {
+  closePopovers();
+  closeDrawers();
+  switchSettingsTab(tabName);
+  $("settingsModal").classList.remove("hidden");
 }
 
 function hideAtPopup() {
@@ -1302,6 +1632,7 @@ function acceptAtItem(idx) {
   const cursor = before.length + insert.length;
   input.setSelectionRange(cursor, cursor);
   hideAtPopup();
+  autoGrowPrompt();
   input.focus();
 }
 
@@ -1338,48 +1669,97 @@ function handlePromptInputForAt() {
 
 function bindEvents() {
   $("themeToggleBtn").addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    const cur = document.documentElement.getAttribute("data-theme") || "light";
     setTheme(cur === "dark" ? "light" : "dark");
   });
 
-  $("toggleRightPanelBtn").addEventListener("click", () => {
-    $("workbench").classList.toggle("right-collapsed");
+  $("toggleLeftSidebarBtn").addEventListener("click", toggleLeftSidebar);
+  $("drawerBackdrop").addEventListener("click", closeDrawers);
+  $("openSettingsBtn").addEventListener("click", () => openSettingsModal("models"));
+  $("goConfigBtn").addEventListener("click", () => openSettingsModal("models"));
+  $("openStatsBtn").addEventListener("click", () => openSettingsModal("stats"));
+
+  document.querySelectorAll(".settings-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchSettingsTab(btn.getAttribute("data-tab")));
   });
 
-  $("goConfigBtn").addEventListener("click", () => {
-    $("workbench").classList.remove("right-collapsed");
-    switchTab("models");
-  });
-
-  document.querySelectorAll(".tab").forEach((btn) => {
-    btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
-  });
-
-  $("modeSelect").addEventListener("change", () => {
-    const mode = $("modeSelect").value;
-    $("leaderRoleRow").classList.toggle("hidden", mode !== "leader");
-    sendWs({
-      type: "mode_switch",
-      mode,
-      leader_role: $("leaderRoleSelect").value,
+  $("sessionScopeGroup").querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const showAll = btn.getAttribute("data-scope") === "all";
+      appState.showAllSessions = showAll;
+      $("sessionScopeGroup").querySelectorAll(".seg-btn").forEach((b) => {
+        const active = (b.getAttribute("data-scope") === "all") === showAll;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      loadSessions();
     });
   });
 
-  $("leaderRoleSelect").addEventListener("change", () => {
-    if ($("modeSelect").value === "leader") {
-      sendWs({ type: "mode_switch", mode: "leader", leader_role: $("leaderRoleSelect").value });
+  $("credModeGroup").querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setCredMode(btn.getAttribute("data-cred-mode")));
+  });
+
+  $("permMenuBtn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const menu = $("permMenu");
+    const willOpen = menu.classList.contains("hidden");
+    closePopovers();
+    if (willOpen) {
+      menu.classList.remove("hidden");
+      $("permMenuBtn").setAttribute("aria-expanded", "true");
     }
   });
 
-  $("planModeToggle").addEventListener("change", () => {
-    sendWs({ type: "mode_switch", plan_mode: $("planModeToggle").checked });
+  $("collabMenuBtn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const menu = $("collabMenu");
+    const willOpen = menu.classList.contains("hidden");
+    closePopovers();
+    if (willOpen) {
+      menu.classList.remove("hidden");
+      $("collabMenuBtn").setAttribute("aria-expanded", "true");
+    }
   });
 
-  $("autoApproveToggle").addEventListener("change", () => {
-    sendWs({ type: "mode_switch", auto_approve: $("autoApproveToggle").checked });
+  document.addEventListener("click", (ev) => {
+    if (!ev.target.closest(".pill-wrap")) {
+      closePopovers();
+    }
   });
 
-  $("showAllSessionsToggle").addEventListener("change", loadSessions);
+  $("timeline").addEventListener("scroll", updateScrollBottomButton);
+  $("scrollBottomBtn").addEventListener("click", () => scrollTimelineToBottom(true));
+
+  window.addEventListener("resize", applyLayout);
+  document.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "b" && !ev.shiftKey) {
+      ev.preventDefault();
+      toggleLeftSidebar();
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === ",") {
+      ev.preventDefault();
+      openSettingsModal("models");
+      return;
+    }
+    if (ev.key === "Escape") {
+      closePopovers();
+      let closedModal = false;
+      document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => {
+        m.classList.add("hidden");
+        closedModal = true;
+      });
+      if (!closedModal && isDrawerViewport()) closeDrawers();
+    }
+  });
+
+  document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) backdrop.classList.add("hidden");
+    });
+  });
+
   $("newSessionBtn").addEventListener("click", newSession);
   $("openDiffBtn").addEventListener("click", openDiffModal);
   $("undoBtn").addEventListener("click", () => runUndo(false));
@@ -1396,12 +1776,14 @@ function bindEvents() {
     btn.addEventListener("click", () => $(btn.getAttribute("data-close-modal")).classList.add("hidden"));
   });
 
-  $("sendBtn").addEventListener("click", () => submitPrompt(false));
-  $("planSendBtn").addEventListener("click", () => submitPrompt(true));
+  $("sendBtn").addEventListener("click", submitPrompt);
   $("stopBtn").addEventListener("click", () => sendWs({ type: "cancel" }));
 
   const input = $("promptInput");
-  input.addEventListener("input", handlePromptInputForAt);
+  input.addEventListener("input", () => {
+    autoGrowPrompt();
+    handlePromptInputForAt();
+  });
   input.addEventListener("keydown", (ev) => {
     if (appState.atState.active) {
       if (ev.key === "ArrowDown") {
@@ -1429,7 +1811,7 @@ function bindEvents() {
     }
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
       ev.preventDefault();
-      submitPrompt(false);
+      submitPrompt();
     }
   });
 
@@ -1446,9 +1828,6 @@ function bindEvents() {
     }
   });
 
-  document.querySelectorAll('input[name="credMode"]').forEach((r) => {
-    r.addEventListener("change", syncCredModeUI);
-  });
   $("mProvider").addEventListener("change", syncProviderUI);
   $("modelForm").addEventListener("submit", handleModelSubmit);
   $("cancelEditModelBtn").addEventListener("click", resetModelForm);
@@ -1458,10 +1837,12 @@ function bindEvents() {
 
 async function bootstrap() {
   initTheme();
+  initLayout();
   if (location.search.includes("token=")) {
     history.replaceState(null, "", location.pathname + location.hash);
   }
   bindEvents();
+  autoGrowPrompt();
   try {
     const [config, state] = await Promise.all([apiFetch("/api/config"), apiFetch("/api/state")]);
     appState.config = config;

@@ -442,6 +442,16 @@ class Tool(ABC):
         pass
 
 
+VALID_PERMISSION_MODES: tuple[str, ...] = ("plan", "review", "auto", "turbo")
+AUTO_SAFE_STANDARD_TOOLS: frozenset[str] = frozenset({
+    "write_file",
+    "edit_file",
+    "create_directory",
+    "move_file",
+    "copy_file",
+})
+
+
 class ToolRegistry:
     def __init__(
         self,
@@ -451,16 +461,73 @@ class ToolRegistry:
         interactive: bool = True,
     ):
         self._tools: dict[str, Tool] = {}
-        self.auto_approve = auto_approve is True
+        self._auto_approve = auto_approve is True
+        self._auto_approve_edits = False
         self.auto_approve_readonly = auto_approve_readonly is True
         self.interactive = interactive is True
         self._approval_lock = asyncio.Lock()
         self._denied: set[tuple[str, str]] = set()
         self._session_allowed_tools: set[str] = set()
-        self.plan_mode: bool = False
+        self._plan_mode: bool = False
         self._read_snapshots: dict[str, tuple[int, int, str]] = {}
         self._spill_dir: Optional[Path] = None
         self.checkpoints = CheckpointManager()
+
+    @property
+    def auto_approve(self) -> bool:
+        return self._auto_approve
+
+    @auto_approve.setter
+    def auto_approve(self, enabled: bool) -> None:
+        flag = enabled is True
+        self._auto_approve = flag
+        if flag:
+            self._plan_mode = False
+            self._auto_approve_edits = False
+
+    @property
+    def plan_mode(self) -> bool:
+        return self._plan_mode
+
+    @plan_mode.setter
+    def plan_mode(self, enabled: bool) -> None:
+        flag = enabled is True
+        self._plan_mode = flag
+        if flag:
+            self._auto_approve = False
+            self._auto_approve_edits = False
+
+    @property
+    def permission_mode(self) -> str:
+        if self._plan_mode:
+            return "plan"
+        if self._auto_approve:
+            return "turbo"
+        if self._auto_approve_edits:
+            return "auto"
+        return "review"
+
+    @permission_mode.setter
+    def permission_mode(self, mode: str) -> None:
+        normalized = str(mode or "").strip().lower()
+        if normalized == "plan":
+            self._plan_mode = True
+            self._auto_approve = False
+            self._auto_approve_edits = False
+        elif normalized == "review":
+            self._plan_mode = False
+            self._auto_approve = False
+            self._auto_approve_edits = False
+        elif normalized == "auto":
+            self._plan_mode = False
+            self._auto_approve = False
+            self._auto_approve_edits = True
+        elif normalized == "turbo":
+            self._plan_mode = False
+            self._auto_approve = True
+            self._auto_approve_edits = False
+        else:
+            raise ValueError(f"不支持的权限模式：{mode}")
 
     def _spill_large_output(self, call_id: str, result: ToolResult) -> None:
         """超长工具输出落盘到会话临时目录，供模型通过 read_file 分页回读。"""
@@ -601,8 +668,10 @@ class ToolRegistry:
             return False
         if risk_level == "readonly" and self.auto_approve_readonly:
             return False
-        # 高危操作绝不允许通过本会话“记住常规工具/命令前缀”跳过确认
+        # 高危操作绝不允许通过本会话“记住常规工具/命令前缀”或自动模式跳过确认
         if risk_level == "standard":
+            if self._auto_approve_edits and tool_name in AUTO_SAFE_STANDARD_TOOLS:
+                return False
             scope_key, _ = get_session_allow_scope(tool_name, args or {})
             if scope_key in self._session_allowed_tools or tool_name in self._session_allowed_tools:
                 return False

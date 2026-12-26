@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -8,82 +8,126 @@
 </head>
 <body>
   <div class="workbench" id="workbench">
-    <aside class="sidebar" id="sidebar">
+    <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+    <aside class="sidebar" id="sidebar" aria-label="工作区与会话侧边栏">
       <div class="brand">
-        <span class="brand-mark">H</span>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v18M3 12h18M6.2 6.2l11.6 11.6M17.8 6.2L6.2 17.8"/>
+          </svg>
+        </span>
         <div class="brand-text">
           <div class="brand-name">Hydra Code</div>
-          <div class="brand-sub">本地多模型工作台</div>
+          <div class="brand-sub">多模型协作工作台</div>
         </div>
-        <button class="icon-btn" id="themeToggleBtn" title="切换亮/暗主题" aria-label="切换亮/暗主题">☀</button>
       </div>
 
-      <section class="sidebar-section">
-        <div class="section-head">
-          <span>工作目录</span>
-          <button class="link-btn" id="openWorkspaceBtn">切换</button>
-        </div>
-        <div class="workspace-path" id="workspacePath" title="">加载中...</div>
-        <div class="workspace-meta" id="workspaceMeta"></div>
-      </section>
+      <div class="sidebar-action">
+        <button type="button" class="btn btn-new-chat" id="newSessionBtn">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          <span>新建会话</span>
+        </button>
+      </div>
 
-      <section class="sidebar-section">
-        <div class="section-head"><span>协作模式</span></div>
-        <select id="modeSelect" class="control" aria-label="选择协作模式">
-          <option value="auto">Auto 自动路由</option>
-          <option value="leader">Leader 主从协作</option>
-          <option value="parallel">Parallel 并行协作</option>
-          <option value="fast">Fast 单模型</option>
-          <option value="pro">Pro 单模型</option>
-          <option value="sonnet">Sonnet 单模型</option>
-          <option value="opus">Opus 单模型</option>
-        </select>
-        <div id="leaderRoleRow" class="field-inline hidden">
-          <label for="leaderRoleSelect">Leader 角色</label>
-          <select id="leaderRoleSelect" class="control control-sm">
-            <option value="opus">opus</option>
-            <option value="sonnet">sonnet</option>
-            <option value="pro">pro</option>
-            <option value="fast">fast</option>
-          </select>
-        </div>
-        <label class="toggle-row">
-          <input type="checkbox" id="planModeToggle">
-          <span>只读规划模式 (/plan)</span>
-        </label>
-        <label class="toggle-row">
-          <input type="checkbox" id="autoApproveToggle">
-          <span>本会话自动确认工具</span>
-        </label>
-      </section>
+      <div class="sidebar-scroll">
+        <section class="sidebar-section">
+          <div class="section-head">
+            <span>工作目录</span>
+            <button type="button" class="link-btn" id="openWorkspaceBtn">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+              </svg>
+              <span>切换</span>
+            </button>
+          </div>
+          <div class="workspace-path" id="workspacePath" title="">加载中...</div>
+          <div class="workspace-meta" id="workspaceMeta"></div>
+        </section>
 
-      <section class="sidebar-section sessions-section">
-        <div class="section-head">
-          <span>历史会话</span>
-          <button class="btn btn-xs btn-primary" id="newSessionBtn">新建会话</button>
-        </div>
-        <label class="toggle-row toggle-compact">
-          <input type="checkbox" id="showAllSessionsToggle">
-          <span>显示全部目录</span>
-        </label>
-        <div id="corruptedNotice" class="inline-warn hidden"></div>
-        <div id="sessionList" class="session-list"></div>
-      </section>
+        <section class="sidebar-section sessions-section">
+          <div class="section-head">
+            <span>历史会话</span>
+          </div>
+          <div class="segmented" id="sessionScopeGroup" role="tablist" aria-label="会话目录范围">
+            <button type="button" class="seg-btn active" data-scope="local" role="tab" aria-selected="true">当前目录</button>
+            <button type="button" class="seg-btn" data-scope="all" role="tab" aria-selected="false">全部目录</button>
+          </div>
+          <div id="corruptedNotice" class="inline-warn hidden"></div>
+          <div id="sessionList" class="session-list"></div>
+        </section>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" class="footer-settings-btn" id="openSettingsBtn" title="打开设置 (Ctrl+,)">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.41 1.09H21a2 2 0 1 1 0 4h-.09c-.66.07-1.2.5-1.51 1.1z"/>
+          </svg>
+          <span>设置</span>
+          <span class="status-dot hidden" id="settingsDot" title="尚未配置可用模型"></span>
+        </button>
+        <button type="button" class="icon-btn" id="themeToggleBtn" title="切换亮/暗主题" aria-label="切换亮/暗主题">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
+      </div>
     </aside>
 
-    <main class="main-pane">
+    <div
+      class="resizer"
+      id="leftResizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="调整左侧边栏宽度（双击恢复默认）"
+      tabindex="0"
+      title="拖拽调整宽度，双击恢复默认"
+    ></div>
+
+    <main class="main-pane" id="mainPane">
       <header class="topbar">
         <div class="topbar-left">
-          <span class="mode-badge" id="modeBadge">auto</span>
-          <span class="conn-dot" id="connDot" title="WebSocket 连接状态"></span>
-          <span class="conn-text" id="connText">连接中...</span>
+          <button
+            type="button"
+            class="icon-btn panel-toggle-btn"
+            id="toggleLeftSidebarBtn"
+            title="收起/展开左侧边栏 (Ctrl+B)"
+            aria-label="收起/展开左侧边栏"
+            aria-expanded="true"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>
+            </svg>
+          </button>
+          <span class="conn-indicator" title="WebSocket 连接状态">
+            <span class="conn-dot" id="connDot"></span>
+            <span class="conn-text" id="connText">连接中...</span>
+          </span>
         </div>
         <div class="topbar-actions">
-          <button class="btn btn-sm" id="openDiffBtn">
-            Diff / Undo <span class="badge-count" id="checkpointBadge">0</span>
+          <button type="button" class="btn btn-sm btn-ghost usage-pill" id="openStatsBtn" title="查看会话统计与变更">
+            <span class="usage-dot"></span>
+            <span id="usagePillText">0 tokens</span>
           </button>
-          <button class="btn btn-sm" id="compactBtn">压缩对话</button>
-          <button class="btn btn-sm" id="toggleRightPanelBtn">面板</button>
+          <button type="button" class="btn btn-sm" id="openDiffBtn" title="查看最近检查点 Diff 与回滚">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3v12m-5-5l5 5 5-5M5 20h14"/>
+            </svg>
+            <span class="btn-label">Diff / Undo</span>
+            <span class="badge-count" id="checkpointBadge">0</span>
+          </button>
+          <button type="button" class="btn btn-sm" id="compactBtn" title="压缩当前长对话上下文">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 9h16M4 15h16M10 3l2 3 2-3M10 21l2-3 2 3"/>
+            </svg>
+            <span class="btn-label">压缩对话</span>
+          </button>
         </div>
       </header>
 
@@ -91,229 +135,316 @@
         会话鉴权已失效，请重新运行 <code>hydra web</code> 并使用终端输出的一次性启动链接访问。
       </div>
       <div id="setupBanner" class="banner banner-warn hidden">
-        <span>当前尚未配置可用的模型与 API 密钥，请先在右侧「模型与凭据」中完成配置。</span>
-        <button class="btn btn-xs btn-primary" id="goConfigBtn">立即配置</button>
+        <span>当前尚未配置可用的模型与 API 密钥，请前往左下角「设置」中完成配置。</span>
+        <button type="button" class="btn btn-xs btn-primary" id="goConfigBtn">打开设置</button>
       </div>
 
       <section id="boardArea" class="board-area hidden">
-        <div id="monitorCard" class="monitor-card hidden"></div>
-        <div id="todoCard" class="todo-card hidden"></div>
-      </section>
-
-      <section id="timeline" class="timeline" aria-live="polite">
-        <div id="emptyState" class="empty-state">
-          <div class="empty-title">会话已就绪</div>
-          <p class="empty-desc">输入编程任务开始协作，支持 <code>@文件名</code> 附加代码上下文；高风险操作与文件修改均会先在此处发起确认。</p>
+        <div class="board-inner">
+          <div id="monitorCard" class="monitor-card hidden"></div>
+          <div id="todoCard" class="todo-card hidden"></div>
         </div>
       </section>
 
-      <footer class="composer-wrap">
-        <div id="atPopup" class="at-popup hidden" role="listbox"></div>
-        <textarea
-          id="promptInput"
-          class="composer-input"
-          rows="3"
-          placeholder="输入任务或问题（Enter 发送，Shift+Enter 换行，@ 引用工作区文件）"
-        ></textarea>
-        <div class="composer-bar">
-          <div class="composer-hint" id="composerHint">支持单模型流式、Auto、Leader 与 Parallel 协作</div>
-          <div class="composer-btns">
-            <button class="btn btn-sm" id="planSendBtn" title="先以只读方式生成并确认执行方案">规划 (/plan)</button>
-            <button class="btn btn-sm btn-danger hidden" id="stopBtn">停止生成</button>
-            <button class="btn btn-sm btn-primary" id="sendBtn">发送</button>
+      <div class="timeline-wrap">
+        <section id="timeline" class="timeline" aria-live="polite">
+          <div id="emptyState" class="empty-state">
+            <div class="empty-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v18M3 12h18M6.2 6.2l11.6 11.6M17.8 6.2L6.2 17.8"/>
+              </svg>
+            </div>
+            <div class="empty-title">有什么可以一起构建的？</div>
+            <p class="empty-desc">输入编程任务即可开始协作，支持 <code>@文件名</code> 附加代码上下文。在输入框下方可随时切换权限模式与协作策略。</p>
           </div>
+        </section>
+        <button type="button" id="scrollBottomBtn" class="scroll-bottom-btn hidden" title="回到最新消息" aria-label="回到最新消息">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M6 13l6 6 6-6"/>
+          </svg>
+          <span>回到底部</span>
+        </button>
+      </div>
+
+      <footer class="composer-wrap">
+        <div class="composer-inner">
+          <div id="atPopup" class="at-popup hidden" role="listbox"></div>
+          <div class="composer-card">
+            <textarea
+              id="promptInput"
+              class="composer-input"
+              rows="2"
+              placeholder="输入任务或问题，@ 可引用工作区文件..."
+            ></textarea>
+            <div class="composer-bar">
+              <div class="composer-controls-left">
+                <div class="pill-wrap">
+                  <button
+                    type="button"
+                    class="pill-select perm-review"
+                    id="permMenuBtn"
+                    aria-haspopup="menu"
+                    aria-expanded="false"
+                    title="切换执行与工具权限模式"
+                  >
+                    <span class="pill-dot" id="permPillDot"></span>
+                    <span id="permPillLabel">请求审查</span>
+                    <svg class="pill-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M6 9l6 6 6-6"/>
+                    </svg>
+                  </button>
+                  <div class="popover-menu hidden" id="permMenu" role="menu" aria-label="执行与权限模式"></div>
+                </div>
+              </div>
+
+              <div class="composer-controls-right">
+                <div class="pill-wrap">
+                  <button
+                    type="button"
+                    class="pill-select"
+                    id="collabMenuBtn"
+                    aria-haspopup="menu"
+                    aria-expanded="false"
+                    title="切换协作策略或单模型角色"
+                  >
+                    <span id="collabPillLabel">Auto</span>
+                    <svg class="pill-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M6 9l6 6 6-6"/>
+                    </svg>
+                  </button>
+                  <div class="popover-menu popover-menu-right hidden" id="collabMenu" role="menu" aria-label="协作模式与模型"></div>
+                </div>
+
+                <button type="button" class="btn btn-sm btn-danger hidden" id="stopBtn" title="停止当前生成">
+                  <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor">
+                    <rect x="6" y="6" width="12" height="12" rx="2"/>
+                  </svg>
+                  <span>停止</span>
+                </button>
+                <button type="button" class="btn-send" id="sendBtn" title="发送消息 (Enter)" aria-label="发送消息">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 19V5M6 11l6-6 6 6"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="composer-footnote" id="composerHint">Enter 发送 · Shift+Enter 换行 · @ 引用文件 · Ctrl+B 收起侧栏 · Ctrl+, 设置</div>
         </div>
       </footer>
     </main>
+  </div>
 
-    <aside class="right-panel" id="rightPanel">
-      <nav class="tabs" role="tablist">
-        <button class="tab active" data-tab="models" role="tab">模型与凭据</button>
-        <button class="tab" data-tab="roles" role="tab">角色与设置</button>
-        <button class="tab" data-tab="stats" role="tab">统计与变更</button>
-      </nav>
-
-      <div class="tab-body" id="tab-models">
-        <div class="backend-pill" id="credentialBackendInfo">加密后端检测中...</div>
-        <div id="modelList" class="model-list"></div>
-
-        <form id="modelForm" class="card-form">
-          <div class="form-title" id="modelFormTitle">新增模型</div>
-          <input type="hidden" id="editingModelName">
-          <div class="form-grid">
-            <label>
-              <span>配置名称 *</span>
-              <input type="text" id="mName" class="control control-sm" placeholder="如 deepseek-chat" required>
-            </label>
-            <label>
-              <span>协议类型 *</span>
-              <select id="mProvider" class="control control-sm">
-                <option value="openai">openai</option>
-                <option value="openai-compatible">openai-compatible</option>
-                <option value="deepseek">deepseek</option>
-                <option value="azure">azure</option>
-              </select>
-            </label>
-          </div>
-          <label>
-            <span>接口地址 (Base URL) *</span>
-            <input type="text" id="mBaseUrl" class="control control-sm" placeholder="https://api.deepseek.com/v1" required>
-          </label>
-          <label>
-            <span>模型标识 / 部署名 *</span>
-            <input type="text" id="mModelName" class="control control-sm" placeholder="deepseek-chat" required>
-          </label>
-          <label id="mApiVersionWrap" class="hidden">
-            <span>Azure api_version</span>
-            <input type="text" id="mApiVersion" class="control control-sm" placeholder="2024-05-01-preview">
-          </label>
-
-          <div class="cred-box">
-            <div class="cred-head">API 密钥（仅加密保存，界面永不回显明文）</div>
-            <div class="radio-row">
-              <label><input type="radio" name="credMode" value="local" checked> 本机加密录入</label>
-              <label><input type="radio" name="credMode" value="env"> 环境变量引用</label>
-            </div>
-            <div id="credLocalRow">
-              <input type="password" id="mApiKey" class="control control-sm" placeholder="输入密钥（编辑时留空表示保持不变）" autocomplete="new-password">
-            </div>
-            <div id="credEnvRow" class="hidden">
-              <input type="text" id="mApiKeyRef" class="control control-sm" placeholder="如 env:DEEPSEEK_API_KEY">
-            </div>
-            <label id="clearKeyWrap" class="toggle-row toggle-compact hidden">
-              <input type="checkbox" id="mClearApiKey">
-              <span>清除该模型已保存的密钥</span>
-            </label>
-          </div>
-
-          <label>
-            <span>备注说明</span>
-            <input type="text" id="mDescription" class="control control-sm" placeholder="可选">
-          </label>
-
-          <details class="advanced-box">
-            <summary>高级参数与单价（可选）</summary>
-            <div class="form-grid">
-              <label>
-                <span>max_tokens</span>
-                <input type="number" id="mMaxTokens" class="control control-sm" min="1" placeholder="默认继承全局">
-              </label>
-              <label>
-                <span>上下文窗口</span>
-                <input type="number" id="mContextWindow" class="control control-sm" min="1" placeholder="自动推断">
-              </label>
-              <label>
-                <span>超时（秒）</span>
-                <input type="number" id="mTimeout" class="control control-sm" min="1" step="0.5" placeholder="120">
-              </label>
-              <label>
-                <span>币种</span>
-                <input type="text" id="mCurrency" class="control control-sm" value="USD" placeholder="USD">
-              </label>
-              <label>
-                <span>输入单价 /1M</span>
-                <input type="number" id="mInputPrice" class="control control-sm" min="0" step="any" placeholder="0.27">
-              </label>
-              <label>
-                <span>输出单价 /1M</span>
-                <input type="number" id="mOutputPrice" class="control control-sm" min="0" step="any" placeholder="1.10">
-              </label>
-              <label>
-                <span>缓存单价 /1M</span>
-                <input type="number" id="mCachedPrice" class="control control-sm" min="0" step="any" placeholder="可选">
-              </label>
-            </div>
-          </details>
-
-          <div class="form-actions">
-            <button type="submit" class="btn btn-sm btn-primary" id="saveModelBtn">保存模型</button>
-            <button type="button" class="btn btn-sm hidden" id="cancelEditModelBtn">取消编辑</button>
-          </div>
-        </form>
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="工作台设置">
+    <div class="modal settings-modal">
+      <div class="modal-head">
+        <span class="modal-title">设置</span>
+        <button type="button" class="icon-btn" data-close-modal="settingsModal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M6 6l12 12M18 6L6 18"/>
+          </svg>
+        </button>
       </div>
+      <div class="settings-layout">
+        <nav class="settings-nav" role="tablist" aria-label="设置分类">
+          <button type="button" class="settings-tab active" data-tab="models" role="tab">模型与凭据</button>
+          <button type="button" class="settings-tab" data-tab="roles" role="tab">角色映射</button>
+          <button type="button" class="settings-tab" data-tab="globals" role="tab">全局参数</button>
+          <button type="button" class="settings-tab" data-tab="stats" role="tab">统计与变更</button>
+        </nav>
 
-      <div class="tab-body hidden" id="tab-roles">
-        <form id="rolesForm" class="card-form">
-          <div class="form-title">四级角色梯队映射</div>
-          <div id="rolesFields" class="roles-fields"></div>
-          <div class="form-actions">
-            <button type="submit" class="btn btn-sm btn-primary">保存角色映射</button>
-          </div>
-        </form>
+        <div class="settings-content">
+          <div class="tab-body" id="tab-models">
+            <div class="backend-pill" id="credentialBackendInfo">加密后端检测中...</div>
+            <div id="modelList" class="model-list"></div>
 
-        <form id="settingsForm" class="card-form">
-          <div class="form-title">全局运行参数</div>
-          <div class="form-grid">
-            <label>
-              <span>默认模式</span>
-              <select id="sDefaultMode" class="control control-sm">
-                <option value="auto">auto</option>
-                <option value="leader">leader</option>
-                <option value="parallel">parallel</option>
-                <option value="fast">fast</option>
-                <option value="pro">pro</option>
-                <option value="sonnet">sonnet</option>
-                <option value="opus">opus</option>
-              </select>
-            </label>
-            <label>
-              <span>max_tokens</span>
-              <input type="number" id="sMaxTokens" class="control control-sm" min="1">
-            </label>
-            <label>
-              <span>temperature</span>
-              <input type="number" id="sTemperature" class="control control-sm" min="0" max="2" step="0.1">
-            </label>
-            <label>
-              <span>max_turns (0=不限)</span>
-              <input type="number" id="sMaxTurns" class="control control-sm" min="0">
-            </label>
-            <label>
-              <span>全局超时（秒）</span>
-              <input type="number" id="sTimeout" class="control control-sm" min="1" step="0.5" placeholder="120">
-            </label>
+            <form id="modelForm" class="card-form">
+              <div class="form-title" id="modelFormTitle">新增模型</div>
+              <input type="hidden" id="editingModelName">
+              <div class="form-grid">
+                <label>
+                  <span>配置名称 *</span>
+                  <input type="text" id="mName" class="control control-sm" placeholder="如 deepseek-chat" required>
+                </label>
+                <label>
+                  <span>协议类型 *</span>
+                  <select id="mProvider" class="control control-sm">
+                    <option value="openai">openai</option>
+                    <option value="openai-compatible">openai-compatible</option>
+                    <option value="deepseek">deepseek</option>
+                    <option value="azure">azure</option>
+                  </select>
+                </label>
+              </div>
+              <label>
+                <span>接口地址 (Base URL) *</span>
+                <input type="text" id="mBaseUrl" class="control control-sm" placeholder="https://api.deepseek.com/v1" required>
+              </label>
+              <label>
+                <span>模型标识 / 部署名 *</span>
+                <input type="text" id="mModelName" class="control control-sm" placeholder="deepseek-chat" required>
+              </label>
+              <label id="mApiVersionWrap" class="hidden">
+                <span>Azure api_version</span>
+                <input type="text" id="mApiVersion" class="control control-sm" placeholder="2024-05-01-preview">
+              </label>
+
+              <div class="cred-box">
+                <div class="cred-head">API 密钥（仅加密保存，界面永不回显明文）</div>
+                <div class="segmented segmented-sm" id="credModeGroup" role="tablist">
+                  <button type="button" class="seg-btn active" data-cred-mode="local" role="tab">本机加密录入</button>
+                  <button type="button" class="seg-btn" data-cred-mode="env" role="tab">环境变量引用</button>
+                </div>
+                <div id="credLocalRow">
+                  <input type="password" id="mApiKey" class="control control-sm" placeholder="输入密钥（编辑时留空表示保持不变）" autocomplete="new-password">
+                </div>
+                <div id="credEnvRow" class="hidden">
+                  <input type="text" id="mApiKeyRef" class="control control-sm" placeholder="如 env:DEEPSEEK_API_KEY">
+                </div>
+                <label id="clearKeyWrap" class="switch-row hidden">
+                  <input type="checkbox" id="mClearApiKey" class="switch-input">
+                  <span>清除该模型已保存的密钥</span>
+                </label>
+              </div>
+
+              <label>
+                <span>备注说明</span>
+                <input type="text" id="mDescription" class="control control-sm" placeholder="可选">
+              </label>
+
+              <details class="advanced-box">
+                <summary>高级参数与单价（可选）</summary>
+                <div class="form-grid">
+                  <label>
+                    <span>max_tokens</span>
+                    <input type="number" id="mMaxTokens" class="control control-sm" min="1" placeholder="默认继承全局">
+                  </label>
+                  <label>
+                    <span>上下文窗口</span>
+                    <input type="number" id="mContextWindow" class="control control-sm" min="1" placeholder="自动推断">
+                  </label>
+                  <label>
+                    <span>超时（秒）</span>
+                    <input type="number" id="mTimeout" class="control control-sm" min="1" step="0.5" placeholder="120">
+                  </label>
+                  <label>
+                    <span>币种</span>
+                    <input type="text" id="mCurrency" class="control control-sm" value="USD" placeholder="USD">
+                  </label>
+                  <label>
+                    <span>输入单价 /1M</span>
+                    <input type="number" id="mInputPrice" class="control control-sm" min="0" step="any" placeholder="0.27">
+                  </label>
+                  <label>
+                    <span>输出单价 /1M</span>
+                    <input type="number" id="mOutputPrice" class="control control-sm" min="0" step="any" placeholder="1.10">
+                  </label>
+                  <label>
+                    <span>缓存单价 /1M</span>
+                    <input type="number" id="mCachedPrice" class="control control-sm" min="0" step="any" placeholder="可选">
+                  </label>
+                </div>
+              </details>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-sm btn-primary" id="saveModelBtn">保存模型</button>
+                <button type="button" class="btn btn-sm hidden" id="cancelEditModelBtn">取消编辑</button>
+              </div>
+            </form>
           </div>
-          <label class="toggle-row toggle-compact">
-            <input type="checkbox" id="sSingleModel">
-            <span>启动时默认使用单模型模式</span>
-          </label>
-          <label class="toggle-row toggle-compact">
-            <input type="checkbox" id="sAutoCompact">
-            <span>达到窗口预算 80% 时自动压缩</span>
-          </label>
-          <label class="toggle-row toggle-compact">
-            <input type="checkbox" id="sAutoApprove">
-            <span>默认自动确认工具（谨慎开启）</span>
-          </label>
-          <div class="form-actions">
-            <button type="submit" class="btn btn-sm btn-primary">保存全局设置</button>
+
+          <div class="tab-body hidden" id="tab-roles">
+            <form id="rolesForm" class="card-form">
+              <div class="form-title">四级角色梯队映射</div>
+              <div id="rolesFields" class="roles-fields"></div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-sm btn-primary">保存角色映射</button>
+              </div>
+            </form>
           </div>
-        </form>
+
+          <div class="tab-body hidden" id="tab-globals">
+            <form id="settingsForm" class="card-form">
+              <div class="form-title">全局运行参数</div>
+              <div class="form-grid">
+                <label>
+                  <span>启动默认协作模式</span>
+                  <select id="sDefaultMode" class="control control-sm">
+                    <option value="auto">auto</option>
+                    <option value="leader">leader</option>
+                    <option value="parallel">parallel</option>
+                    <option value="fast">fast</option>
+                    <option value="pro">pro</option>
+                    <option value="sonnet">sonnet</option>
+                    <option value="opus">opus</option>
+                  </select>
+                </label>
+                <label>
+                  <span>max_tokens</span>
+                  <input type="number" id="sMaxTokens" class="control control-sm" min="1">
+                </label>
+                <label>
+                  <span>temperature</span>
+                  <input type="number" id="sTemperature" class="control control-sm" min="0" max="2" step="0.1">
+                </label>
+                <label>
+                  <span>max_turns (0=不限)</span>
+                  <input type="number" id="sMaxTurns" class="control control-sm" min="0">
+                </label>
+                <label>
+                  <span>全局超时（秒）</span>
+                  <input type="number" id="sTimeout" class="control control-sm" min="1" step="0.5" placeholder="120">
+                </label>
+              </div>
+              <div class="switch-group">
+                <label class="switch-row">
+                  <input type="checkbox" id="sSingleModel" class="switch-input">
+                  <span>启动时默认使用单模型模式</span>
+                </label>
+                <label class="switch-row">
+                  <input type="checkbox" id="sAutoCompact" class="switch-input">
+                  <span>达到上下文窗口 80% 时自动压缩</span>
+                </label>
+                <label class="switch-row">
+                  <input type="checkbox" id="sAutoApprove" class="switch-input">
+                  <span>默认启动为极速免确认模式（谨慎开启）</span>
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-sm btn-primary">保存全局设置</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="tab-body hidden" id="tab-stats">
+            <div class="stat-card" id="statsSummaryCard"></div>
+            <div class="stat-card" id="statsByRoleCard"></div>
+            <div class="stat-card" id="memoryCard"></div>
+            <div class="stat-card" id="workHistoryCard"></div>
+          </div>
+        </div>
       </div>
-
-      <div class="tab-body hidden" id="tab-stats">
-        <div class="stat-card" id="statsSummaryCard"></div>
-        <div class="stat-card" id="statsByRoleCard"></div>
-        <div class="stat-card" id="memoryCard"></div>
-        <div class="stat-card" id="workHistoryCard"></div>
-      </div>
-    </aside>
+    </div>
   </div>
 
   <div id="diffModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal modal-lg">
       <div class="modal-head">
         <span class="modal-title">最近检查点 Diff 与回滚</span>
-        <button class="icon-btn" data-close-modal="diffModal" aria-label="关闭">×</button>
+        <button type="button" class="icon-btn" data-close-modal="diffModal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M6 6l12 12M18 6L6 18"/>
+          </svg>
+        </button>
       </div>
       <div class="modal-body">
         <div id="diffContent"></div>
         <div id="undoLogs" class="undo-logs hidden"></div>
       </div>
       <div class="modal-foot">
-        <button class="btn btn-sm" id="undoForceBtn">强制回滚 (--force)</button>
-        <button class="btn btn-sm btn-primary" id="undoBtn">回滚最近 1 步</button>
-        <button class="btn btn-sm" data-close-modal="diffModal">关闭</button>
+        <button type="button" class="btn btn-sm" id="undoForceBtn">强制回滚 (--force)</button>
+        <button type="button" class="btn btn-sm btn-primary" id="undoBtn">回滚最近 1 步</button>
+        <button type="button" class="btn btn-sm" data-close-modal="diffModal">关闭</button>
       </div>
     </div>
   </div>
@@ -322,11 +453,15 @@
     <div class="modal">
       <div class="modal-head">
         <span class="modal-title">切换工作目录</span>
-        <button class="icon-btn" data-close-modal="workspaceModal" aria-label="关闭">×</button>
+        <button type="button" class="icon-btn" data-close-modal="workspaceModal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M6 6l12 12M18 6L6 18"/>
+          </svg>
+        </button>
       </div>
       <form id="workspaceForm">
         <div class="modal-body">
-          <label>
+          <label class="modal-field">
             <span>本地目录路径</span>
             <input type="text" id="workspaceInput" class="control" placeholder="例如 C:\Projects\my-app" required>
           </label>

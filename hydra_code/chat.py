@@ -180,6 +180,14 @@ class ChatSession:
     def auto_approve(self, enabled: bool):
         self.coordinator.tool_registry.auto_approve = enabled is True
 
+    @property
+    def permission_mode(self) -> str:
+        return self.coordinator.tool_registry.permission_mode
+
+    @permission_mode.setter
+    def permission_mode(self, mode: str) -> None:
+        self.coordinator.tool_registry.permission_mode = mode
+
     async def aclose(self) -> None:
         """关闭会话持有的底层模型客户端资源。"""
         await self.coordinator.aclose()

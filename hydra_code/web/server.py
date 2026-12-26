@@ -298,6 +298,7 @@ class WorkspaceUpdateRequest(BaseModel):
 class ModeUpdateRequest(BaseModel):
     mode: Optional[str] = None
     leader_role: Optional[str] = None
+    permission_mode: Optional[str] = None
     plan_mode: Optional[bool] = None
     auto_approve: Optional[bool] = None
 
@@ -334,6 +335,9 @@ class WorkbenchState:
         self.active_adapter: Optional[WebUIAdapter] = None
         self.active_task: Optional[asyncio.Task[Any]] = None
         self.session = self._build_session()
+        self.last_non_plan_permission_mode: str = (
+            "turbo" if self.session.auto_approve else "review"
+        )
 
     def _build_session(self) -> ChatSession:
         session = ChatSession(
@@ -418,6 +422,7 @@ class WorkbenchState:
             "mode": self.session.mode,
             "mode_label": self.session.mode_label,
             "leader_role": self.session.leader_role.value,
+            "permission_mode": self.session.permission_mode,
             "plan_mode": self.session.plan_mode,
             "auto_approve": self.session.auto_approve,
             "available_roles": list(self.session.available_roles),
@@ -456,6 +461,9 @@ class WorkbenchState:
         self.working_dir = candidate
         stats.reset_session_stats()
         self.session = self._build_session()
+        self.last_non_plan_permission_mode: str = (
+            "turbo" if self.session.auto_approve else "review"
+        )
         await old_session.aclose()
 
     def apply_mode(
@@ -463,6 +471,7 @@ class WorkbenchState:
         *,
         mode: Optional[str] = None,
         leader_role: Optional[str] = None,
+        permission_mode: Optional[str] = None,
         plan_mode: Optional[bool] = None,
         auto_approve: Optional[bool] = None,
     ) -> None:
@@ -477,10 +486,17 @@ class WorkbenchState:
                 self.session.leader_role = ModelRole(leader_role.strip().lower())
             except ValueError:
                 raise ValueError(f"无效的 Leader 角色：{leader_role}")
+        if permission_mode is not None:
+            self.session.permission_mode = permission_mode
+            if self.session.permission_mode != "plan":
+                self.last_non_plan_permission_mode = self.session.permission_mode
+            return
         if plan_mode is not None:
             self.session.plan_mode = bool(plan_mode)
         if auto_approve is not None:
             self.session.auto_approve = bool(auto_approve)
+        if self.session.permission_mode != "plan":
+            self.last_non_plan_permission_mode = self.session.permission_mode
 
     async def aclose(self) -> None:
         if self.active_adapter is not None:
@@ -901,6 +917,7 @@ def create_app(
             state.apply_mode(
                 mode=body.mode,
                 leader_role=body.leader_role,
+                permission_mode=body.permission_mode,
                 plan_mode=body.plan_mode,
                 auto_approve=body.auto_approve,
             )
@@ -1062,7 +1079,8 @@ def create_app(
                             adapter.emit({"type": "plan_ready", "plan_text": plan_text})
                             choice, feedback = await adapter.confirm_plan_execution(plan_text)
                             if choice == "execute":
-                                state.session.plan_mode = False
+                                state.session.permission_mode = state.last_non_plan_permission_mode
+                                adapter.emit({"type": "state_update", "state": state.get_session_snapshot()})
                                 exec_prompt = (
                                     f"{requirement}\n\n"
                                     f"请严格按以下已批准方案执行并完成验证：\n{plan_text}"
@@ -1124,6 +1142,7 @@ def create_app(
                         state.apply_mode(
                             mode=msg.get("mode"),
                             leader_role=msg.get("leader_role"),
+                            permission_mode=msg.get("permission_mode"),
                             plan_mode=msg.get("plan_mode"),
                             auto_approve=msg.get("auto_approve"),
                         )
