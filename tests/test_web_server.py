@@ -369,12 +369,125 @@ class WebServerTests(unittest.TestCase):
 
                 self.assertTrue(approval_checked)
                 self.assertEqual(target.read_text(encoding="utf-8"), "after\n")
+                self.assertIn("turn_start", seen_types)
+                self.assertIn("stats_update", seen_types)
                 self.assertIn("thinking_delta", seen_types)
                 self.assertIn("tool_result", seen_types)
                 self.assertIsNotNone(final_event)
                 self.assertEqual(final_event["response"], "已更新 note.txt。")
                 self.assertIsNone(final_event["error"])
                 self.assertEqual(final_event["checkpoint_count"], 1)
+
+    def test_workspace_browse_endpoint_applies_cancels_and_handles_unsupported(self):
+        client, _ = self._make_client()
+        self._login(client)
+
+        with patch(
+            "hydra_code.web.server._pick_directory_dialog",
+            new=AsyncMock(return_value=("cancelled", "")),
+        ):
+            r_cancel = client.post("/api/workspace/browse", json={"apply": True})
+        self.assertEqual(r_cancel.status_code, 200)
+        self.assertTrue(r_cancel.json()["ok"])
+        self.assertTrue(r_cancel.json()["cancelled"])
+
+        with patch(
+            "hydra_code.web.server._pick_directory_dialog",
+            new=AsyncMock(return_value=("unsupported", "无图形界面")),
+        ):
+            r_unsup = client.post("/api/workspace/browse", json={"apply": True})
+        self.assertEqual(r_unsup.status_code, 200)
+        self.assertFalse(r_unsup.json()["ok"])
+        self.assertFalse(r_unsup.json()["supported"])
+        self.assertIn("无图形界面", r_unsup.json()["error"])
+
+        with patch(
+            "hydra_code.web.server._pick_directory_dialog",
+            new=AsyncMock(return_value=("ok", str(self.other_dir))),
+        ):
+            r_preview = client.post("/api/workspace/browse", json={"apply": False})
+        self.assertEqual(r_preview.status_code, 200)
+        self.assertEqual(r_preview.json()["path"], str(self.other_dir))
+        self.assertEqual(client.get("/api/state").json()["working_dir"], str(self.work_dir.resolve()))
+
+        with patch(
+            "hydra_code.web.server._pick_directory_dialog",
+            new=AsyncMock(return_value=("ok", str(self.other_dir))),
+        ):
+            r_apply = client.post("/api/workspace/browse", json={"apply": True})
+        self.assertEqual(r_apply.status_code, 200)
+        self.assertTrue(r_apply.json()["ok"])
+        self.assertEqual(r_apply.json()["state"]["working_dir"], str(self.other_dir.resolve()))
+
+    def test_websocket_emits_live_stats_update_before_turn_complete(self):
+        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+            cfg = Config(
+                single_model_mode=True,
+                default_work_mode="fast",
+                auto_approve=True,
+                models={
+                    "mock-fast": ModelProfile(
+                        name="mock-fast",
+                        provider="openai",
+                        api_key_ref="env:HYDRA_WEB_TEST_KEY",
+                        base_url="https://example.com/v1",
+                        model_name="mock-model",
+                    )
+                },
+                role_configs={"fast": RoleConfig(role="fast", use_model="mock-fast")},
+            )
+            save_config(cfg)
+            target = self.work_dir / "live.txt"
+            target.write_text("v1\n", encoding="utf-8")
+
+            fake_client = _FakeStreamClient([
+                Message(
+                    role=Role.ASSISTANT,
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-live-1",
+                            name="write_file",
+                            arguments={"file_path": str(target), "content": "v2\n"},
+                        )
+                    ],
+                    usage=TokenUsage(prompt_tokens=20, completion_tokens=8),
+                ),
+                Message(
+                    role=Role.ASSISTANT,
+                    content="完成更新。",
+                    usage=TokenUsage(prompt_tokens=25, completion_tokens=5),
+                ),
+            ])
+            with patch("hydra_code.orchestration.coordinator.create_client", return_value=fake_client):
+                client, _ = self._make_client(cfg, auto_approve=True)
+                self._login(client)
+                cookie_val = client.cookies.get("hydra_web_session")
+                pre_complete_stats: list[dict] = []
+                seen_turn_start = False
+                with client.websocket_connect(
+                    "/ws/session",
+                    headers={
+                        "host": "127.0.0.1:8765",
+                        "origin": "http://127.0.0.1:8765",
+                        "cookie": f"hydra_web_session={cookie_val}",
+                    },
+                ) as ws:
+                    ws.receive_json()
+                    ws.send_json({"type": "user_message", "content": "更新 live.txt"})
+                    while True:
+                        ev = ws.receive_json()
+                        if ev["type"] == "turn_start":
+                            seen_turn_start = True
+                        elif ev["type"] == "stats_update":
+                            pre_complete_stats.append(ev)
+                        elif ev["type"] == "turn_complete":
+                            break
+
+                self.assertTrue(seen_turn_start)
+                self.assertGreaterEqual(len(pre_complete_stats), 2)
+                self.assertTrue(any(ev["stats"]["total_tokens"] > 0 for ev in pre_complete_stats))
+                self.assertTrue(any(ev["checkpoint_count"] == 1 for ev in pre_complete_stats))
 
     def test_cli_web_help_runs_without_config(self):
         env = os.environ.copy()
@@ -411,10 +524,43 @@ class WebServerTests(unittest.TestCase):
             "permMenuBtn",
             "collabMenuBtn",
             "scrollBottomBtn",
+            "workspaceContextBar",
+            "workspacePillBtn",
+            "workspacePath",
+            "openWorkspaceBtn",
+            "modalBrowseWorkspaceBtn",
         ):
             self.assertIn(f'id="{element_id}"', index_resp.text)
         for removed_id in ("planSendBtn", "rightResizer"):
             self.assertNotIn(f'id="{removed_id}"', index_resp.text)
+
+        styles_resp = client.get("/static/styles.css")
+        self.assertEqual(styles_resp.status_code, 200)
+        self.assertIn(".particle-orb", styles_resp.text)
+        self.assertIn(".particle-dot-mini", styles_resp.text)
+        self.assertIn(".md-table", styles_resp.text)
+        self.assertIn(".table-wrap", styles_resp.text)
+        for marker in (".monitor-card.is-collapsed", ".monitor-toggle-btn", ".monitor-compact-summary"):
+            self.assertIn(marker, styles_resp.text)
+
+        render_js_resp = client.get("/static/render.js")
+        self.assertEqual(render_js_resp.status_code, 200)
+        for marker in ("splitMarkdownBlocks", "renderMarkdownBlock"):
+            self.assertIn(marker, render_js_resp.text)
+
+        app_js_resp = client.get("/static/app.js")
+        self.assertEqual(app_js_resp.status_code, 200)
+        for marker in (
+            "requestAnimationFrame",
+            "stats_update",
+            "/api/workspace/browse",
+            "patchMarkdownContainer",
+            "monitorCollapsed",
+            "toggleMonitorBtn",
+            "updateMonitorElapsedDom",
+            "monitor-elapsed-text",
+        ):
+            self.assertIn(marker, app_js_resp.text)
 
         for path, expected_mime in (
             ("/static/styles.css", "text/css"),
@@ -439,16 +585,17 @@ class WebServerTests(unittest.TestCase):
         self.assertTrue(registry._needs_approval("run_command", "standard", {"command": "pytest"}))
         self.assertTrue(registry._needs_approval("delete_file", "high", {"file_path": "main.py"}))
 
-        # 自动模式：自动放行工作区常规文件编辑，但仍拦截命令、联网、敏感读取与高危操作
+        # 自动模式（方案 A）：放行非高危常规操作，仍拦截敏感读取与高危操作
         r_auto = client.put("/api/session/mode", json={"permission_mode": "auto"})
         self.assertEqual(r_auto.status_code, 200)
         self.assertEqual(r_auto.json()["state"]["permission_mode"], "auto")
         self.assertFalse(registry._needs_approval("write_file", "standard", {"file_path": "main.py"}))
         self.assertFalse(registry._needs_approval("edit_file", "standard", {"file_path": "main.py"}))
-        self.assertTrue(registry._needs_approval("run_command", "standard", {"command": "pytest"}))
-        self.assertTrue(registry._needs_approval("fetch_url", "standard", {"url": "https://example.com"}))
+        self.assertFalse(registry._needs_approval("run_command", "standard", {"command": "pytest"}))
+        self.assertFalse(registry._needs_approval("fetch_url", "standard", {"url": "https://example.com"}))
         self.assertTrue(registry._needs_approval("read_file", "standard", {"file_path": ".env"}))
         self.assertTrue(registry._needs_approval("delete_file", "high", {"file_path": "main.py"}))
+        self.assertTrue(registry._needs_approval("run_command", "high", {"command": "git reset --hard"}))
 
         # 极速模式：全量免确认
         r_turbo = client.put("/api/session/mode", json={"permission_mode": "turbo"})
@@ -512,4 +659,31 @@ class WebServerTests(unittest.TestCase):
         from hydra_code.credentials import credential_store
 
         self.assertIsNone(credential_store.get_secret("dpapi:perm-fail-2"))
+
+    def test_powershell_51_syntax_rules_injected(self):
+        from hydra_code.chat import ChatSession
+        from hydra_code.tools.command_tools import RunCommandTool, get_shell_syntax_rules
+
+        tool_def = RunCommandTool().get_definition()
+        self.assertIn("PowerShell 5.1", tool_def.description)
+        self.assertIn("$LASTEXITCODE", tool_def.description)
+        cmd_desc = tool_def.parameters["properties"]["command"]["description"]
+        self.assertIn("PowerShell 5.1", cmd_desc)
+        self.assertIn("&&/||", cmd_desc)
+
+        with patch("hydra_code.tools.command_tools.sys.platform", "win32"):
+            rules = get_shell_syntax_rules()
+        self.assertIn("Windows PowerShell 5.1", rules)
+        self.assertIn("`&&`", rules)
+        self.assertIn("`||`", rules)
+        self.assertIn("$LASTEXITCODE", rules)
+
+        session = ChatSession(
+            config=Config(single_model_mode=True, default_work_mode="fast"),
+            working_dir=str(self.work_dir),
+            interactive=False,
+        )
+        sys_prompt = session.messages[0].content or ""
+        self.assertIn("PowerShell 5.1", sys_prompt)
+        self.assertIn("$LASTEXITCODE", sys_prompt)
 

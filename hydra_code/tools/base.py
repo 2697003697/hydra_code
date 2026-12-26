@@ -8,6 +8,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -443,12 +444,9 @@ class Tool(ABC):
 
 
 VALID_PERMISSION_MODES: tuple[str, ...] = ("plan", "review", "auto", "turbo")
-AUTO_SAFE_STANDARD_TOOLS: frozenset[str] = frozenset({
-    "write_file",
-    "edit_file",
-    "create_directory",
-    "move_file",
-    "copy_file",
+# 自动模式下常规操作除读取敏感文件外均免确认，高危操作仍强制确认
+AUTO_CONFIRM_STANDARD_TOOLS: frozenset[str] = frozenset({
+    "read_file",
 })
 
 
@@ -471,6 +469,7 @@ class ToolRegistry:
         self._plan_mode: bool = False
         self._read_snapshots: dict[str, tuple[int, int, str]] = {}
         self._spill_dir: Optional[Path] = None
+        self._state_lock = threading.Lock()
         self.checkpoints = CheckpointManager()
 
     @property
@@ -539,13 +538,15 @@ class ToolRegistry:
         if result.metadata.get("spill_path"):
             return
         try:
-            if self._spill_dir is None or not self._spill_dir.exists():
-                from .file_tools import register_extra_read_dir
+            with self._state_lock:
+                if self._spill_dir is None or not self._spill_dir.exists():
+                    from .file_tools import register_extra_read_dir
 
-                self._spill_dir = Path(tempfile.mkdtemp(prefix="hydra-tool-out-")).resolve()
-                register_extra_read_dir(self._spill_dir)
+                    self._spill_dir = Path(tempfile.mkdtemp(prefix="hydra-tool-out-")).resolve()
+                    register_extra_read_dir(self._spill_dir)
+                spill_dir = self._spill_dir
             safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", call_id or "out")[:48] or "out"
-            file_path = self._spill_dir / f"{safe_id}-{uuid.uuid4().hex[:6]}.txt"
+            file_path = spill_dir / f"{safe_id}-{uuid.uuid4().hex[:6]}.txt"
             file_path.write_text(content, encoding="utf-8")
             result.metadata["spill_path"] = str(file_path)
         except OSError:
@@ -553,10 +554,11 @@ class ToolRegistry:
 
     def cleanup_spill_dir(self) -> None:
         """删除当前会话的落盘临时目录并撤销只读白名单授权。"""
-        if self._spill_dir is None:
-            return
-        spill_dir = self._spill_dir
-        self._spill_dir = None
+        with self._state_lock:
+            if self._spill_dir is None:
+                return
+            spill_dir = self._spill_dir
+            self._spill_dir = None
         from .file_tools import unregister_extra_read_dir
 
         unregister_extra_read_dir(spill_dir)
@@ -670,7 +672,7 @@ class ToolRegistry:
             return False
         # 高危操作绝不允许通过本会话“记住常规工具/命令前缀”或自动模式跳过确认
         if risk_level == "standard":
-            if self._auto_approve_edits and tool_name in AUTO_SAFE_STANDARD_TOOLS:
+            if self._auto_approve_edits and tool_name not in AUTO_CONFIRM_STANDARD_TOOLS:
                 return False
             scope_key, _ = get_session_allow_scope(tool_name, args or {})
             if scope_key in self._session_allowed_tools or tool_name in self._session_allowed_tools:
@@ -685,7 +687,8 @@ class ToolRegistry:
         if resolved is None or not resolved.exists() or not resolved.is_file():
             return None
         key = str(resolved)
-        saved = self._read_snapshots.get(key)
+        with self._state_lock:
+            saved = self._read_snapshots.get(key)
         if saved is None:
             return None
         try:
@@ -700,7 +703,8 @@ class ToolRegistry:
                 f"文件 '{target_arg}' 自上次 read_file 后已被外部或其他任务修改，已拒绝盲写。"
                 "请先重新调用 read_file 查看最新内容后再修改。"
             )
-        self._read_snapshots[key] = current
+        with self._state_lock:
+            self._read_snapshots[key] = current
         return None
 
     def _update_snapshot_after_tool(self, call: ToolCall, working_dir: str) -> None:
@@ -711,9 +715,11 @@ class ToolRegistry:
         if call.name in ("read_file", "write_file", "edit_file"):
             fp = _compute_file_fingerprint(resolved)
             if fp is not None:
-                self._read_snapshots[key] = fp
+                with self._state_lock:
+                    self._read_snapshots[key] = fp
         elif call.name in ("delete_file", "move_file"):
-            self._read_snapshots.pop(key, None)
+            with self._state_lock:
+                self._read_snapshots.pop(key, None)
 
     async def execute(self, call: ToolCall, working_dir: str, role: str) -> ToolResult:
         tool = self.get(call.name)
@@ -764,21 +770,27 @@ class ToolRegistry:
                     ui.print_tool_result(call.name, False, f"已取消 {role} 的工具调用，未执行。", role=role)
                     return ToolResult(False, "", "Tool execution denied by user. Do not retry this action.")
 
-        stale_error = self._check_stale_file(call, working_dir)
+        stale_error = await asyncio.to_thread(self._check_stale_file, call, working_dir)
         if stale_error:
             ui.print_tool_result(call.name, False, stale_error, role=role)
+            await asyncio.sleep(0)
             return ToolResult(False, "", stale_error)
 
-        captured_paths = self.checkpoints.capture_before(call.name, call.arguments, working_dir)
+        captured_paths = await asyncio.to_thread(
+            self.checkpoints.capture_before, call.name, call.arguments, working_dir
+        )
         ui.print_tool_start(call.name, call.arguments, role=role)
+        # 主动让出一次事件循环，使 WebSocket 发送协程立即把 tool_start 推向前端
+        await asyncio.sleep(0)
         try:
             result = await tool.execute(call.arguments, working_dir)
         except Exception as exc:
             result = ToolResult(False, "", str(exc) or type(exc).__name__)
         if result.success:
             if captured_paths:
-                self.checkpoints.mark_mutated(captured_paths)
-            self._update_snapshot_after_tool(call, working_dir)
-        self._spill_large_output(call.id, result)
+                await asyncio.to_thread(self.checkpoints.mark_mutated, captured_paths)
+            await asyncio.to_thread(self._update_snapshot_after_tool, call, working_dir)
+        await asyncio.to_thread(self._spill_large_output, call.id, result)
         ui.print_tool_result(call.name, result.success, result.error or result.output, role=role)
+        await asyncio.sleep(0)
         return result

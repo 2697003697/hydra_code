@@ -431,7 +431,24 @@ flowchart TD
    - 高频且每轮可变的执行/权限模式与协作策略统一收归输入框底栏，使用两个上弹胶囊选择器直接显示当前值（消除复选框与双份入口的认知摩擦），并确保切换模式只改状态、不意外发送请求。
 2. **将 `/plan` 与工具授权合并为四档互斥权限状态机（`plan` / `review` / `auto` / `turbo`）**：
    - 把只读规划态与三级工具授权表达为单一 `permission_mode` 枚举，避免用户同时面对相互矛盾的布尔开关（如“既开只读规划又开自动确认”）；同时保留 `plan_mode` 与 `auto_approve` 属性，确保既有 CLI 命令和单元测试无需改动。
-   - **为何 `auto` 仅放行工作区文件变更而不放行命令与外网**：在日常编码循环中，新建/编辑/移动/复制文件可受工作区边界与 `/undo` 检查点保护，而任意终端命令、网络请求、敏感文件读取与破坏性删除副作用不可逆或风险外溢；因此 `auto` 自动放行 `AUTO_SAFE_STANDARD_TOOLS`（`write_file`/`edit_file`/`create_directory`/`move_file`/`copy_file`），对其余工具及高危操作仍保持人工审查，在流畅度与安全性之间取得务实平衡。
+   - **关于 `auto` 模式的边界取舍**：在保证安全底线的前提下，经实际使用反馈将 `auto` 调整为放行所有非高危常规操作（包含文件增改移复制、普通非高危 `run_command`、`stop_command`、`fetch_url`），仅通过 `AUTO_CONFIRM_STANDARD_TOOLS` 保留对敏感文件读取（`read_file` 读取 `.env`/私钥等）的人工确认，所有 `high` 风险操作（如 `delete_file` 与高危命令）仍强制红色高危确认。
    - 记录 `last_non_plan_permission_mode`：用户在 `plan` 模式下点击“按方案执行”时自动恢复切换规划前的非规划权限档位，避免执行阶段被卡死在只读状态或意外提权。
 3. **采用原生 CSS Container Queries（`@container`）实现无脚本组件级自适应**：
    - 左侧边栏支持自由拖拽宽度与快捷键收起（`Ctrl+B`）后，传统 `@media` 视口查询无法感知单栏自身的实际宽度；使用 `@container` 让侧栏与主区直接依据自身容器宽度折叠文字标签与调整间距，在不引入前端框架或额外 `ResizeObserver` 布局脚本的前提下保持平滑缩放。
+
+---
+
+## 26. 流式流畅度、系统目录选择、实时状态同步与 PowerShell 5.1 约束决策
+
+基于 `2.1.0` 在真实编码长任务中的使用反馈，在 `2.1.1` 中围绕事件循环防阻塞、前端渲染管线与本机交互可靠性做出以下五项工程取舍：
+
+1. **工具 I/O 与预览计算异步线程化 + 事件循环定期让出**：
+   - 原先文件工具、检查点哈希、超大输出落盘、Diff 预览与大仓库 Python 搜索直接运行在 uvicorn 主事件循环上，容易导致工具起止帧挤在一起到达、页面一卡一卡；通过将同步磁盘操作迁入 `asyncio.to_thread()`（配合 `_state_lock` 保护共享字典与 `confirm_tool` 关闭态二次校验）并在 `chat_stream()` 与 WS `_sender()` 中引入定期让出与批次上限，既消除了后端阻塞又不破坏工具确认顺序语义。
+2. **O(1) 块级增量 Markdown 渲染与自适应吐字缓冲**：
+   - 长回复流式期间每帧整段重跑 `innerHTML` 会触发频繁重排并打断选中复制；将 Markdown 解析拆为 `splitMarkdownBlocks()` + `renderMarkdownBlock()`（原生支持 GFM 表格与流式未闭合围栏代码块）后，仅替换末尾变化的顶层块节点；配合按待显示长度动态调节的 60fps 吐字缓冲与基于滚动方向的 `autoScrollSticky` 判定（仅用户真实上滑才解锁吸底），兼顾实时性与丝滑观感。
+3. **独立短生命周期子进程调起系统资源管理器**：
+   - 在 FastAPI 主进程内直接创建 `tkinter` 会触发 Tcl 线程亲和异常与进程级 DPI 冲突；改用带 `CREATE_NO_WINDOW`（Windows）与 UTF-8 标准输出的独立子进程执行文件夹选择，同时保留 macOS/Linux 命令回退、防重入锁与无 GUI 手动输入弹窗回退。
+4. **`ContextVar` 实时指标订阅与前端本地秒表解耦**：
+   - 若将 Token 统计、检查点计数与看板秒表都绑定到“整轮结束”或“后端主动推送帧”，在模型长思考/工具静默期间界面会显得卡死；通过 `stats.listen_stats_updates()` `ContextVar` 回调实时推送 `stats_update`，并将协作看板计时改为后端提供 `active`/`elapsed` 锚点、前端本地 1 秒 `setInterval` 原地更新 DOM 文本，同时支持看板自由折叠并保留用户折叠与日志展开偏好。
+5. **在工具 Schema 与全模式系统提示词统一注入 Windows PowerShell 5.1 约束**：
+   - 仅在单一入口提示容易在 Auto/Leader/Worker/Parallel 切换时失效；将 `get_shell_syntax_rules()` 集中维护在 `command_tools.py`，同步注入 `RunCommandTool` 参数说明与全部协作模式系统提示词，从源头减少 `&&`/`||`、POSIX 参数等跨 shell 语法错误。

@@ -254,6 +254,76 @@ class SearchCodebaseTool(Tool):
             return None
         return results, total_matches, capped
 
+    def _search_python_sync(
+        self,
+        pattern: str,
+        path: Path,
+        base: Path,
+        file_pattern: str,
+        offset: int,
+        max_matches: int,
+    ) -> tuple[list[str], int, bool] | str:
+        try:
+            regex = re.compile(pattern, re.IGNORECASE)
+        except re.error as e:
+            try:
+                regex = re.compile(re.escape(pattern), re.IGNORECASE)
+            except re.error:
+                return f"Invalid regex: {e}"
+
+        results: list[str] = []
+        total_matches = 0
+        capped = False
+        if path.is_file():
+            try:
+                display_path = str(path.relative_to(base))
+            except ValueError:
+                display_path = path.name
+            total_matches, capped = self._search_single_file(
+                path, display_path, regex, results, total_matches,
+                offset=offset, max_matches=max_matches,
+            )
+            return results, total_matches, capped
+
+        matcher = GitIgnoreMatcher(base)
+        for root, dirs, files in os.walk(path):
+            root_path = Path(root)
+            kept_dirs = []
+            for d in dirs:
+                dir_path = root_path / d
+                if dir_path.is_symlink() and not is_within_working_dir(dir_path, base):
+                    continue
+                rel_dir_base = dir_path.relative_to(base).as_posix()
+                if matcher.is_ignored(rel_dir_base, is_dir=True):
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
+
+            for file_name in files:
+                file_path = root_path / file_name
+                if file_path.is_symlink() and not is_within_working_dir(file_path, base):
+                    continue
+                rel_base = file_path.relative_to(base).as_posix()
+                if matcher.is_ignored(rel_base, is_dir=False):
+                    continue
+                rel_posix = file_path.relative_to(path).as_posix()
+                if file_pattern:
+                    if not (
+                        fnmatch.fnmatch(file_name, file_pattern)
+                        or fnmatch.fnmatch(rel_posix, file_pattern)
+                    ):
+                        continue
+                display_path = str(file_path.relative_to(path))
+                total_matches, capped = self._search_single_file(
+                    file_path, display_path, regex, results, total_matches,
+                    offset=offset, max_matches=max_matches,
+                )
+                if capped:
+                    break
+            if capped:
+                break
+        return results, total_matches, capped
+
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         pattern = arguments.get("pattern", "")
         search_path = arguments.get("path") or "."
@@ -295,7 +365,7 @@ class SearchCodebaseTool(Tool):
             if rg_bin:
                 use_rg = True
                 if path.is_file():
-                    enc, _ = _detect_text_encoding(path)
+                    enc, _ = await asyncio.to_thread(_detect_text_encoding, path)
                     use_rg = enc in ("utf-8", "utf-8-sig")
                 if use_rg:
                     rg_outcome = await self._search_with_ripgrep(
@@ -305,61 +375,13 @@ class SearchCodebaseTool(Tool):
             if rg_outcome is not None:
                 results, total_matches, capped = rg_outcome
             else:
-                try:
-                    regex = re.compile(pattern, re.IGNORECASE)
-                except re.error as e:
-                    try:
-                        regex = re.compile(re.escape(pattern), re.IGNORECASE)
-                    except re.error:
-                        return ToolResult(success=False, output="", error=f"Invalid regex: {e}")
-
-                if path.is_file():
-                    try:
-                        display_path = str(path.relative_to(base))
-                    except ValueError:
-                        display_path = path.name
-                    total_matches, capped = self._search_single_file(
-                        path, display_path, regex, results, total_matches,
-                        offset=offset, max_matches=max_matches,
-                    )
-                else:
-                    matcher = GitIgnoreMatcher(base)
-                    for root, dirs, files in os.walk(path):
-                        root_path = Path(root)
-                        kept_dirs = []
-                        for d in dirs:
-                            dir_path = root_path / d
-                            if dir_path.is_symlink() and not is_within_working_dir(dir_path, base):
-                                continue
-                            rel_dir_base = dir_path.relative_to(base).as_posix()
-                            if matcher.is_ignored(rel_dir_base, is_dir=True):
-                                continue
-                            kept_dirs.append(d)
-                        dirs[:] = kept_dirs
-
-                        for file_name in files:
-                            file_path = root_path / file_name
-                            if file_path.is_symlink() and not is_within_working_dir(file_path, base):
-                                continue
-                            rel_base = file_path.relative_to(base).as_posix()
-                            if matcher.is_ignored(rel_base, is_dir=False):
-                                continue
-                            rel_posix = file_path.relative_to(path).as_posix()
-                            if file_pattern:
-                                if not (
-                                    fnmatch.fnmatch(file_name, file_pattern)
-                                    or fnmatch.fnmatch(rel_posix, file_pattern)
-                                ):
-                                    continue
-                            display_path = str(file_path.relative_to(path))
-                            total_matches, capped = self._search_single_file(
-                                file_path, display_path, regex, results, total_matches,
-                                offset=offset, max_matches=max_matches,
-                            )
-                            if capped:
-                                break
-                        if capped:
-                            break
+                py_outcome = await asyncio.to_thread(
+                    self._search_python_sync,
+                    pattern, path, base, file_pattern, offset, max_matches,
+                )
+                if isinstance(py_outcome, str):
+                    return ToolResult(success=False, output="", error=py_outcome)
+                results, total_matches, capped = py_outcome
 
             if not results:
                 if total_matches > 0 and offset >= total_matches:

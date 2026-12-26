@@ -33,20 +33,6 @@
       </div>
 
       <div class="sidebar-scroll">
-        <section class="sidebar-section">
-          <div class="section-head">
-            <span>工作目录</span>
-            <button type="button" class="link-btn" id="openWorkspaceBtn">
-              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-              </svg>
-              <span>切换</span>
-            </button>
-          </div>
-          <div class="workspace-path" id="workspacePath" title="">加载中...</div>
-          <div class="workspace-meta" id="workspaceMeta"></div>
-        </section>
-
         <section class="sidebar-section sessions-section">
           <div class="section-head">
             <span>历史会话</span>
@@ -168,8 +154,26 @@
 
       <footer class="composer-wrap">
         <div class="composer-inner">
-          <div id="atPopup" class="at-popup hidden" role="listbox"></div>
-          <div class="composer-card">
+          <div class="composer-context-bar" id="workspaceContextBar">
+            <button type="button" class="workspace-pill" id="workspacePillBtn" title="点击打开系统资源管理器选择工作目录">
+              <svg class="workspace-pill-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+              </svg>
+              <span class="workspace-pill-path" id="workspacePath">加载中...</span>
+              <svg class="workspace-pill-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 9l6 6 6-6"/>
+              </svg>
+            </button>
+            <button type="button" class="icon-btn workspace-manual-btn" id="openWorkspaceBtn" title="手动输入目录路径" aria-label="手动输入目录路径">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+              </svg>
+            </button>
+            <div class="workspace-meta" id="workspaceMeta"></div>
+          </div>
+          <div class="composer-card-wrap">
+            <div id="atPopup" class="at-popup hidden" role="listbox"></div>
+            <div class="composer-card">
             <textarea
               id="promptInput"
               class="composer-input"
@@ -228,7 +232,6 @@
                 </button>
               </div>
             </div>
-          </div>
           <div class="composer-footnote" id="composerHint">Enter 发送 · Shift+Enter 换行 · @ 引用文件 · Ctrl+B 收起侧栏 · Ctrl+, 设置</div>
         </div>
       </footer>
@@ -463,7 +466,10 @@
         <div class="modal-body">
           <label class="modal-field">
             <span>本地目录路径</span>
-            <input type="text" id="workspaceInput" class="control" placeholder="例如 C:\Projects\my-app" required>
+            <div class="workspace-input-row">
+              <input type="text" id="workspaceInput" class="control" placeholder="例如 C:\Projects\my-app" required>
+              <button type="button" class="btn btn-sm" id="modalBrowseWorkspaceBtn">浏览...</button>
+            </div>
           </label>
           <p class="form-note">切换后将关闭当前运行会话，并在新目录创建独立会话与文件检查点边界。</p>
         </div>

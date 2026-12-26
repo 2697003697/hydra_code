@@ -33,6 +33,7 @@ from .loop_guard import (
 )
 from .roles import ModelRole, ROLE_PROFILES
 from .state import CollaborationState
+from ..tools.command_tools import get_shell_syntax_rules
 from .utils import clip_head_tail, extract_json as _extract_json, is_within_target_files
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..codebase.ignore import is_binary_file
@@ -935,7 +936,13 @@ class ParallelCollaborator:
                 请使用工具完成代码实现。"""
     
                 messages = [
-                    Message(role=Role.SYSTEM, content=f"你是 {task.role.value} 模型，负责实现 {module.name} 模块。你可以使用工作区工具与协作工具。"),
+                    Message(
+                        role=Role.SYSTEM,
+                        content=(
+                            f"你是 {task.role.value} 模型，负责实现 {module.name} 模块。你可以使用工作区工具与协作工具。\n\n"
+                            f"{get_shell_syntax_rules()}"
+                        ),
+                    ),
                     Message(role=Role.USER, content=prompt)
                 ]
             
@@ -1156,7 +1163,10 @@ class ParallelCollaborator:
         请简要分析失败原因，并提出具体的修复计划。不要写代码，只分析。"""
         
         messages = [
-            Message(role=Role.SYSTEM, content="你是专家，负责诊断并修复失败的模块。首先分析问题。"),
+            Message(
+                role=Role.SYSTEM,
+                content=f"你是专家，负责诊断并修复失败的模块。首先分析问题。\n\n{get_shell_syntax_rules()}",
+            ),
             Message(role=Role.USER, content=analysis_prompt)
         ]
         
@@ -1460,7 +1470,10 @@ Worker 汇报:
         messages = [
             Message(
                 role=Role.SYSTEM,
-                content=f"你是 {opus.role.value.upper()} 模型，负责整合所有工作成果。当前领域: {self.domain}",
+                content=(
+                    f"你是 {opus.role.value.upper()} 模型，负责整合所有工作成果。当前领域: {self.domain}\n\n"
+                    f"{get_shell_syntax_rules()}"
+                ),
             ),
             Message(role=Role.USER, content=prompt)
         ]

@@ -1,4 +1,11 @@
-import { escapeHtml, formatCost, formatNumber, renderDiffLines, renderMarkdown } from "./render.js";
+import {
+  escapeHtml,
+  formatCost,
+  formatNumber,
+  renderDiffLines,
+  renderMarkdownBlock,
+  splitMarkdownBlocks,
+} from "./render.js";
 
 const ROLE_DESCRIPTIONS = {
   fast: "轻量经济档：Auto 路由、快速问答、代码搜索与常规命令",
@@ -30,7 +37,7 @@ const PERMISSION_MODES = [
   {
     id: "auto",
     label: "自动模式",
-    desc: "自动放行工作区文件编辑，高危/命令/敏感文件仍确认",
+    desc: "自动放行常规编辑、命令与联网，高危操作与敏感文件仍确认",
   },
   {
     id: "turbo",
@@ -74,7 +81,37 @@ const appState = {
   running: false,
   currentAssistant: null,
   turnHadStreamContent: false,
+  autoScrollSticky: true,
+  lastScrollTop: 0,
+  activeToolsRunning: 0,
+  liveStreamChars: 0,
+  browsingWorkspace: false,
+  activeDraftSession: null,
+  workingState: {
+    el: null,
+    textEl: null,
+    elapsedEl: null,
+    startedAt: 0,
+    timer: null,
+    waiting: false,
+    lastLabel: "",
+  },
+  rafState: {
+    pending: false,
+    contentDirty: false,
+    thinkingDirty: false,
+    monitorDirty: false,
+    usageDirty: false,
+    scrollDirty: false,
+    scrollCheckDirty: false,
+  },
   monitorSnapshot: null,
+  monitorCollapsed: false,
+  monitorLogsOpen: false,
+  monitorActive: false,
+  monitorStartEpochMs: 0,
+  monitorFrozenElapsed: 0,
+  monitorTimerId: null,
   todoSnapshot: null,
   modelTests: {},
   layout: {
@@ -287,27 +324,312 @@ function setRunning(running) {
   appState.running = Boolean(running);
   $("sendBtn").classList.toggle("hidden", appState.running);
   $("stopBtn").classList.toggle("hidden", !appState.running);
+  const pillBtn = $("workspacePillBtn");
+  if (pillBtn) pillBtn.disabled = appState.running || appState.browsingWorkspace;
+  const statsBtn = $("openStatsBtn");
+  if (statsBtn) statsBtn.classList.toggle("is-live", appState.running);
   $("composerHint").textContent = appState.running
     ? "任务执行中，如需审批或澄清请直接在上方卡片操作"
     : "Enter 发送 · Shift+Enter 换行 · @ 引用文件 · Ctrl+B 收起侧栏 · Ctrl+, 设置";
+}
+
+let particleSvgSeq = 0;
+
+function buildParticleOrbSvg() {
+  particleSvgSeq += 1;
+  const gid = `hydra-orb-grad-${particleSvgSeq}`;
+  return `
+    <svg class="particle-orb" viewBox="0 0 24 24" aria-hidden="true">
+      <defs>
+        <linearGradient id="${gid}" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#D97757"/>
+          <stop offset="38%" stop-color="#F0B35B"/>
+          <stop offset="72%" stop-color="#E06B7D"/>
+          <stop offset="100%" stop-color="#A774C9"/>
+        </linearGradient>
+      </defs>
+      <g class="particle-ring-a">
+        <circle class="particle-dot" cx="12" cy="3.2" r="1.5" fill="url(#${gid})"/>
+        <circle class="particle-dot" cx="19.6" cy="7.6" r="1.35" fill="url(#${gid})"/>
+        <circle class="particle-dot" cx="18.2" cy="17.8" r="1.6" fill="url(#${gid})"/>
+        <circle class="particle-dot" cx="6.2" cy="18.2" r="1.3" fill="url(#${gid})"/>
+      </g>
+      <g class="particle-ring-b">
+        <circle class="particle-dot" cx="4.4" cy="9.2" r="1.25" fill="#F0B35B"/>
+        <circle class="particle-dot" cx="12" cy="20.6" r="1.2" fill="#E06B7D"/>
+        <circle class="particle-dot" cx="19.4" cy="12.6" r="1.15" fill="#A774C9"/>
+      </g>
+      <circle class="particle-core" cx="12" cy="12" r="2.9" fill="url(#${gid})"/>
+    </svg>
+  `;
+}
+
+function updateWorkingElapsed() {
+  const ws = appState.workingState;
+  if (!ws.elapsedEl || !ws.startedAt) return;
+  const secs = Math.max(0, Math.floor((Date.now() - ws.startedAt) / 1000));
+  ws.elapsedEl.textContent = `${secs}s`;
+}
+
+function ensureWorkingIndicator(label, { waiting = false } = {}) {
+  const ws = appState.workingState;
+  const timeline = $("timeline");
+  if (!timeline) return;
+  const nextLabel = label || "";
+  const nextWaiting = Boolean(waiting);
+  if (
+    ws.el
+    && ws.el.parentElement === timeline
+    && timeline.lastElementChild === ws.el
+    && ws.lastLabel === nextLabel
+    && ws.waiting === nextWaiting
+  ) {
+    return;
+  }
+  clearEmptyState();
+  if (!ws.el) {
+    const row = document.createElement("div");
+    row.className = "working-status-row";
+    row.setAttribute("role", "status");
+    row.setAttribute("aria-live", "polite");
+    row.innerHTML = `${buildParticleOrbSvg()}<span class="working-status-text"></span><span class="working-status-elapsed">0s</span>`;
+    ws.el = row;
+    ws.textEl = row.querySelector(".working-status-text");
+    ws.elapsedEl = row.querySelector(".working-status-elapsed");
+    ws.startedAt = Date.now();
+    if (ws.timer) window.clearInterval(ws.timer);
+    ws.timer = window.setInterval(updateWorkingElapsed, 1000);
+  }
+  ws.waiting = nextWaiting;
+  ws.lastLabel = nextLabel;
+  ws.el.classList.toggle("is-waiting", ws.waiting);
+  if (nextLabel && ws.textEl) ws.textEl.textContent = nextLabel;
+  updateWorkingElapsed();
+  if (ws.el.parentElement !== timeline || timeline.lastElementChild !== ws.el) {
+    timeline.appendChild(ws.el);
+  }
+  scheduleScrollBottom();
+}
+
+function clearWorkingIndicator() {
+  const ws = appState.workingState;
+  if (ws.timer) {
+    window.clearInterval(ws.timer);
+    ws.timer = null;
+  }
+  if (ws.el) {
+    ws.el.remove();
+  }
+  ws.el = null;
+  ws.textEl = null;
+  ws.elapsedEl = null;
+  ws.startedAt = 0;
+  ws.waiting = false;
+  ws.lastLabel = "";
+  appState.activeToolsRunning = 0;
+}
+
+function scheduleRafFlush() {
+  if (appState.rafState.pending) return;
+  appState.rafState.pending = true;
+  window.requestAnimationFrame(flushRafFrame);
+}
+
+function scheduleScrollBottom() {
+  if (!appState.autoScrollSticky) return;
+  appState.rafState.scrollDirty = true;
+  scheduleRafFlush();
+}
+
+function flushThinkingBuffer(card) {
+  if (!card || !card.thinkingPending) return;
+  const chunk = card.thinkingPending;
+  card.thinkingPending = "";
+  card.thinkingText += chunk;
+  card.thinkingBox.classList.remove("hidden");
+  if (!card.thinkingTextNode) {
+    card.thinkingTextNode = document.createTextNode(card.thinkingText);
+    card.thinkingBody.textContent = "";
+    card.thinkingBody.appendChild(card.thinkingTextNode);
+  } else {
+    card.thinkingTextNode.appendData(chunk);
+  }
+  card.thinkingSummary.textContent = card.thinkingDone
+    ? `思考过程（已完成 · ${card.thinkingText.length} 字）`
+    : `思考中...（${card.thinkingText.length} 字）`;
+  if (!card.thinkingDone && !card.thinkingBox.open) {
+    card.thinkingBox.open = true;
+  }
+}
+
+function patchMarkdownContainer(card, text) {
+  const container = card.mdBody;
+  if (!container) return;
+  const nextBlocks = splitMarkdownBlocks(text);
+  const prev = card.renderedBlocks || [];
+  const nextRecords = [];
+  const count = nextBlocks.length;
+
+  for (let i = 0; i < count; i += 1) {
+    const raw = nextBlocks[i];
+    const existing = prev[i];
+    if (existing && existing.raw === raw && existing.el.parentElement === container) {
+      nextRecords.push(existing);
+      continue;
+    }
+    const holder = document.createElement("div");
+    holder.innerHTML = renderMarkdownBlock(raw);
+    const newEl = holder.firstElementChild || document.createTextNode(raw);
+    if (existing && existing.el.parentElement === container) {
+      container.replaceChild(newEl, existing.el);
+    } else {
+      container.appendChild(newEl);
+    }
+    nextRecords.push({ raw, el: newEl });
+  }
+  for (let i = count; i < prev.length; i += 1) {
+    if (prev[i].el.parentElement === container) {
+      container.removeChild(prev[i].el);
+    }
+  }
+  card.renderedBlocks = nextRecords;
+  card.contentText = text;
+}
+
+function flushContentBuffer(card, force = false) {
+  if (!card || !card.mdBody) return;
+  if (!card.contentPending && !card.contentDirty) return;
+  if (force) {
+    if (card.contentPending) {
+      card.contentDisplayed += card.contentPending;
+      card.contentPending = "";
+    }
+    card.contentDirty = false;
+    patchMarkdownContainer(card, card.contentDisplayed);
+    if (appState.autoScrollSticky) {
+      appState.rafState.scrollDirty = true;
+    }
+    return;
+  }
+  const len = card.contentPending.length;
+  if (len > 0) {
+    let take;
+    if (len <= 8) take = Math.min(len, 3);
+    else if (len <= 40) take = Math.max(4, Math.ceil(len * 0.18));
+    else if (len <= 180) take = Math.ceil(len * 0.24);
+    else take = Math.ceil(len * 0.35);
+    // 避免切断 UTF-16 代理对导致出现孤立乱码字符
+    const lastCode = card.contentPending.charCodeAt(take - 1);
+    if (lastCode >= 0xD800 && lastCode <= 0xDBFF && take < len) {
+      take += 1;
+    }
+    card.contentDisplayed += card.contentPending.slice(0, take);
+    card.contentPending = card.contentPending.slice(take);
+    patchMarkdownContainer(card, card.contentDisplayed);
+    if (appState.autoScrollSticky) {
+      appState.rafState.scrollDirty = true;
+    }
+  }
+  if (card.contentPending.length > 0) {
+    card.contentDirty = true;
+    appState.rafState.contentDirty = true;
+    scheduleRafFlush();
+  } else {
+    card.contentDirty = false;
+  }
+}
+
+function flushAssistantCard(forceContent = false) {
+  const card = appState.currentAssistant;
+  if (!card) return;
+  flushThinkingBuffer(card);
+  if (forceContent) {
+    flushContentBuffer(card, true);
+  }
+}
+
+function refreshLiveUsagePill() {
+  const s = appState.session;
+  if (!s) return;
+  const baseTokens = Number(s.stats?.total_tokens || 0);
+  const estExtra = appState.running && appState.liveStreamChars > 0
+    ? Math.ceil(appState.liveStreamChars / 3)
+    : 0;
+  const el = $("usagePillText");
+  if (!el) return;
+  if (estExtra > 0) {
+    el.textContent = `~${formatCompactTokens(baseTokens + estExtra)}`;
+  } else {
+    el.textContent = formatCompactTokens(baseTokens);
+  }
+}
+
+function flushRafFrame() {
+  const rf = appState.rafState;
+  rf.pending = false;
+
+  const card = appState.currentAssistant;
+  if (rf.thinkingDirty) {
+    rf.thinkingDirty = false;
+    if (card) flushThinkingBuffer(card);
+  }
+  if (rf.contentDirty) {
+    rf.contentDirty = false;
+    if (card) flushContentBuffer(card, false);
+  }
+  if (rf.monitorDirty) {
+    rf.monitorDirty = false;
+    renderBoardArea();
+  }
+  if (rf.usageDirty) {
+    rf.usageDirty = false;
+    refreshLiveUsagePill();
+  }
+  if (rf.scrollDirty) {
+    rf.scrollDirty = false;
+    const el = $("timeline");
+    if (el && appState.autoScrollSticky) {
+      el.scrollTop = el.scrollHeight;
+      appState.lastScrollTop = el.scrollTop;
+    }
+    const btn = $("scrollBottomBtn");
+    if (btn && appState.autoScrollSticky) {
+      btn.classList.add("hidden");
+    }
+  }
+  if (rf.scrollCheckDirty) {
+    rf.scrollCheckDirty = false;
+    updateScrollBottomButton();
+  }
 }
 
 function updateScrollBottomButton() {
   const el = $("timeline");
   const btn = $("scrollBottomBtn");
   if (!el || !btn) return;
-  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  const curTop = el.scrollTop;
+  const dist = el.scrollHeight - curTop - el.clientHeight;
+  if (dist <= 48) {
+    appState.autoScrollSticky = true;
+  } else if (curTop < appState.lastScrollTop - 4) {
+    appState.autoScrollSticky = false;
+  }
+  appState.lastScrollTop = curTop;
   btn.classList.toggle("hidden", dist <= 120);
 }
 
 function scrollTimelineToBottom(smooth = false) {
   const el = $("timeline");
+  if (!el) return;
+  appState.autoScrollSticky = true;
   if (smooth) {
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    $("scrollBottomBtn")?.classList.add("hidden");
   } else {
     el.scrollTop = el.scrollHeight;
+    appState.lastScrollTop = el.scrollTop;
+    $("scrollBottomBtn")?.classList.add("hidden");
   }
-  updateScrollBottomButton();
 }
 
 function clearEmptyState() {
@@ -327,8 +649,14 @@ function ensureEmptyStateIfNeeded() {
 
 function appendTimelineNode(node) {
   clearEmptyState();
-  $("timeline").appendChild(node);
-  scrollTimelineToBottom();
+  const timeline = $("timeline");
+  const wsEl = appState.workingState.el;
+  if (wsEl && wsEl.parentElement === timeline) {
+    timeline.insertBefore(node, wsEl);
+  } else {
+    timeline.appendChild(node);
+  }
+  scheduleScrollBottom();
   return node;
 }
 
@@ -337,28 +665,80 @@ function createAssistantCard({ streaming = false, roleLabel = "助手" } = {}) {
   card.className = "msg msg-assistant";
   card.innerHTML = `
     <div class="msg-role">${escapeHtml(roleLabel)}</div>
-    <details class="thinking-box hidden">
-      <summary class="thinking-summary">思考过程</summary>
-      <div class="thinking-body"></div>
-    </details>
-    <div class="md-body"></div>
-    <div class="tool-pills hidden"></div>
-    <div class="phase-note tool-prep hidden"></div>
+    <div class="assistant-blocks"></div>
   `;
   appendTimelineNode(card);
   return {
     el: card,
-    thinkingBox: card.querySelector(".thinking-box"),
-    thinkingSummary: card.querySelector(".thinking-summary"),
-    thinkingBody: card.querySelector(".thinking-body"),
-    mdBody: card.querySelector(".md-body"),
-    toolPills: card.querySelector(".tool-pills"),
-    toolPrep: card.querySelector(".tool-prep"),
+    blocks: card.querySelector(".assistant-blocks"),
+    thinkingBox: null,
+    thinkingSummary: null,
+    thinkingBody: null,
+    thinkingTextNode: null,
     thinkingText: "",
+    thinkingPending: "",
+    thinkingDone: false,
+    mdBody: null,
     contentText: "",
+    contentDisplayed: "",
+    contentPending: "",
+    renderedBlocks: [],
+    contentDirty: false,
+    toolPills: null,
+    lastBlockType: "",
     streaming,
     pillsByTool: [],
   };
+}
+
+function ensureThinkingBlock(card) {
+  if (card.lastBlockType === "thinking" && card.thinkingBox) {
+    return card.thinkingBox;
+  }
+  const box = document.createElement("details");
+  box.className = "thinking-box";
+  box.open = true;
+  box.innerHTML = `<summary class="thinking-summary">思考中...</summary><div class="thinking-body"></div>`;
+  card.blocks.appendChild(box);
+  card.thinkingBox = box;
+  card.thinkingSummary = box.querySelector(".thinking-summary");
+  card.thinkingBody = box.querySelector(".thinking-body");
+  card.thinkingTextNode = null;
+  card.thinkingText = "";
+  card.thinkingPending = "";
+  card.thinkingDone = false;
+  card.lastBlockType = "thinking";
+  return box;
+}
+
+function ensureContentBlock(card) {
+  if (card.lastBlockType === "content" && card.mdBody) {
+    return card.mdBody;
+  }
+  if (card.contentDirty) flushContentBuffer(card, true);
+  const body = document.createElement("div");
+  body.className = "md-body";
+  card.blocks.appendChild(body);
+  card.mdBody = body;
+  card.contentText = "";
+  card.contentDisplayed = "";
+  card.contentPending = "";
+  card.renderedBlocks = [];
+  card.contentDirty = false;
+  card.lastBlockType = "content";
+  return body;
+}
+
+function ensureToolPillsBlock(card) {
+  if (card.lastBlockType === "tools" && card.toolPills) {
+    return card.toolPills;
+  }
+  const wrap = document.createElement("div");
+  wrap.className = "tool-pills";
+  card.blocks.appendChild(wrap);
+  card.toolPills = wrap;
+  card.lastBlockType = "tools";
+  return wrap;
 }
 
 function ensureAssistantCard(roleLabel = "助手") {
@@ -368,36 +748,55 @@ function ensureAssistantCard(roleLabel = "助手") {
   return appState.currentAssistant;
 }
 
-function updateAssistantThinking(card, text, finished = false) {
-  card.thinkingText = text;
-  if (!text) return;
-  card.thinkingBox.classList.remove("hidden");
-  card.thinkingBody.textContent = text;
-  card.thinkingSummary.textContent = finished
-    ? `思考过程（已完成 · ${text.length} 字）`
-    : `思考中...（${text.length} 字）`;
-  if (!finished && !card.thinkingBox.open) {
-    card.thinkingBox.open = true;
+function finishActiveThinkingBlock(card) {
+  if (!card || !card.thinkingBox) return;
+  flushThinkingBuffer(card);
+  card.thinkingDone = true;
+  if (card.thinkingText) {
+    card.thinkingSummary.textContent = `思考过程（已完成 · ${card.thinkingText.length} 字）`;
+    card.thinkingBox.open = false;
   }
 }
 
+function updateAssistantThinking(card, text, finished = false) {
+  if (!text) return;
+  ensureThinkingBlock(card);
+  card.thinkingText = text;
+  card.thinkingPending = "";
+  card.thinkingDone = Boolean(finished);
+  card.thinkingTextNode = document.createTextNode(text);
+  card.thinkingBody.textContent = "";
+  card.thinkingBody.appendChild(card.thinkingTextNode);
+  card.thinkingSummary.textContent = finished
+    ? `思考过程（已完成 · ${text.length} 字）`
+    : `思考中...（${text.length} 字）`;
+  card.thinkingBox.open = !finished;
+}
+
 function updateAssistantContent(card, text) {
-  card.contentText = text;
-  card.mdBody.innerHTML = renderMarkdown(text);
-  scrollTimelineToBottom();
+  ensureContentBlock(card);
+  card.contentDisplayed = String(text ?? "");
+  card.contentPending = "";
+  card.contentDirty = false;
+  patchMarkdownContainer(card, card.contentDisplayed);
+  scheduleScrollBottom();
 }
 
 function addToolPill(card, role, toolName, target, state = "running") {
-  card.toolPills.classList.remove("hidden");
+  const wrap = ensureToolPillsBlock(card);
   const pill = document.createElement("span");
   pill.className = `tool-pill ${state}`;
   const prefix = role ? `[${role}] ` : "";
-  const icon = state === "ok" ? "✓ " : state === "fail" ? "✗ " : "⋯ ";
   const suffix = target ? ` ${target.slice(0, 48)}` : "";
-  pill.textContent = `${icon}${prefix}${toolName}${suffix}`;
-  card.toolPills.appendChild(pill);
+  if (state === "running") {
+    pill.innerHTML = `<span class="particle-dot-mini" aria-hidden="true"></span><span>${escapeHtml(`${prefix}${toolName}${suffix}`)}</span>`;
+  } else {
+    const icon = state === "ok" ? "✓ " : "✗ ";
+    pill.textContent = `${icon}${prefix}${toolName}${suffix}`;
+  }
+  wrap.appendChild(pill);
   card.pillsByTool.push({ toolName, role, pill });
-  scrollTimelineToBottom();
+  scheduleScrollBottom();
 }
 
 function markToolResult(card, role, toolName, success, summary) {
@@ -408,7 +807,7 @@ function markToolResult(card, role, toolName, success, summary) {
       entry.pill.classList.add(success ? "ok" : "fail");
       const prefix = role ? `[${role}] ` : "";
       entry.pill.textContent = `${success ? "✓ " : "✗ "}${prefix}${toolName}${summary ? " · " + summary.slice(0, 60) : ""}`;
-      scrollTimelineToBottom();
+      scheduleScrollBottom();
       return;
     }
   }
@@ -426,6 +825,7 @@ function renderUserMessage(content) {
 }
 
 function renderStoredMessages(messages) {
+  clearWorkingIndicator();
   const timeline = $("timeline");
   timeline.innerHTML = "";
   appState.currentAssistant = null;
@@ -458,6 +858,85 @@ function renderStoredMessages(messages) {
   scrollTimelineToBottom();
 }
 
+function getMonitorElapsedSeconds() {
+  if (appState.monitorActive && appState.monitorStartEpochMs > 0) {
+    return Math.max(0, Math.floor((Date.now() - appState.monitorStartEpochMs) / 1000));
+  }
+  return Math.max(0, Math.floor(Number(appState.monitorFrozenElapsed || 0)));
+}
+
+function updateMonitorElapsedDom() {
+  const text = `${getMonitorElapsedSeconds()}s`;
+  document.querySelectorAll("#monitorCard .monitor-elapsed-text").forEach((el) => {
+    if (el.textContent !== text) el.textContent = text;
+  });
+}
+
+function stopMonitorTimer(finalElapsed = null) {
+  if (appState.monitorTimerId) {
+    window.clearInterval(appState.monitorTimerId);
+    appState.monitorTimerId = null;
+  }
+  if (finalElapsed !== null && finalElapsed !== undefined && Number.isFinite(Number(finalElapsed))) {
+    appState.monitorFrozenElapsed = Math.max(0, Math.floor(Number(finalElapsed)));
+  } else if (appState.monitorActive && appState.monitorStartEpochMs > 0) {
+    appState.monitorFrozenElapsed = getMonitorElapsedSeconds();
+  }
+  appState.monitorActive = false;
+  updateMonitorElapsedDom();
+}
+
+function syncMonitorTimer(mon, isEnd = false) {
+  if (!isEnd && mon && mon.active !== false && appState.running) {
+    const serverElapsed = Math.max(0, Number(mon.elapsed || 0));
+    const candidateStart = Date.now() - serverElapsed * 1000;
+    // 仅在首次启动或偏差超过 2 秒时重新校准，避免高频事件引起跳秒抖动
+    if (!appState.monitorActive || !appState.monitorStartEpochMs || Math.abs(candidateStart - appState.monitorStartEpochMs) > 2000) {
+      appState.monitorStartEpochMs = candidateStart;
+    }
+    appState.monitorFrozenElapsed = Math.max(0, Math.floor((Date.now() - appState.monitorStartEpochMs) / 1000));
+    appState.monitorActive = true;
+    if (!appState.monitorTimerId) {
+      appState.monitorTimerId = window.setInterval(updateMonitorElapsedDom, 1000);
+    }
+    updateMonitorElapsedDom();
+    return;
+  }
+  stopMonitorTimer(mon?.elapsed);
+}
+
+function clearMonitorState({ resetCollapse = false } = {}) {
+  stopMonitorTimer(0);
+  appState.monitorSnapshot = null;
+  appState.monitorStartEpochMs = 0;
+  appState.monitorFrozenElapsed = 0;
+  appState.monitorLogsOpen = false;
+  if (resetCollapse) {
+    appState.monitorCollapsed = false;
+  }
+}
+
+function buildMonitorCompactSummary(mon) {
+  const tasks = Array.isArray(mon.tasks) ? mon.tasks : [];
+  if (mon.kind === "leader") {
+    if (tasks.length) {
+      const done = tasks.filter((t) => t.status === "completed" || t.status === "reviewed").length;
+      const running = tasks.filter((t) => t.status === "running").length;
+      const failed = tasks.filter((t) => t.status === "failed").length;
+      const parts = [];
+      if (running > 0) parts.push(`进行中 ${running}`);
+      parts.push(`已完成 ${done}/${tasks.length}`);
+      if (failed > 0) parts.push(`失败 ${failed}`);
+      return parts.join(" · ");
+    }
+    return mon.phase || "";
+  }
+  if (tasks.length) {
+    return `${tasks.length} 个模块`;
+  }
+  return "";
+}
+
 function renderBoardArea() {
   const area = $("boardArea");
   const monitorCard = $("monitorCard");
@@ -467,9 +946,20 @@ function renderBoardArea() {
 
   if (!mon) {
     monitorCard.classList.add("hidden");
+    monitorCard.classList.remove("is-collapsed");
     monitorCard.innerHTML = "";
+    monitorCard.onclick = null;
   } else {
     monitorCard.classList.remove("hidden");
+    const collapsed = Boolean(appState.monitorCollapsed);
+    monitorCard.classList.toggle("is-collapsed", collapsed);
+    const elapsedSec = getMonitorElapsedSeconds();
+    const isLive = Boolean(appState.monitorActive && appState.running && mon.active !== false);
+    const dotHtml = isLive ? `<span class="particle-dot-mini" aria-hidden="true"></span>` : "";
+    const chevronSvg = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>`;
+    const toggleBtnHtml = `<button type="button" class="monitor-toggle-btn" id="toggleMonitorBtn" title="${collapsed ? "展开协作看板" : "折叠为最简状态条"}" aria-label="${collapsed ? "展开协作看板" : "折叠协作看板"}" aria-expanded="${String(!collapsed)}">${chevronSvg}</button>`;
+    const compactSummary = buildMonitorCompactSummary(mon);
+
     if (mon.kind === "leader") {
       const roundText = mon.current_round > 0
         ? (mon.max_rounds > 0 ? `第 ${mon.current_round}/${mon.max_rounds} 轮` : `第 ${mon.current_round} 轮`)
@@ -484,12 +974,21 @@ function renderBoardArea() {
       const logs = (mon.logs || []).map((l) => `<li>${escapeHtml(l)}</li>`).join("");
       monitorCard.innerHTML = `
         <div class="monitor-head">
-          <span class="monitor-title">Leader 协作 · ${escapeHtml(mon.leader_role || "leader")}</span>
-          <span class="chip">${escapeHtml(roundText)} · ${escapeHtml(String(mon.elapsed || 0))}s</span>
+          <div class="monitor-head-left">
+            ${dotHtml}
+            <span class="monitor-title">Leader · ${escapeHtml(mon.leader_role || "leader")}</span>
+            ${collapsed && compactSummary ? `<span class="monitor-compact-summary" title="${escapeHtml(compactSummary)}">${escapeHtml(compactSummary)}</span>` : ""}
+          </div>
+          <div class="monitor-head-right">
+            <span class="chip">${escapeHtml(roundText)} · <span class="monitor-elapsed-text">${elapsedSec}s</span></span>
+            ${toggleBtnHtml}
+          </div>
         </div>
-        <div class="monitor-phase">${escapeHtml(mon.phase || "")}</div>
-        ${rows ? `<table class="monitor-table"><thead><tr><th>任务</th><th>执行者</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table>` : ""}
-        ${logs ? `<details class="monitor-logs"><summary>活动日志（${mon.logs.length} 条）</summary><ul>${logs}</ul></details>` : ""}
+        ${collapsed ? "" : `
+          <div class="monitor-phase">${escapeHtml(mon.phase || "")}</div>
+          ${rows ? `<table class="monitor-table"><thead><tr><th>任务</th><th>执行者</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table>` : ""}
+          ${logs ? `<details class="monitor-logs" ${appState.monitorLogsOpen ? "open" : ""}><summary>活动日志（${mon.logs.length} 条）</summary><ul>${logs}</ul></details>` : ""}
+        `}
       `;
     } else {
       const rows = (mon.tasks || [])
@@ -498,13 +997,43 @@ function renderBoardArea() {
       const logs = (mon.logs || []).map((l) => `<li>${escapeHtml(l)}</li>`).join("");
       monitorCard.innerHTML = `
         <div class="monitor-head">
-          <span class="monitor-title">${escapeHtml(mon.title || "并行执行")}</span>
-          <span class="chip">${(mon.tasks || []).length} 个模块</span>
+          <div class="monitor-head-left">
+            ${dotHtml}
+            <span class="monitor-title">${escapeHtml(mon.title || "并行执行")}</span>
+            ${collapsed && compactSummary ? `<span class="monitor-compact-summary">${escapeHtml(compactSummary)}</span>` : ""}
+          </div>
+          <div class="monitor-head-right">
+            <span class="chip">${(mon.tasks || []).length} 个模块 · <span class="monitor-elapsed-text">${elapsedSec}s</span></span>
+            ${toggleBtnHtml}
+          </div>
         </div>
-        ${rows ? `<table class="monitor-table"><thead><tr><th>模块</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table>` : ""}
-        ${logs ? `<details class="monitor-logs"><summary>状态日志（${mon.logs.length} 条）</summary><ul>${logs}</ul></details>` : ""}
+        ${collapsed ? "" : `
+          ${rows ? `<table class="monitor-table"><thead><tr><th>模块</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table>` : ""}
+          ${logs ? `<details class="monitor-logs" ${appState.monitorLogsOpen ? "open" : ""}><summary>状态日志（${mon.logs.length} 条）</summary><ul>${logs}</ul></details>` : ""}
+        `}
       `;
     }
+
+    const toggleBtn = $("toggleMonitorBtn");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        appState.monitorCollapsed = !appState.monitorCollapsed;
+        renderBoardArea();
+      });
+    }
+    const logsEl = monitorCard.querySelector(".monitor-logs");
+    if (logsEl) {
+      logsEl.addEventListener("toggle", () => {
+        appState.monitorLogsOpen = logsEl.open;
+      });
+    }
+    monitorCard.onclick = collapsed
+      ? () => {
+          appState.monitorCollapsed = false;
+          renderBoardArea();
+        }
+      : null;
   }
 
   if (!todo || !Array.isArray(todo.items) || !todo.items.length) {
@@ -721,6 +1250,7 @@ function renderApprovalCard(ev) {
       if (!sendWs({ type: "approval_response", request_id: ev.request_id, decision })) return;
       const labels = { once: "已允许本次执行", session: "已允许本会话此类操作", deny: "已拒绝执行" };
       card.querySelector(".card-actions").innerHTML = `<span class="interaction-resolved">${labels[raw] || "已处理"}</span>`;
+      if (appState.running) ensureWorkingIndicator("已提交审批，继续执行...");
     });
   });
   appendTimelineNode(card);
@@ -756,6 +1286,7 @@ function renderAskUserCard(ev) {
     card.querySelector(".card-actions").innerHTML = `<span class="interaction-resolved">已回复：${escapeHtml(answer || "采用默认方案")}</span>`;
     card.querySelector(".ask-input").disabled = true;
     card.querySelectorAll("[data-opt]").forEach((b) => { b.disabled = true; });
+    if (appState.running) ensureWorkingIndicator("已提交回复，继续执行...");
   };
   card.querySelectorAll("[data-opt]").forEach((btn) => {
     btn.addEventListener("click", () => resolve(btn.getAttribute("data-opt")));
@@ -794,6 +1325,7 @@ function renderLoopCard(ev) {
       const labels = { continue: "继续执行", guide: "已发送补充指示", finish: "要求总结收尾", abort: "已中止" };
       card.querySelector(".card-actions").innerHTML = `<span class="interaction-resolved">已选择：${labels[action] || action}</span>`;
       card.querySelector(".loop-input").disabled = true;
+      if (appState.running) ensureWorkingIndicator("已提交响应，继续执行...");
     });
   });
   appendTimelineNode(card);
@@ -824,6 +1356,7 @@ function renderPlanConfirmCard(ev) {
       const labels = { execute: "已批准执行方案", revise: "已提交修订意见", cancel: "已取消执行" };
       card.querySelector(".card-actions").innerHTML = `<span class="interaction-resolved">${labels[action] || action}</span>`;
       card.querySelector(".plan-input").disabled = true;
+      if (appState.running) ensureWorkingIndicator("已提交响应，继续执行...");
     });
   });
   appendTimelineNode(card);
@@ -838,51 +1371,109 @@ function handleWsEvent(ev) {
         applySessionState(ev.state, { renderMessages: ev.type === "connected" && !appState.running });
       }
       break;
+    case "turn_start": {
+      setRunning(true);
+      appState.liveStreamChars = 0;
+      appState.activeDraftSession = {
+        session_id: ev.session_id || appState.session?.session_id || "draft",
+        preview: ev.preview || "新对话",
+        mode: ev.mode || appState.session?.mode || "auto",
+        working_dir: ev.working_dir || appState.session?.working_dir || "",
+        updated_at: new Date().toISOString(),
+        message_count: Math.max(1, (appState.session?.messages?.length || 0) + 1),
+      };
+      if (appState.session) {
+        if (ev.working_dir) appState.session.working_dir = ev.working_dir;
+        if (typeof ev.git_branch === "string") appState.session.git_branch = ev.git_branch;
+        updateWorkspaceBadges();
+      }
+      renderSessions();
+      ensureWorkingIndicator("正在分析请求...");
+      break;
+    }
+    case "stats_update": {
+      appState.liveStreamChars = 0;
+      if (appState.session) {
+        if (ev.stats) appState.session.stats = ev.stats;
+        if (ev.turn_stats) appState.session.turn_stats = ev.turn_stats;
+        if (ev.checkpoint_count !== undefined && ev.checkpoint_count !== null) {
+          appState.session.checkpoint_count = ev.checkpoint_count;
+        }
+        if (ev.work_history) appState.session.work_history = ev.work_history;
+        if (ev.working_dir) appState.session.working_dir = ev.working_dir;
+        if (typeof ev.git_branch === "string") appState.session.git_branch = ev.git_branch;
+        if (Array.isArray(ev.instruction_files)) appState.session.instruction_files = ev.instruction_files;
+        updateWorkspaceBadges();
+        const statsTab = $("tab-stats");
+        if (statsTab && !statsTab.classList.contains("hidden") && !$("settingsModal").classList.contains("hidden")) {
+          renderStats();
+        }
+      }
+      break;
+    }
     case "turn_header": {
+      flushAssistantCard(true);
       appState.currentAssistant = null;
       appState.turnHadStreamContent = false;
+      appState.activeToolsRunning = 0;
       const div = document.createElement("div");
       div.className = "turn-divider";
       div.textContent = ev.title || "执行回合";
       appendTimelineNode(div);
+      ensureWorkingIndicator(`已进入 ${ev.title || "执行回合"}...`);
       break;
     }
     case "stream_start": {
-      appState.currentAssistant = createAssistantCard({ streaming: true, roleLabel: appState.session?.mode_label || "助手" });
+      const card = ensureAssistantCard(appState.session?.mode_label || "助手");
+      card.streaming = true;
       break;
     }
     case "thinking_delta": {
+      const delta = ev.delta || "";
+      if (!delta) break;
       const card = ensureAssistantCard();
-      updateAssistantThinking(card, card.thinkingText + (ev.delta || ""), false);
-      scrollTimelineToBottom();
+      ensureThinkingBlock(card);
+      card.thinkingPending += delta;
+      appState.liveStreamChars += delta.length;
+      const totalLen = card.thinkingText.length + card.thinkingPending.length;
+      appState.rafState.thinkingDirty = true;
+      appState.rafState.usageDirty = true;
+      scheduleRafFlush();
+      ensureWorkingIndicator(`正在深度思考...（${totalLen} 字）`);
       break;
     }
     case "content_delta": {
+      const delta = ev.delta || "";
+      if (!delta) break;
       const card = ensureAssistantCard();
-      if (card.thinkingText && card.thinkingBox.open) {
-        updateAssistantThinking(card, card.thinkingText, true);
-        card.thinkingBox.open = false;
+      if (card.lastBlockType === "thinking") {
+        finishActiveThinkingBlock(card);
       }
+      ensureContentBlock(card);
+      card.contentPending += delta;
+      card.contentDirty = true;
       appState.turnHadStreamContent = true;
-      updateAssistantContent(card, card.contentText + (ev.delta || ""));
+      appState.liveStreamChars += delta.length;
+      appState.rafState.contentDirty = true;
+      appState.rafState.usageDirty = true;
+      scheduleRafFlush();
+      scheduleScrollBottom();
+      ensureWorkingIndicator("正在生成回复...");
       break;
     }
     case "tool_preparing": {
-      const card = ensureAssistantCard();
-      card.toolPrep.classList.remove("hidden");
-      card.toolPrep.textContent = `准备调用工具：${ev.tool_name}（参数已接收 ${ev.args_chars || 0} 字）`;
-      scrollTimelineToBottom();
+      appState.liveStreamChars += 32;
+      appState.rafState.usageDirty = true;
+      scheduleRafFlush();
+      ensureWorkingIndicator(`正在准备调用 ${ev.tool_name || "tool"}（已接收 ${ev.args_chars || 0} 字）`);
       break;
     }
     case "stream_end": {
-      if (appState.currentAssistant) {
-        const card = appState.currentAssistant;
+      const card = appState.currentAssistant;
+      if (card) {
         card.streaming = false;
-        card.toolPrep.classList.add("hidden");
-        if (card.thinkingText) {
-          updateAssistantThinking(card, card.thinkingText, true);
-          card.thinkingBox.open = false;
-        }
+        finishActiveThinkingBlock(card);
+        flushContentBuffer(card, true);
       }
       break;
     }
@@ -891,6 +1482,7 @@ function handleWsEvent(ev) {
       note.className = "phase-note";
       note.textContent = ev.text || "";
       appendTimelineNode(note);
+      if (ev.text) ensureWorkingIndicator(ev.text);
       break;
     }
     case "phase": {
@@ -898,25 +1490,44 @@ function handleWsEvent(ev) {
       note.className = "phase-note";
       note.textContent = `${ev.phase || ""}${ev.description ? " · " + ev.description : ""}`;
       appendTimelineNode(note);
+      ensureWorkingIndicator(note.textContent || "处理中...");
       break;
     }
     case "tool_start": {
       const card = ensureAssistantCard();
+      finishActiveThinkingBlock(card);
+      flushContentBuffer(card, true);
       addToolPill(card, ev.role || "", ev.tool_name || "tool", ev.target || "", "running");
+      appState.activeToolsRunning += 1;
+      const toolLabel = appState.activeToolsRunning > 1
+        ? `正在并行执行 ${appState.activeToolsRunning} 个工具...`
+        : `正在执行 ${ev.tool_name || "tool"}...`;
+      ensureWorkingIndicator(toolLabel);
       break;
     }
     case "tool_result": {
       const card = ensureAssistantCard();
       markToolResult(card, ev.role || "", ev.tool_name || "tool", Boolean(ev.success), ev.summary || "");
+      appState.activeToolsRunning = Math.max(0, appState.activeToolsRunning - 1);
+      const nextLabel = appState.activeToolsRunning > 0
+        ? `正在并行执行 ${appState.activeToolsRunning} 个工具...`
+        : "正在分析工具结果...";
+      ensureWorkingIndicator(nextLabel);
       break;
     }
     case "monitor_start":
     case "monitor_update":
       appState.monitorSnapshot = ev.monitor || null;
-      renderBoardArea();
+      syncMonitorTimer(ev.monitor, false);
+      appState.rafState.monitorDirty = true;
+      scheduleRafFlush();
+      if (ev.monitor?.phase) {
+        ensureWorkingIndicator(ev.monitor.phase);
+      }
       break;
     case "monitor_end":
       appState.monitorSnapshot = ev.monitor || appState.monitorSnapshot;
+      syncMonitorTimer(appState.monitorSnapshot, true);
       renderBoardArea();
       break;
     case "todo_update":
@@ -924,6 +1535,7 @@ function handleWsEvent(ev) {
       renderBoardArea();
       break;
     case "plan_ready": {
+      flushAssistantCard(true);
       const card = createAssistantCard({ streaming: false, roleLabel: "规划方案 (/plan)" });
       updateAssistantContent(card, ev.plan_text || "");
       appState.currentAssistant = null;
@@ -932,6 +1544,9 @@ function handleWsEvent(ev) {
     }
     case "plan_cancelled":
     case "cancelled": {
+      flushAssistantCard(true);
+      clearWorkingIndicator();
+      stopMonitorTimer();
       const note = document.createElement("div");
       note.className = "notice-muted";
       note.textContent = ev.message || "已取消";
@@ -939,18 +1554,31 @@ function handleWsEvent(ev) {
       break;
     }
     case "approval_request":
+      flushAssistantCard(true);
+      appState.currentAssistant = null;
       renderApprovalCard(ev);
+      ensureWorkingIndicator("等待你的确认...", { waiting: true });
       break;
     case "ask_user_request":
+      flushAssistantCard(true);
+      appState.currentAssistant = null;
       renderAskUserCard(ev);
+      ensureWorkingIndicator("等待你的回复...", { waiting: true });
       break;
     case "loop_intervention_request":
+      flushAssistantCard(true);
+      appState.currentAssistant = null;
       renderLoopCard(ev);
+      ensureWorkingIndicator("等待你的处理决定...", { waiting: true });
       break;
     case "plan_confirm_request":
+      flushAssistantCard(true);
+      appState.currentAssistant = null;
       renderPlanConfirmCard(ev);
+      ensureWorkingIndicator("等待你确认执行计划...", { waiting: true });
       break;
     case "turn_footer": {
+      flushAssistantCard(true);
       const parts = [`耗时 ${Number(ev.elapsed || 0).toFixed(1)}s`];
       if (ev.stats) {
         if (ev.stats.total_calls) parts.push(`调用 ${ev.stats.total_calls} 次`);
@@ -965,6 +1593,7 @@ function handleWsEvent(ev) {
       break;
     }
     case "error": {
+      flushAssistantCard(true);
       const errEl = document.createElement("div");
       errEl.className = "notice-error";
       errEl.textContent = ev.message || "发生未知错误";
@@ -972,6 +1601,9 @@ function handleWsEvent(ev) {
       break;
     }
     case "turn_complete": {
+      flushAssistantCard(true);
+      clearWorkingIndicator();
+      stopMonitorTimer();
       if (ev.response && !appState.turnHadStreamContent) {
         const card = ensureAssistantCard(ev.mode || "助手");
         updateAssistantContent(card, ev.response);
@@ -981,6 +1613,7 @@ function handleWsEvent(ev) {
       }
       appState.currentAssistant = null;
       appState.turnHadStreamContent = false;
+      appState.liveStreamChars = 0;
       setRunning(false);
       if (appState.session) {
         appState.session.stats = ev.stats || appState.session.stats;
@@ -1032,6 +1665,8 @@ function connectWebSocket() {
       return;
     }
     setConnStatus("offline", "已断开");
+    clearWorkingIndicator();
+    stopMonitorTimer();
     setRunning(false);
     if (!appState.wsStopped) {
       const delay = Math.min(10000, 1000 * 2 ** appState.wsRetries);
@@ -1041,11 +1676,30 @@ function connectWebSocket() {
   });
 }
 
+function formatWorkspaceDisplay(fullPath) {
+  const raw = String(fullPath || "").trim();
+  if (!raw) return "未选择目录";
+  const normalized = raw.replace(/[\\/]+$/, "");
+  if (!normalized) return raw;
+  const sep = raw.includes("\\") ? "\\" : "/";
+  const parts = normalized.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return normalized;
+  return `…${sep}${parts.slice(-2).join(sep)}`;
+}
+
 function updateWorkspaceBadges() {
   const s = appState.session;
   if (!s) return;
-  $("workspacePath").textContent = s.working_dir;
-  $("workspacePath").title = s.working_dir;
+  const pathEl = $("workspacePath");
+  if (pathEl) {
+    pathEl.textContent = formatWorkspaceDisplay(s.working_dir);
+    pathEl.title = s.working_dir;
+  }
+  const pillBtn = $("workspacePillBtn");
+  if (pillBtn) {
+    pillBtn.title = `${s.working_dir}\n点击打开系统资源管理器切换工作目录`;
+    pillBtn.disabled = appState.running || appState.browsingWorkspace;
+  }
   const chips = [];
   if (s.git_branch) chips.push(`<span class="chip chip-cyan">git:${escapeHtml(s.git_branch)}</span>`);
   for (const file of s.instruction_files || []) {
@@ -1053,7 +1707,7 @@ function updateWorkspaceBadges() {
   }
   $("workspaceMeta").innerHTML = chips.join("");
   $("checkpointBadge").textContent = String(s.checkpoint_count || 0);
-  $("usagePillText").textContent = formatCompactTokens(s.stats?.total_tokens || 0);
+  refreshLiveUsagePill();
 
   const noRoles = !Array.isArray(s.available_roles) || s.available_roles.length === 0;
   $("setupBanner").classList.toggle("hidden", !noRoles);
@@ -1227,19 +1881,45 @@ function renderSessions() {
   }
 
   const listEl = $("sessionList");
-  if (!appState.sessions.length) {
+  const currentId = appState.session?.session_id;
+  const draft = appState.activeDraftSession;
+  const currentDir = String(appState.session?.working_dir || "").toLowerCase();
+  const displaySessions = [];
+  const seenIds = new Set();
+
+  if (draft && draft.session_id) {
+    const draftDir = String(draft.working_dir || "").toLowerCase();
+    const matchesScope = appState.showAllSessions || !currentDir || !draftDir || draftDir === currentDir;
+    if (matchesScope) {
+      displaySessions.push({ ...draft, _isLive: appState.running });
+      seenIds.add(draft.session_id);
+    }
+  }
+  for (const item of appState.sessions) {
+    if (!item || seenIds.has(item.session_id)) continue;
+    displaySessions.push({
+      ...item,
+      _isLive: appState.running && item.session_id === currentId,
+    });
+    seenIds.add(item.session_id);
+  }
+
+  if (!displaySessions.length) {
     listEl.innerHTML = `<div class="popover-item-desc">暂无已保存会话</div>`;
     return;
   }
-  const currentId = appState.session?.session_id;
-  listEl.innerHTML = appState.sessions
+  listEl.innerHTML = displaySessions
     .map((item) => {
       const active = item.session_id === currentId ? "active" : "";
-      const timeText = (item.updated_at || "").slice(5, 16).replace("T", " ");
+      const runningCls = item._isLive ? "is-running" : "";
+      const timeText = item._isLive ? "进行中" : (item.updated_at || "").slice(5, 16).replace("T", " ");
       const label = item.preview || item.session_id;
+      const previewInner = item._isLive
+        ? `<span class="particle-dot-mini" aria-hidden="true"></span><span class="session-preview-text">${escapeHtml(label)}</span>`
+        : escapeHtml(label);
       return `
-        <button type="button" class="session-item ${active}" data-resume-id="${escapeHtml(item.session_id)}">
-          <div class="session-preview">${escapeHtml(label)}</div>
+        <button type="button" class="session-item ${active} ${runningCls}" data-resume-id="${escapeHtml(item.session_id)}">
+          <div class="session-preview">${previewInner}</div>
           <div class="session-meta">
             <span>${escapeHtml(item.mode || "")} · ${item.message_count || 0} 条</span>
             <span>${escapeHtml(timeText)}</span>
@@ -1249,7 +1929,11 @@ function renderSessions() {
     })
     .join("");
   listEl.querySelectorAll("[data-resume-id]").forEach((btn) => {
-    btn.addEventListener("click", () => resumeSession(btn.getAttribute("data-resume-id")));
+    btn.addEventListener("click", () => {
+      const targetId = btn.getAttribute("data-resume-id");
+      if (targetId === currentId && appState.running) return;
+      resumeSession(targetId);
+    });
   });
 }
 
@@ -1442,6 +2126,12 @@ async function loadSessions() {
     const res = await apiFetch(`/api/sessions?all=${appState.showAllSessions ? "true" : "false"}&limit=30`);
     appState.sessions = res.sessions || [];
     appState.corrupted = res.corrupted || [];
+    if (!appState.running && appState.activeDraftSession) {
+      const draftId = appState.activeDraftSession.session_id;
+      if (appState.sessions.some((s) => s.session_id === draftId) || appState.session?.session_id !== draftId) {
+        appState.activeDraftSession = null;
+      }
+    }
     renderSessions();
   } catch (err) {
     showToast(err.message, "error");
@@ -1454,7 +2144,9 @@ async function resumeSession(sessionId) {
       method: "POST",
       body: { include_all: appState.showAllSessions },
     });
-    appState.monitorSnapshot = null;
+    appState.activeDraftSession = null;
+    appState.liveStreamChars = 0;
+    clearMonitorState({ resetCollapse: true });
     appState.todoSnapshot = null;
     renderBoardArea();
     applySessionState(res.state, { renderMessages: true });
@@ -1469,7 +2161,9 @@ async function resumeSession(sessionId) {
 async function newSession() {
   try {
     const res = await apiFetch("/api/session/new", { method: "POST" });
-    appState.monitorSnapshot = null;
+    appState.activeDraftSession = null;
+    appState.liveStreamChars = 0;
+    clearMonitorState({ resetCollapse: true });
     appState.todoSnapshot = null;
     renderBoardArea();
     applySessionState(res.state, { renderMessages: true });
@@ -1536,6 +2230,56 @@ async function runCompact() {
   }
 }
 
+async function browseWorkspaceDirectory({ apply = true } = {}) {
+  if (appState.running) {
+    showToast("任务执行中，请先完成或停止当前任务再切换目录。", "error");
+    return;
+  }
+  if (appState.browsingWorkspace) return;
+  appState.browsingWorkspace = true;
+  const pillBtn = $("workspacePillBtn");
+  const modalBrowseBtn = $("modalBrowseWorkspaceBtn");
+  if (pillBtn) {
+    pillBtn.disabled = true;
+    pillBtn.classList.add("is-browsing");
+  }
+  if (modalBrowseBtn) modalBrowseBtn.disabled = true;
+  try {
+    const res = await apiFetch("/api/workspace/browse", {
+      method: "POST",
+      body: { apply },
+    });
+    if (!res.supported) {
+      showToast(res.error || "当前环境不支持打开系统文件夹选择器，请手动输入路径。", "info");
+      $("workspaceInput").value = appState.session?.working_dir || "";
+      $("workspaceModal").classList.remove("hidden");
+      return;
+    }
+    if (res.cancelled || !res.path) return;
+    if (apply && res.state) {
+      appState.activeDraftSession = null;
+      appState.liveStreamChars = 0;
+      clearMonitorState({ resetCollapse: true });
+      appState.todoSnapshot = null;
+      renderBoardArea();
+      applySessionState(res.state, { renderMessages: true });
+      await loadSessions();
+      showToast("已切换工作目录", "success");
+    } else {
+      $("workspaceInput").value = res.path;
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    appState.browsingWorkspace = false;
+    if (pillBtn) {
+      pillBtn.disabled = appState.running;
+      pillBtn.classList.remove("is-browsing");
+    }
+    if (modalBrowseBtn) modalBrowseBtn.disabled = false;
+  }
+}
+
 async function switchWorkspace(ev) {
   ev.preventDefault();
   const dir = $("workspaceInput").value.trim();
@@ -1543,7 +2287,9 @@ async function switchWorkspace(ev) {
   try {
     const res = await apiFetch("/api/workspace", { method: "PUT", body: { working_dir: dir } });
     $("workspaceModal").classList.add("hidden");
-    appState.monitorSnapshot = null;
+    appState.activeDraftSession = null;
+    appState.liveStreamChars = 0;
+    clearMonitorState({ resetCollapse: true });
     appState.todoSnapshot = null;
     renderBoardArea();
     applySessionState(res.state, { renderMessages: true });
@@ -1567,12 +2313,25 @@ function submitPrompt() {
   if (!sendWs({ type, content: text })) return;
   closePopovers();
   hideAtPopup();
-  appState.monitorSnapshot = null;
+  clearMonitorState({ resetCollapse: false });
+  appState.liveStreamChars = 0;
+  appState.activeToolsRunning = 0;
+  appState.autoScrollSticky = true;
   renderBoardArea();
   renderUserMessage(isPlan ? `[规划] ${text}` : text);
   input.value = "";
   autoGrowPrompt();
+  appState.activeDraftSession = {
+    session_id: appState.session?.session_id || "draft",
+    preview: (isPlan ? `[规划] ${text}` : text).slice(0, 60),
+    mode: appState.session?.mode || "auto",
+    working_dir: appState.session?.working_dir || "",
+    updated_at: new Date().toISOString(),
+    message_count: Math.max(1, (appState.session?.messages?.length || 0) + 1),
+  };
   setRunning(true);
+  renderSessions();
+  ensureWorkingIndicator("正在连接模型并分析请求...");
 }
 
 function switchSettingsTab(tabName) {
@@ -1728,7 +2487,10 @@ function bindEvents() {
     }
   });
 
-  $("timeline").addEventListener("scroll", updateScrollBottomButton);
+  $("timeline").addEventListener("scroll", () => {
+    appState.rafState.scrollCheckDirty = true;
+    scheduleRafFlush();
+  }, { passive: true });
   $("scrollBottomBtn").addEventListener("click", () => scrollTimelineToBottom(true));
 
   window.addEventListener("resize", applyLayout);
@@ -1766,6 +2528,8 @@ function bindEvents() {
   $("undoForceBtn").addEventListener("click", () => runUndo(true));
   $("compactBtn").addEventListener("click", runCompact);
 
+  $("workspacePillBtn").addEventListener("click", () => browseWorkspaceDirectory({ apply: true }));
+  $("modalBrowseWorkspaceBtn").addEventListener("click", () => browseWorkspaceDirectory({ apply: false }));
   $("openWorkspaceBtn").addEventListener("click", () => {
     $("workspaceInput").value = appState.session?.working_dir || "";
     $("workspaceModal").classList.remove("hidden");
@@ -1833,6 +2597,15 @@ function bindEvents() {
   $("cancelEditModelBtn").addEventListener("click", resetModelForm);
   $("rolesForm").addEventListener("submit", handleRolesSubmit);
   $("settingsForm").addEventListener("submit", handleSettingsSubmit);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      updateMonitorElapsedDom();
+      if (appState.currentAssistant?.contentPending) {
+        appState.rafState.contentDirty = true;
+        scheduleRafFlush();
+      }
+    }
+  });
 }
 
 async function bootstrap() {

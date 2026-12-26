@@ -4,7 +4,10 @@ import asyncio
 import copy
 import hmac
 import secrets
+import shutil
 import socket
+import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -41,6 +44,104 @@ SESSION_COOKIE_NAME = "hydra_web_session"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _MODEL_NAME_BAD_CHARS = ("/", "\\", "\x00")
+_TK_PICK_DIR_SCRIPT = r"""
+import ctypes
+import sys
+import tkinter as tk
+from tkinter import filedialog
+
+initial_dir = sys.argv[1] if len(sys.argv) > 1 else ""
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+root = tk.Tk()
+root.withdraw()
+try:
+    root.attributes("-topmost", True)
+except Exception:
+    pass
+root.update()
+selected = filedialog.askdirectory(
+    parent=root,
+    initialdir=initial_dir or None,
+    title="选择 Hydra Code 工作目录",
+    mustexist=True,
+)
+root.destroy()
+if selected:
+    sys.stdout.buffer.write(selected.encode("utf-8"))
+"""
+
+
+def _run_dir_dialog_sync(initial_dir: str) -> tuple[str, str]:
+    """在独立子进程中打开系统文件夹选择器，规避主进程 Tcl 线程限制与 DPI 冲突。"""
+    kwargs: dict[str, Any] = {"capture_output": True, "timeout": 300}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def _parse_proc(proc: subprocess.CompletedProcess[bytes]) -> Optional[tuple[str, str]]:
+        if proc.returncode != 0:
+            return None
+        chosen = proc.stdout.decode("utf-8", errors="replace").strip()
+        if not chosen:
+            return ("cancelled", "")
+        return ("ok", chosen)
+
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", _TK_PICK_DIR_SCRIPT, initial_dir],
+            **kwargs,
+        )
+        parsed = _parse_proc(proc)
+        if parsed is not None:
+            return parsed
+    except subprocess.TimeoutExpired:
+        return ("cancelled", "")
+    except OSError:
+        pass
+
+    fallbacks: list[list[str]] = []
+    if sys.platform == "darwin":
+        if shutil.which("osascript"):
+            fallbacks.append([
+                "osascript", "-e",
+                'POSIX path of (choose folder with prompt "选择 Hydra Code 工作目录")',
+            ])
+    elif sys.platform != "win32":
+        if shutil.which("zenity"):
+            cmd = ["zenity", "--file-selection", "--directory", "--title=选择 Hydra Code 工作目录"]
+            if initial_dir:
+                cmd.append(f"--filename={initial_dir.rstrip('/')}/")
+            fallbacks.append(cmd)
+        if shutil.which("kdialog"):
+            fallbacks.append([
+                "kdialog", "--getexistingdirectory", initial_dir or ".",
+                "--title", "选择 Hydra Code 工作目录",
+            ])
+
+    for cmd in fallbacks:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=300)
+            if proc.returncode == 0:
+                chosen = proc.stdout.decode("utf-8", errors="replace").strip()
+                return ("ok", chosen) if chosen else ("cancelled", "")
+            # zenity/kdialog/osascript 在用户点击取消时返回退出码 1
+            stderr_text = proc.stderr.decode("utf-8", errors="replace").lower()
+            if proc.returncode == 1 and "display" not in stderr_text and "can't open" not in stderr_text:
+                return ("cancelled", "")
+        except subprocess.TimeoutExpired:
+            return ("cancelled", "")
+        except OSError:
+            continue
+
+    return ("unsupported", "当前环境不支持打开系统文件夹选择器，请手动输入路径。")
+
+
+async def _pick_directory_dialog(initial_dir: str) -> tuple[str, str]:
+    return await asyncio.to_thread(_run_dir_dialog_sync, initial_dir)
 
 
 def validate_bind_host(host: str) -> str:
@@ -295,6 +396,10 @@ class WorkspaceUpdateRequest(BaseModel):
     working_dir: str
 
 
+class WorkspaceBrowseRequest(BaseModel):
+    apply: bool = True
+
+
 class ModeUpdateRequest(BaseModel):
     mode: Optional[str] = None
     leader_role: Optional[str] = None
@@ -332,6 +437,9 @@ class WorkbenchState:
         self.auto_approve_override = auto_approve
         self.auth = WebAuthManager(bootstrap_token=bootstrap_token)
         self.turn_lock = asyncio.Lock()
+        self.browse_lock = asyncio.Lock()
+        self._browsing = False
+        self._ws_adapters: set[WebUIAdapter] = set()
         self.active_adapter: Optional[WebUIAdapter] = None
         self.active_task: Optional[asyncio.Task[Any]] = None
         self.session = self._build_session()
@@ -351,6 +459,13 @@ class WorkbenchState:
 
     def is_running(self) -> bool:
         return self.active_task is not None and not self.active_task.done()
+
+    def broadcast_state(self) -> None:
+        if not self._ws_adapters:
+            return
+        snapshot = self.get_session_snapshot()
+        for adapter in list(self._ws_adapters):
+            adapter.emit({"type": "state_update", "state": snapshot})
 
     def reload_config_and_agents(self) -> None:
         self.session.config = self.config
@@ -898,7 +1013,40 @@ def create_app(
             await state.switch_workspace(body.working_dir)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        state.broadcast_state()
         return {"ok": True, "state": state.get_session_snapshot()}
+
+    @app.post("/api/workspace/browse")
+    async def api_browse_workspace(request: Request, body: WorkspaceBrowseRequest):
+        _require_auth(state, request)
+        _ensure_idle(state)
+        if state._browsing:
+            raise HTTPException(status_code=409, detail="文件夹选择窗口已打开，请在资源管理器中完成选择。")
+        state._browsing = True
+        try:
+            async with state.browse_lock:
+                status, value = await _pick_directory_dialog(str(state.working_dir))
+        finally:
+            state._browsing = False
+
+        if status == "cancelled":
+            return {"ok": True, "cancelled": True, "supported": True, "path": ""}
+        if status == "unsupported":
+            return {"ok": False, "cancelled": False, "supported": False, "path": "", "error": value}
+        if body.apply:
+            try:
+                await state.switch_workspace(value)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            state.broadcast_state()
+            return {
+                "ok": True,
+                "cancelled": False,
+                "supported": True,
+                "path": str(state.working_dir),
+                "state": state.get_session_snapshot(),
+            }
+        return {"ok": True, "cancelled": False, "supported": True, "path": value}
 
     @app.post("/api/session/new")
     async def api_new_session(request: Request):
@@ -908,6 +1056,7 @@ def create_app(
         state.session.session_id = session_store.generate_session_id()
         state.session.last_error = None
         state.session.last_response = ""
+        state.broadcast_state()
         return {"ok": True, "state": state.get_session_snapshot()}
 
     @app.put("/api/session/mode")
@@ -951,6 +1100,7 @@ def create_app(
         ok, message = state.session.load_from_store(session_id, include_all=body.include_all)
         if not ok:
             raise HTTPException(status_code=404, detail=message)
+        state.broadcast_state()
         return {"ok": True, "message": message, "state": state.get_session_snapshot()}
 
     @app.get("/api/diff")
@@ -1018,13 +1168,69 @@ def create_app(
             return
 
         await websocket.accept()
-        adapter = WebUIAdapter()
+
+        def _emit_live_metrics(include_workspace: bool = False) -> None:
+            payload: dict[str, Any] = {
+                "type": "stats_update",
+                "stats": stats.get_session_stats().to_dict(),
+                "turn_stats": stats.get_stats().to_dict(),
+                "checkpoint_count": state.session.coordinator.tool_registry.checkpoints.checkpoint_count,
+                "work_history": _serialize_work_history(state.session.work_history),
+            }
+            if include_workspace:
+                payload["working_dir"] = str(state.working_dir)
+                payload["git_branch"] = _read_git_branch(state.working_dir)
+                payload["instruction_files"] = list(state.session.loaded_instruction_files)
+            adapter.emit(payload)
+
+        adapter = WebUIAdapter(on_tool_result=lambda: _emit_live_metrics(include_workspace=True))
+        state._ws_adapters.add(adapter)
         conn_task: Optional[asyncio.Task[Any]] = None
 
         async def _sender():
             while True:
                 event = await adapter.queue.get()
-                await websocket.send_json(event)
+                batch = [event]
+                while len(batch) < 64:
+                    try:
+                        batch.append(adapter.queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                merged: list[dict[str, Any]] = []
+                for item in batch:
+                    item_type = item.get("type")
+                    if merged:
+                        prev = merged[-1]
+                        prev_type = prev.get("type")
+                        if item_type in ("content_delta", "thinking_delta") and prev_type == item_type:
+                            merged[-1] = {
+                                **prev,
+                                "delta": (prev.get("delta") or "") + (item.get("delta") or ""),
+                                "total_chars": item.get("total_chars", prev.get("total_chars", 0)),
+                            }
+                            continue
+                        if (
+                            item_type == "tool_preparing"
+                            and prev_type == "tool_preparing"
+                            and prev.get("tool_name") == item.get("tool_name")
+                        ):
+                            merged[-1] = item
+                            continue
+                        if item_type == "stats_update" and prev_type == "stats_update":
+                            ws_keep = (
+                                {
+                                    "working_dir": prev["working_dir"],
+                                    "git_branch": prev.get("git_branch", ""),
+                                    "instruction_files": prev.get("instruction_files", []),
+                                }
+                                if "working_dir" in prev and "working_dir" not in item
+                                else {}
+                            )
+                            merged[-1] = {**item, **ws_keep}
+                            continue
+                    merged.append(item)
+                for outgoing in merged:
+                    await websocket.send_json(outgoing)
 
         sender_task = asyncio.create_task(_sender())
         adapter.emit({"type": "connected", "state": state.get_session_snapshot()})
@@ -1046,8 +1252,16 @@ def create_app(
         async def _run_turn(content: str) -> None:
             async with state.turn_lock:
                 state.active_adapter = adapter
+                adapter.emit({
+                    "type": "turn_start",
+                    "session_id": state.session.session_id,
+                    "working_dir": str(state.working_dir),
+                    "git_branch": _read_git_branch(state.working_dir),
+                    "mode": state.session.mode,
+                    "preview": content[:60],
+                })
                 try:
-                    with use_ui(adapter, suppress_console=True):
+                    with use_ui(adapter, suppress_console=True), stats.listen_stats_updates(_emit_live_metrics):
                         await state.session.process_message(content)
                         state.session.save_to_store()
                 except asyncio.CancelledError:
@@ -1063,8 +1277,16 @@ def create_app(
         async def _run_plan(requirement: str) -> None:
             async with state.turn_lock:
                 state.active_adapter = adapter
+                adapter.emit({
+                    "type": "turn_start",
+                    "session_id": state.session.session_id,
+                    "working_dir": str(state.working_dir),
+                    "git_branch": _read_git_branch(state.working_dir),
+                    "mode": state.session.mode,
+                    "preview": f"[规划] {requirement}"[:60],
+                })
                 try:
-                    with use_ui(adapter, suppress_console=True):
+                    with use_ui(adapter, suppress_console=True), stats.listen_stats_updates(_emit_live_metrics):
                         stats.reset_stats()
                         state.session.coordinator.tool_registry.begin_turn(requirement[:60])
                         adapter.print_turn_header("只读规划模式 (/plan)")
@@ -1167,6 +1389,7 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
+            state._ws_adapters.discard(adapter)
             adapter.close()
             if conn_task is not None and not conn_task.done():
                 conn_task.cancel()

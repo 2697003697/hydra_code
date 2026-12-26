@@ -26,6 +26,7 @@ from ..clients import BaseClient, Message, Role, ToolCall, ToolDefinition, creat
 from ..codebase import WorkHistory, get_smart_context, load_project_instructions
 from ..config import Config
 from ..tools import ToolRegistry, get_default_tools
+from ..tools.command_tools import get_shell_syntax_rules
 from .. import stats
 from ..ui import console, ui
 
@@ -467,13 +468,14 @@ class DynamicCoordinator:
 - move_file: 移动或重命名文件/目录
 - copy_file: 复制文件或目录
 - get_file_info: 获取文件元数据
-- run_command: 执行命令
 - search_code: 搜索代码
 - fetch_url: 读取网页内容
 - run_command: 执行命令（支持 background=true 启动后台长任务）
 - check_command: 查询后台任务状态与增量输出
 - stop_command: 停止后台任务
 - todo_write: 创建或更新任务清单
+
+{get_shell_syntax_rules()}
 
 提示：如需查看具体文件内容，请按需调用 read_file 或 search_code。
 当前工作目录: {self.working_dir}

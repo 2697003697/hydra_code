@@ -26,6 +26,22 @@ MAX_STREAM_TAIL_BYTES = 32 * 1024
 _STREAM_READ_CHUNK_BYTES = 8192
 
 
+def get_shell_syntax_rules() -> str:
+    """返回当前平台下 run_command 的 shell 语法约束说明。"""
+    if sys.platform == "win32":
+        return (
+            "Shell 与命令语法约束（Windows）：\n"
+            "- `run_command` 通过 `cmd.exe` 执行；调用 PowerShell 时环境严格为 **Windows PowerShell 5.1**（不是 PowerShell 7+/pwsh，也不是 bash）。\n"
+            "- 在 PowerShell 5.1 中禁止使用 `&&`、`||`、`??`、`?:` 等高版本或 bash 运算符；串联命令请改用 `;` 并检查 `$LASTEXITCODE` 或 `$?`。\n"
+            "- 禁止混用 `head -n`、`tail -n`、`grep`、`rm -rf`、`ls -la`、`export` 等 POSIX 命令/参数；请改用 PowerShell 原生 cmdlet（如 `Get-Content`、`Select-Object`、`Select-String`、`Remove-Item`、`Get-ChildItem`）或优先使用内置文件/搜索工具。\n"
+            "- 通过 `powershell -NoProfile -Command \"...\"` 调用时注意外层 `cmd.exe` 引号及 `|`/`&`/`>`/`<` 特殊字符转义，复杂多行脚本优先写入临时文件或使用单引号/`-EncodedCommand`。"
+        )
+    return (
+        "Shell 与命令语法约束：\n"
+        "- 请使用当前系统默认 Shell 兼容的语法；若在 Windows PowerShell 环境下执行，必须严格遵守 Windows PowerShell 5.1 语法（禁止 `&&`/`||`/`??`/`?:`，改用 `;` 并检查 `$LASTEXITCODE` 或 `$?`）。"
+    )
+
+
 def _decode_output(data: bytes) -> str:
     """优先使用 UTF-8 严格解码；失败时回退到系统默认编码（兼容中文 Windows GBK/CP936）。"""
     if not data:
@@ -416,6 +432,8 @@ class RunCommandTool(Tool):
     name = "run_command"
     description = (
         "Execute a shell command and return the output. "
+        "When invoking PowerShell on Windows, strictly follow Windows PowerShell 5.1 syntax "
+        "(no &&, ||, ??, ?:; chain with `;` and check $LASTEXITCODE/$?; use PowerShell cmdlets instead of POSIX flags). "
         "Set background=true for long-running builds/tests/servers and inspect via check_command/stop_command."
     )
 
@@ -431,7 +449,10 @@ class RunCommandTool(Tool):
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "The command to execute.",
+                        "description": (
+                            "The command to execute. For PowerShell, strictly use Windows PowerShell 5.1 syntax "
+                            "(avoid &&/||/??/?:, use `;` with $LASTEXITCODE/$?, avoid POSIX commands like grep/head/rm -rf)."
+                        ),
                     },
                     "timeout": {
                         "type": "integer",

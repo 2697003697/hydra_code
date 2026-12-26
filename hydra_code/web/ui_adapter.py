@@ -6,13 +6,14 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Deque, Optional
+from typing import Any, Callable, Deque, Optional
 
 from ..todo import TaskStatus, TodoList
 from ..ui import build_tool_preview
 
 _DISCONNECTED = object()
 _TOOL_ARGS_EMIT_STEP = 256
+_TOOL_ARGS_EMIT_INTERVAL = 0.08
 _ALLOWED_LOOP_ACTIONS = frozenset({"continue", "finish", "abort", "guide"})
 _ALLOWED_PLAN_ACTIONS = frozenset({"execute", "revise", "cancel"})
 
@@ -54,6 +55,7 @@ class _WebLiveSession:
         self.tool_name: Optional[str] = None
         self.tool_args_chars = 0
         self._last_emitted_args_chars = 0
+        self._last_emitted_args_time = 0.0
 
     def __enter__(self) -> "_WebLiveSession":
         if self.enabled:
@@ -101,8 +103,18 @@ class _WebLiveSession:
             self.tool_args_chars += len(args_chunk)
         if not self.enabled:
             return
-        if changed_tool or (self.tool_args_chars - self._last_emitted_args_chars >= _TOOL_ARGS_EMIT_STEP):
+        now = time.monotonic()
+        elapsed_enough = (
+            self.tool_args_chars > self._last_emitted_args_chars
+            and (now - self._last_emitted_args_time) >= _TOOL_ARGS_EMIT_INTERVAL
+        )
+        if (
+            changed_tool
+            or (self.tool_args_chars - self._last_emitted_args_chars >= _TOOL_ARGS_EMIT_STEP)
+            or elapsed_enough
+        ):
             self._last_emitted_args_chars = self.tool_args_chars
+            self._last_emitted_args_time = now
             self._adapter.emit({
                 "type": "tool_preparing",
                 "tool_name": tool_name,
@@ -126,7 +138,8 @@ class _WebLeaderMonitor:
         self.max_rounds = max_rounds
         self.leader_role = leader_role
         self.phase = "初始化中"
-        self.start_time = 0.0
+        self.start_time = time.time()
+        self.active: bool = True
 
     def snapshot(self) -> dict[str, Any]:
         elapsed = int(time.time() - self.start_time) if self.start_time else 0
@@ -137,6 +150,7 @@ class _WebLeaderMonitor:
             "max_rounds": self.max_rounds,
             "phase": self.phase,
             "elapsed": max(0, elapsed),
+            "active": self.active,
             "tasks": [{"id": task_id, **info} for task_id, info in self.tasks.items()],
             "logs": list(self.logs),
         }
@@ -190,11 +204,16 @@ class _WebParallelMonitor:
         self.logs: Deque[str] = deque(maxlen=20)
         self.tasks: dict[str, str] = {}
         self.title = title
+        self.start_time: float = time.time()
+        self.active: bool = True
 
     def snapshot(self) -> dict[str, Any]:
+        elapsed = int(time.time() - self.start_time) if self.start_time else 0
         return {
             "kind": "parallel",
             "title": self.title,
+            "elapsed": max(0, elapsed),
+            "active": self.active,
             "tasks": [{"name": name, "status": status} for name, status in self.tasks.items()],
             "logs": list(self.logs),
         }
@@ -214,8 +233,14 @@ class _WebParallelMonitor:
 class WebUIAdapter:
     """Web 工作台 UI 适配器：输出写入事件队列，阻塞交互通过 Future 挂起等待前端回传。"""
 
-    def __init__(self, queue: Optional[asyncio.Queue[dict[str, Any]]] = None):
+    def __init__(
+        self,
+        queue: Optional[asyncio.Queue[dict[str, Any]]] = None,
+        *,
+        on_tool_result: Optional[Callable[[], None]] = None,
+    ):
         self.queue: asyncio.Queue[dict[str, Any]] = queue if queue is not None else asyncio.Queue()
+        self._on_tool_result = on_tool_result
         self._pending: dict[str, asyncio.Future[Any]] = {}
         self._closed = False
         self._active_monitor: Any = None
@@ -292,11 +317,15 @@ class WebUIAdapter:
     @contextmanager
     def live_monitor(self, monitor: Any, refresh_per_second: int = 4):
         self._active_monitor = monitor
+        if hasattr(monitor, "active"):
+            monitor.active = True
         snapshot = monitor.snapshot() if hasattr(monitor, "snapshot") else {}
         self.emit({"type": "monitor_start", "monitor": snapshot})
         try:
             yield
         finally:
+            if hasattr(monitor, "active"):
+                monitor.active = False
             end_snapshot = monitor.snapshot() if hasattr(monitor, "snapshot") else {}
             self._active_monitor = None
             self.emit({"type": "monitor_end", "monitor": end_snapshot})
@@ -371,6 +400,14 @@ class WebUIAdapter:
             "target": str(target),
         })
 
+    def _notify_tool_result(self) -> None:
+        if self._on_tool_result is None:
+            return
+        try:
+            self._on_tool_result()
+        except Exception:
+            pass
+
     def print_tool_result(
         self,
         tool_name: str,
@@ -389,6 +426,7 @@ class WebUIAdapter:
                 "success": bool(success),
                 "summary": "",
             })
+            self._notify_tool_result()
             return
         summary = ""
         if not success and output:
@@ -400,6 +438,7 @@ class WebUIAdapter:
             "success": bool(success),
             "summary": summary[:300],
         })
+        self._notify_tool_result()
 
     def print_phase(self, phase: str, description: str = "") -> None:
         self.emit({"type": "phase", "phase": str(phase), "description": str(description)})
@@ -426,7 +465,11 @@ class WebUIAdapter:
 
         risk_level, risk_reason = assess_tool_risk(name, args, working_dir)
         _, scope_label = get_session_allow_scope(name, args)
-        detail_lines, preview_lines = build_tool_preview(name, args, working_dir)
+        detail_lines, preview_lines = await asyncio.to_thread(
+            build_tool_preview, name, args, working_dir
+        )
+        if self._closed:
+            return False
         request_id, future = self._create_pending({
             "type": "approval_request",
             "role": role,

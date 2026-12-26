@@ -29,6 +29,7 @@ from .orchestration.loop_guard import (
 from .orchestration.utils import clip_head_tail
 from . import session_store
 from .tools import READ_ONLY_TOOLS
+from .tools.command_tools import get_shell_syntax_rules
 from .ui import console, ui
 
 HISTORY_CHAR_BUDGET = 24000
@@ -83,6 +84,8 @@ SYSTEM_PROMPT = """你是hydra，是一个动态多模型协作的聊天会话�
 4. 代码编辑：
    - 使用 edit_file 进行小范围修改，提供准确的 old_content（默认要求唯一匹配）。
    - 使用 write_file 覆盖整个文件或创建新文件。
+
+{shell_rules}
 
 {project_instructions}
 
@@ -285,6 +288,7 @@ class ChatSession:
 
         system_content = SYSTEM_PROMPT.format(
             working_dir=self.working_dir,
+            shell_rules=get_shell_syntax_rules(),
             project_instructions=instructions,
             codebase_context=context_str,
             memory_context=memory_context,

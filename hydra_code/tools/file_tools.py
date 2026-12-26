@@ -2,6 +2,7 @@
 文件操作工具集。
 """
 
+import asyncio
 import locale
 import os
 import re
@@ -205,6 +206,9 @@ class ReadFileTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         file_path = arguments.get("file_path", "")
         if not file_path:
             file_path = arguments.get("path", "")
@@ -359,6 +363,9 @@ class WriteFileTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         file_path = arguments.get("file_path", "")
         if not file_path:
             file_path = arguments.get("path", "")
@@ -548,6 +555,9 @@ class EditFileTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         file_path = arguments.get("file_path")
         if file_path is None or file_path == "":
             file_path = arguments.get("path")
@@ -665,6 +675,9 @@ class ListDirectoryTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         dir_path = arguments.get("path") or "."
 
         resolved = _resolve_safe_path(dir_path, working_dir)
@@ -720,6 +733,9 @@ class SearchFilesTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         pattern = arguments.get("pattern", "*")
         search_path = arguments.get("path") or "."
 
@@ -809,6 +825,9 @@ class DeleteFileTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         file_path = arguments.get("file_path", "")
         if not file_path:
             return ToolResult(success=False, output="", error="No file path provided")
@@ -863,6 +882,9 @@ class CreateDirectoryTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         dir_path = arguments.get("directory_path") or ""
         if not dir_path:
             return ToolResult(success=False, output="", error="No directory path provided")
@@ -910,6 +932,9 @@ class MoveFileTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         source = arguments.get("source") or ""
         destination = arguments.get("destination") or ""
         if not source or not destination:
@@ -981,6 +1006,9 @@ class CopyFileTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         source = arguments.get("source") or ""
         destination = arguments.get("destination") or ""
         if not source or not destination:
@@ -1062,6 +1090,9 @@ class GetFileInfoTool(Tool):
         )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
+
+    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         import datetime
 
         file_path = arguments.get("file_path", "")

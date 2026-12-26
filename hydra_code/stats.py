@@ -2,8 +2,10 @@
 API 调用与 Token 统计跟踪。
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 
 @dataclass
@@ -181,6 +183,29 @@ class APICallStats:
 _global_stats = APICallStats()
 _session_stats = APICallStats()
 _role_pricing: Dict[str, RolePricing] = {}
+_STATS_LISTENER: ContextVar[Optional[Callable[[], None]]] = ContextVar(
+    "hydra_stats_listener", default=None
+)
+
+
+@contextmanager
+def listen_stats_updates(callback: Callable[[], None]):
+    """在当前异步上下文内订阅 API 调用与 Token 用量的实时更新。"""
+    token = _STATS_LISTENER.set(callback)
+    try:
+        yield callback
+    finally:
+        _STATS_LISTENER.reset(token)
+
+
+def _notify_stats_listener() -> None:
+    callback = _STATS_LISTENER.get()
+    if callback is None:
+        return
+    try:
+        callback()
+    except Exception:
+        pass
 
 
 def configure_pricing(pricing_map: Optional[Dict[str, Dict[str, Any]]]) -> None:
@@ -214,11 +239,13 @@ def get_session_stats() -> APICallStats:
 def record_call(role: str = "unknown", tokens_estimate: int = 0):
     _global_stats.record_call(role, tokens_estimate)
     _session_stats.record_call(role, tokens_estimate)
+    _notify_stats_listener()
 
 
 def record_usage(role: str, usage: Any):
     _global_stats.record_usage(role, usage)
     _session_stats.record_usage(role, usage)
+    _notify_stats_listener()
 
 
 def reset_stats():

@@ -100,8 +100,17 @@ class UIAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         leader_updates = [e for e in events if e["type"] == "monitor_update" and e["monitor"]["kind"] == "leader"]
         self.assertTrue(any(u["monitor"]["tasks"] and u["monitor"]["tasks"][0]["status"] == "completed" for u in leader_updates))
+        self.assertTrue(all(u["monitor"]["active"] is True and u["monitor"]["elapsed"] >= 0 for u in leader_updates))
+        leader_start = next(e for e in events if e["type"] == "monitor_start" and e["monitor"]["kind"] == "leader")
+        leader_end = next(e for e in events if e["type"] == "monitor_end" and e["monitor"]["kind"] == "leader")
+        self.assertIs(leader_start["monitor"]["active"], True)
+        self.assertIs(leader_end["monitor"]["active"], False)
+        self.assertGreaterEqual(leader_end["monitor"]["elapsed"], 0)
         parallel_updates = [e for e in events if e["type"] == "monitor_update" and e["monitor"]["kind"] == "parallel"]
         self.assertTrue(any(u["monitor"]["title"] == "并发批次" for u in parallel_updates))
+        parallel_end = next(e for e in events if e["type"] == "monitor_end" and e["monitor"]["kind"] == "parallel")
+        self.assertIs(parallel_end["monitor"]["active"], False)
+        self.assertGreaterEqual(parallel_end["monitor"]["elapsed"], 0)
 
     async def test_interaction_bridges_and_high_risk_rejects_forged_session(self):
         adapter = WebUIAdapter()

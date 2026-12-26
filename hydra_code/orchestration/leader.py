@@ -26,6 +26,7 @@ from .utils import clip_head_tail, is_within_target_files
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..tools import ToolRegistry, ToolResult
 from ..tools.base import is_readonly_command
+from ..tools.command_tools import get_shell_syntax_rules
 from ..ui import ui
 
 
@@ -595,6 +596,8 @@ class LeaderCollaborator:
 
 {role_guide}
 
+{get_shell_syntax_rules()}
+
 当前上下文：
 {context}
 
@@ -1136,6 +1139,8 @@ Leader 分配给你一个任务：
 
 本轮已有变更（避免冲突或重复修改）:
 {self._build_shared_changes_text()}
+
+{get_shell_syntax_rules()}
 
 当前上下文：
 {self.context}{extra_block}

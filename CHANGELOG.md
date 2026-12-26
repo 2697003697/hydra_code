@@ -2,6 +2,18 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.1.1] - 2026-12-26
+
+### 工作台流畅度、目录选择、表格渲染、协作看板与 PowerShell 5.1 约束
+
+- **工作目录胶囊与系统资源管理器选择**：左侧栏移除常驻目录区块，改为在输入栏外部上方展示工作目录胶囊（`#workspacePillBtn`，长路径缩略显示末两级、`title` 保留完整路径），旁配手动输入按钮与 Git/规范文件标签；后端新增 `POST /api/workspace/browse` 与防重入锁，通过独立短生命周期子进程调起系统文件夹选择器（Windows 启用 `CREATE_NO_WINDOW` 与 UTF-8 路径输出，macOS/Linux 提供 `osascript`/`zenity`/`kdialog` 回退），无 GUI 环境自动回退手动输入弹窗（弹窗内同步提供「浏览...」按钮）。
+- **工具调用与长文本流式性能优化**：`ToolRegistry` 的乐观锁/检查点/超长输出落盘与 `WebUIAdapter.confirm_tool()` 的预览生成迁入 `asyncio.to_thread()`（对 `_spill_dir`/`_read_snapshots` 加锁并修复 `confirm_tool` 关闭竞态），工具起止后主动让出事件循环；10 个文件工具与 `search_code` Python 回退扫描同步线程化；`chat_stream()` 按 `15ms` 周期主动让出，WebSocket `_sender()` 对积压分片做零延迟合并并限制单批 `64` 条；前端升级为 O(1) 块级增量 DOM 更新（`patchMarkdownContainer`）与 60fps 自适应吐字缓冲（保护 UTF-16 代理对，支持 `visibilitychange` 续刷），修复 `autoScrollSticky` 误解锁导致长输出停滚的问题，补回 `renderPlanConfirmCard()` 缺失的 `labels` 定义，并新增暖色渐变粒子运行图标（`.particle-orb` / `.particle-dot-mini`）。
+- **GFM Markdown 表格与流式代码块渲染**：`render.js` 新增并导出 `splitMarkdownBlocks()` 与 `renderMarkdownBlock()`，完整支持 GFM 表格（列对齐、单元格内代码与转义管道符、列补齐、XSS 转义及暖色滚动容器 `.table-wrap`/`.md-table`）、流式未闭合围栏代码块实时成块、`h1`–`h6`、`~~删除线~~` 及任务复选框。
+- **实时指标与左侧会话同步**：`stats.py` 新增 `listen_stats_updates()` `ContextVar` 回调，后端在每次 API 调用/用量记录与工具完成时实时推送 `turn_start` / `stats_update` 并在切目录/新建/恢复后广播 `state_update`；前端流式期间平滑叠加估算 Token 并在每次 `stats_update` 对齐后端精确值，发送瞬间即在左侧「当前目录」列表置顶展示进行中对话并实时更新检查点与 Git/规范标签。
+- **自动模式调整为方案 A**：`hydra_code/tools/base.py` 将 `AUTO_SAFE_STANDARD_TOOLS` 替换为 `AUTO_CONFIRM_STANDARD_TOOLS = frozenset({"read_file"})`，`auto` 模式下放行全部非高危常规操作（文件增改移复制、非高危 `run_command`、`stop_command`、`fetch_url`），仍拦截敏感 `read_file` 与全部高危操作（`delete_file`、高危命令）。
+- **可折叠实时计时协作看板与 PowerShell 5.1 语法约束**：`_WebLeaderMonitor`/`_WebParallelMonitor` 与 `live_monitor()` 补齐 `active` 与 `elapsed`，前端新增 `#toggleMonitorBtn` 支持自由折叠为最简状态条（跨更新保留折叠态与日志展开态）并以本地 1 秒定时器驱动 `.monitor-elapsed-text` 原地走秒，消除静默思考期间计时卡滞；新增 `get_shell_syntax_rules()` 并在 `RunCommandTool` Schema 与全模式系统提示词（单模型、Auto、Leader、Worker、Parallel）统一注入 Windows PowerShell 5.1 语法硬约束（禁止 `&&`/`||`/`??`/`?:` 与 POSIX 命令参数，改用 `;` + `$LASTEXITCODE`/`$?`）。
+- **测试补齐**：`tests/test_web_server.py` 与 `tests/test_ui_adapter.py` 补齐 `POST /api/workspace/browse`、流式前 `stats_update` 推送、方案 A 权限规则、看板 `active`/`elapsed` 状态及 PowerShell 5.1 约束注入回归用例。
+
 ## [2.1.0] - 2026-12-26
 
 ### Claude 风格二栏工作台重构与四档权限模式

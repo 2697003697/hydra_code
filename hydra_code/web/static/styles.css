@@ -838,6 +838,20 @@ html[data-theme="dark"] .icon-moon { display: none; }
   box-shadow: var(--shadow-sm);
 }
 
+.monitor-card.is-collapsed {
+  padding: 7px 12px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.monitor-card.is-collapsed:hover {
+  background: var(--surface-hover);
+}
+
+.monitor-card.is-collapsed .monitor-head {
+  margin-bottom: 0;
+}
+
 .monitor-head {
   display: flex;
   align-items: center;
@@ -847,9 +861,63 @@ html[data-theme="dark"] .icon-moon { display: none; }
   font-size: 12.5px;
 }
 
+.monitor-head-left,
+.monitor-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.monitor-head-right {
+  flex-shrink: 0;
+}
+
 .monitor-title {
   font-weight: 600;
   color: var(--text);
+  white-space: nowrap;
+}
+
+.monitor-compact-summary {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: min(320px, 42vw);
+}
+
+.monitor-elapsed-text {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-toggle-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.monitor-toggle-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.monitor-toggle-btn svg {
+  transition: transform 0.18s ease;
+}
+
+.monitor-card.is-collapsed .monitor-toggle-btn svg {
+  transform: rotate(-90deg);
 }
 
 .monitor-phase {
@@ -922,6 +990,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 24px 20px 28px;
   display: flex;
   flex-direction: column;
@@ -1054,6 +1123,12 @@ html[data-theme="dark"] .icon-moon { display: none; }
   padding: 2px 2px 4px;
 }
 
+.assistant-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .msg-role {
   font-size: 11.5px;
   color: var(--muted);
@@ -1130,6 +1205,79 @@ html[data-theme="dark"] .icon-moon { display: none; }
 .md-body h1 { font-size: 21px; }
 .md-body h2 { font-size: 18px; }
 .md-body h3 { font-size: 15.5px; }
+.md-body h5,
+.md-body h6 {
+  font-family: var(--font-serif);
+  margin: 12px 0 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.md-body del {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.task-check {
+  margin: 0 7px 0 0;
+  vertical-align: middle;
+  accent-color: var(--accent);
+}
+
+.table-wrap {
+  margin: 12px 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+.md-table th,
+.md-table td {
+  padding: 9px 13px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.md-table th {
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 600;
+  border-bottom: 1.5px solid var(--border-strong);
+  white-space: nowrap;
+}
+
+.md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.md-table tbody tr:nth-child(even) td {
+  background: rgba(26, 25, 24, 0.02);
+}
+
+html[data-theme="dark"] .md-table tbody tr:nth-child(even) td {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.md-table tbody tr:hover td {
+  background: var(--surface-hover);
+}
+
+.md-table td code,
+.md-table th code {
+  font-size: 12px;
+  padding: 1px 4.5px;
+}
 
 .md-body hr {
   border: none;
@@ -1246,9 +1394,164 @@ html[data-theme="dark"] .icon-moon { display: none; }
 }
 
 .tool-pill.running {
-  border-color: rgba(217, 119, 87, 0.4);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-color: rgba(217, 119, 87, 0.42);
   color: var(--accent);
   background: var(--accent-soft);
+}
+
+/* 暖色渐变粒子运行指示器（仅驱动 transform 与 opacity 走 GPU 合成层） */
+.working-status-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  align-self: flex-start;
+  width: auto !important;
+  margin-left: 0 !important;
+  margin-right: auto !important;
+  padding: 7px 14px 7px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  color: var(--muted);
+  font-size: 12.5px;
+  will-change: opacity, transform;
+}
+
+.working-status-row.is-waiting {
+  border-color: rgba(184, 110, 20, 0.35);
+  background: var(--yellow-soft);
+  color: var(--yellow);
+}
+
+.particle-orb {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.particle-ring-a {
+  transform-origin: 12px 12px;
+  animation: orb-spin 4.2s linear infinite;
+}
+
+.particle-ring-b {
+  transform-origin: 12px 12px;
+  animation: orb-spin-rev 6.4s linear infinite;
+}
+
+.particle-core {
+  transform-origin: 12px 12px;
+  animation: orb-pulse 1.9s ease-in-out infinite;
+}
+
+.particle-dot {
+  transform-origin: center;
+  animation: particle-twinkle 1.6s ease-in-out infinite;
+}
+
+.particle-dot:nth-child(2) { animation-delay: -0.35s; }
+.particle-dot:nth-child(3) { animation-delay: -0.7s; }
+.particle-dot:nth-child(4) { animation-delay: -1.05s; }
+
+.working-status-row.is-waiting .particle-ring-a {
+  animation-duration: 9s;
+}
+.working-status-row.is-waiting .particle-ring-b {
+  animation-duration: 13s;
+}
+
+.working-status-text {
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: min(460px, 60vw);
+}
+
+.working-status-row.is-waiting .working-status-text {
+  color: var(--yellow);
+}
+
+.working-status-elapsed {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.particle-dot-mini {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+  background: conic-gradient(from 0deg, #D97757, #F0B35B, #E06B7D, #A774C9, #D97757);
+  animation: orb-spin 1.4s linear infinite;
+  position: relative;
+}
+
+.particle-dot-mini::after {
+  content: "";
+  position: absolute;
+  inset: 2.5px;
+  border-radius: 50%;
+  background: var(--surface);
+}
+
+.tool-pill.running .particle-dot-mini::after {
+  background: var(--panel);
+}
+
+.session-item.is-running .session-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-preview-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.usage-pill.is-live .usage-dot {
+  animation: orb-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes orb-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes orb-spin-rev {
+  to { transform: rotate(-360deg); }
+}
+
+@keyframes orb-pulse {
+  0%, 100% { transform: scale(0.86); opacity: 0.72; }
+  50% { transform: scale(1.16); opacity: 1; }
+}
+
+@keyframes particle-twinkle {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .particle-ring-a,
+  .particle-ring-b,
+  .particle-core,
+  .particle-dot,
+  .particle-dot-mini,
+  .usage-pill.is-live .usage-dot {
+    animation: none;
+  }
 }
 
 .phase-note {
@@ -1376,6 +1679,91 @@ html[data-theme="dark"] .icon-moon { display: none; }
   max-width: 780px;
   margin: 0 auto;
   position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.composer-card-wrap {
+  position: relative;
+}
+
+.composer-context-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 2px;
+}
+
+.workspace-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(420px, 78%);
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.workspace-pill:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.workspace-pill:disabled,
+.workspace-pill.is-browsing {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.workspace-pill-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.workspace-pill-path {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.workspace-pill-caret {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.workspace-manual-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.workspace-manual-btn:hover {
+  border-color: var(--border);
+}
+
+.workspace-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.workspace-input-row .control {
+  flex: 1;
+  min-width: 0;
 }
 
 .composer-card {
@@ -2090,6 +2478,7 @@ html[data-theme="dark"] .icon-moon { display: none; }
   .composer-wrap { padding: 6px 12px 12px; }
   .composer-footnote { display: none; }
   .empty-title { font-size: 22px; }
+  .workspace-pill { max-width: calc(100% - 36px); }
 }
 
 /* 窄视口抽屉与设置弹窗自适应 */

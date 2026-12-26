@@ -379,8 +379,14 @@ class OpenAICompatibleClient(BaseClient):
         thinking_parts: list[str] = []
         tool_calls_map: dict[int, dict[str, Any]] = {}
         stream_usage: Optional[TokenUsage] = None
+        last_yield = time.monotonic()
 
         async for chunk in stream:
+            now = time.monotonic()
+            # TCP 突发到达多个 SSE 分片时定期让出事件循环，避免饿死 WebSocket 发送协程
+            if now - last_yield >= 0.015:
+                await asyncio.sleep(0)
+                last_yield = time.monotonic()
             chunk_usage = getattr(chunk, "usage", None)
             if chunk_usage is not None:
                 parsed_usage = self._extract_usage(chunk_usage)
