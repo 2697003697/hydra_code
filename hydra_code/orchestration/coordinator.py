@@ -25,6 +25,11 @@ from .utils import extract_json as _extract_json
 from ..clients import BaseClient, Message, Role, ToolCall, ToolDefinition, create_client
 from ..codebase import WorkHistory, get_smart_context, load_project_instructions
 from ..config import Config
+from ..prompts import (
+    build_main_system_prompt,
+    build_verify_after_edit_nudge,
+    is_code_file,
+)
 from ..reasoning import use_reasoning_effort_override
 from ..tools import ToolRegistry, get_default_tools
 from ..tools.command_tools import get_shell_syntax_rules
@@ -486,35 +491,12 @@ class DynamicCoordinator:
         history_msgs = _select_recent_messages(recent_messages)
         memory_block = "" if history_msgs else memory_context
 
-        system_prompt = f"""你是一个AI代码助手，可以帮助用户完成软件工程任务。
-
-你可以使用以下工具：
-- read_file: 读取文件内容
-- write_file: 写入文件
-- edit_file: 编辑文件
-- list_directory: 列出目录
-- search_files: 搜索文件
-- delete_file: 删除文件或目录
-- create_directory: 创建目录
-- move_file: 移动或重命名文件/目录
-- copy_file: 复制文件或目录
-- get_file_info: 获取文件元数据
-- search_code: 搜索代码
-- fetch_url: 读取网页内容
-- run_command: 执行命令（支持 background=true 启动后台长任务）
-- check_command: 查询后台任务状态与增量输出
-- stop_command: 停止后台任务
-- todo_write: 创建或更新任务清单
-
-{get_shell_syntax_rules()}
-
-提示：如需查看具体文件内容，请按需调用 read_file 或 search_code。
-当前工作目录: {self.working_dir}
-
-{lightweight_context}
-
-{memory_block}
-"""
+        system_prompt = build_main_system_prompt(
+            self.working_dir,
+            get_shell_syntax_rules(),
+            codebase_context=lightweight_context,
+            memory_context=memory_block,
+        )
         
         messages = [Message(role=Role.SYSTEM, content=system_prompt)]
         messages.extend(history_msgs)
@@ -531,6 +513,9 @@ class DynamicCoordinator:
         step = 0
         had_successful_tool = False
         last_reply_text = ""
+        mutated_code_files: list[str] = []
+        code_mutated_since_last_cmd = False
+        verification_nudged = False
         mutating_tools = frozenset({
             "write_file", "edit_file", "delete_file", "move_file", "copy_file", "create_directory",
         })
@@ -559,6 +544,19 @@ class DynamicCoordinator:
 
             if wrapping_up or not response.tool_calls:
                 final = response.content or ""
+                if (
+                    not wrapping_up
+                    and not response.tool_calls
+                    and final.strip()
+                    and self.config.verify_after_edit
+                    and not verification_nudged
+                    and code_mutated_since_last_cmd
+                    and not self.tool_registry.plan_mode
+                    and (max_limit is None or step < max_limit)
+                ):
+                    verification_nudged = True
+                    pending_nudge = build_verify_after_edit_nudge(mutated_code_files)
+                    continue
                 if self._last_streamed and final:
                     self.last_result_displayed = True
                 return final
@@ -580,6 +578,9 @@ class DynamicCoordinator:
                     is_created = bool(meta.get("created", True))
                     actual_target = str(meta.get("target_path") or path)
                     if tool_call.name == "write_file":
+                        if path and is_code_file(path):
+                            mutated_code_files.append(path)
+                            code_mutated_since_last_cmd = True
                         if is_created:
                             if self.work_history:
                                 self.work_history.add_file_created(path)
@@ -591,6 +592,9 @@ class DynamicCoordinator:
                             if memory is not None and hasattr(memory, "files_modified") and path and path not in memory.files_modified:
                                 memory.files_modified.append(path)
                     elif tool_call.name == "edit_file":
+                        if path and is_code_file(path):
+                            mutated_code_files.append(path)
+                            code_mutated_since_last_cmd = True
                         if self.work_history:
                             self.work_history.add_file_modified(path)
                         if memory is not None and hasattr(memory, "files_modified") and path and path not in memory.files_modified:
@@ -598,6 +602,9 @@ class DynamicCoordinator:
                     elif tool_call.name == "delete_file" and self.work_history:
                         self.work_history.add_file_deleted(path)
                     elif tool_call.name in ("move_file", "copy_file") and self.work_history:
+                        if actual_target and is_code_file(actual_target):
+                            mutated_code_files.append(actual_target)
+                            code_mutated_since_last_cmd = True
                         if is_created:
                             self.work_history.add_file_created(actual_target)
                         else:
@@ -606,8 +613,10 @@ class DynamicCoordinator:
                             src = str(args.get("source") or "")
                             if src:
                                 self.work_history.add_file_deleted(src)
-                    elif tool_call.name == "run_command" and self.work_history:
-                        self.work_history.add_command(args.get("command", ""))
+                    elif tool_call.name == "run_command":
+                        code_mutated_since_last_cmd = False
+                        if self.work_history:
+                            self.work_history.add_command(args.get("command", ""))
                 messages.append(result.to_message(tool_call.id))
 
             action, reason = loop_detector.record_turn(

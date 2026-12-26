@@ -431,7 +431,8 @@ class BackgroundJobManager:
 class RunCommandTool(Tool):
     name = "run_command"
     description = (
-        "Execute a shell command and return the output. "
+        "Execute a shell command and return the output (for builds, tests, git, package managers). "
+        "Prefer dedicated file/search tools (read_file/edit_file/write_file/search_code/search_files) over shell commands for file operations. "
         "When invoking PowerShell on Windows, strictly follow Windows PowerShell 5.1 syntax "
         "(no &&, ||, ??, ?:; chain with `;` and check $LASTEXITCODE/$?; use PowerShell cmdlets instead of POSIX flags). "
         "Set background=true for long-running builds/tests/servers and inspect via check_command/stop_command."

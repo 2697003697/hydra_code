@@ -329,9 +329,13 @@ class AutoSimpleFallbackTests(IsolatedAsyncioTestCase):
             await session.process_message("简单问题")
             self.assertEqual(pro_client.chat_stream.await_count, 2)
             self.assertEqual(opus_client.chat_stream.await_count, 0)
-            simple_sys = pro_client.chat_stream.await_args_list[1].kwargs["messages"][0].content
-            self.assertIn("delete_file", simple_sys)
+            simple_call = pro_client.chat_stream.await_args_list[1].kwargs
+            simple_sys = simple_call["messages"][0].content
+            simple_tools = {t.name for t in simple_call["tools"]}
+            self.assertIn("核心工程纪律", simple_sys)
             self.assertIn("get_file_info", simple_sys)
+            self.assertIn("delete_file", simple_tools)
+            self.assertIn("get_file_info", simple_tools)
 
 
 class CheckpointUndoAndDiffTests(IsolatedAsyncioTestCase):

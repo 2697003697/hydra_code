@@ -200,6 +200,8 @@ class Config:
     max_turns: int = 0
     request_timeout: Optional[float] = None
     auto_compact: bool = True
+    # 修改源码文件后未跑验证命令时，单模型与 Auto 简单路径最多自动提醒一次
+    verify_after_edit: bool = True
     # 全局默认思考强度；None 表示不全局指定（继承模型或角色配置）
     default_reasoning_effort: Optional[str] = "high"
 
@@ -641,6 +643,7 @@ def parse_config(data: dict) -> Config:
         max_turns=_parse_non_negative_int(data.get("max_turns"), 0),
         request_timeout=_parse_optional_positive_float(data.get("request_timeout")),
         auto_compact=_parse_bool(data.get("auto_compact"), True),
+        verify_after_edit=_parse_bool(data.get("verify_after_edit"), True),
         default_reasoning_effort=default_reasoning_effort,
     )
 
@@ -666,6 +669,8 @@ def save_config(config: Config) -> None:
         data["request_timeout"] = config.request_timeout
     if not config.auto_compact:
         data["auto_compact"] = False
+    if not config.verify_after_edit:
+        data["verify_after_edit"] = False
     if config.default_reasoning_effort is None:
         data["default_reasoning_effort"] = INHERIT_REASONING_LEVEL
     elif config.default_reasoning_effort != "high":
@@ -823,6 +828,7 @@ max_tokens: 4096
 temperature: 0.0
 auto_approve: false
 # auto_compact: true   # 达到上下文窗口预算 80% 时自动压缩历史对话
+# verify_after_edit: true # 修改源码文件后未运行验证命令时自动提醒一次
 # request_timeout: 120 # 全局默认请求超时（秒），可在模型或角色上覆盖
 # max_turns: 0         # 0 表示交互模式不设轮数硬上限（依赖环路检测）；非交互模式默认 50 轮
 # default_reasoning_effort: high # 全局默认思考强度（default/off/low/medium/high/xhigh/max 或自定义值）

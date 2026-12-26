@@ -2247,6 +2247,7 @@ function renderConfig() {
   $("sTimeout").value = s.request_timeout ?? "";
   $("sSingleModel").checked = Boolean(s.single_model_mode);
   $("sAutoCompact").checked = s.auto_compact !== false;
+  if ($("sVerifyAfterEdit")) $("sVerifyAfterEdit").checked = s.verify_after_edit !== false;
   $("sAutoApprove").checked = Boolean(s.auto_approve);
   const globalThinkSel = $("sDefaultReasoning");
   if (globalThinkSel) {
@@ -2741,6 +2742,7 @@ async function handleSettingsSubmit(ev) {
     max_turns: optionalNumber("sMaxTurns", (v) => parseInt(v, 10)) ?? 0,
     request_timeout: optionalNumber("sTimeout", parseFloat),
     auto_compact: $("sAutoCompact").checked,
+    verify_after_edit: $("sVerifyAfterEdit") ? $("sVerifyAfterEdit").checked : true,
     auto_approve: $("sAutoApprove").checked,
     default_reasoning_effort: $("sDefaultReasoning")?.value || "default",
   };

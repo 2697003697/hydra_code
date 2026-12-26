@@ -308,6 +308,7 @@ class AtomicWriteUndoAndHistoryTests(IsolatedAsyncioTestCase):
             ModelRole.FAST,
             reply(
                 None,
+                ToolCall("r1", "read_file", {"file_path": str(existing)}),
                 ToolCall("w1", "write_file", {"file_path": str(existing), "content": "new"}),
                 ToolCall("d1", "delete_file", {"file_path": str(existing)}),
             ),

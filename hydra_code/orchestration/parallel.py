@@ -33,6 +33,7 @@ from .loop_guard import (
 )
 from .roles import ModelRole, ROLE_PROFILES
 from .state import CollaborationState
+from ..prompts import build_parallel_worker_system_prompt
 from ..tools.command_tools import get_shell_syntax_rules
 from .utils import clip_head_tail, extract_json as _extract_json, is_within_target_files
 from ..clients import Message, Role, ToolCall, ToolDefinition
@@ -878,20 +879,15 @@ class ParallelCollaborator:
     
             # 静态角色、规则、协作协议与共享上下文固定在 SYSTEM，动态模块信息后置到 USER 以复用前缀缓存
             if self.domain == "content":
-                system_prompt = f"""你是专业内容创作者，角色是 {task.role.value}。
-用户需求: {user_request}
-{tech_stack_instruction}
-
-协作工具协议:
-{collab_protocol}
-
-共享工作区上下文:
-{context}
-
-通用要求:
-1. 确保内容风格统一
-2. 遵循大纲结构
-3. 使用 write_file 将内容保存为 Markdown 文件"""
+                system_prompt = build_parallel_worker_system_prompt(
+                    role_value=task.role.value,
+                    user_request=user_request,
+                    shell_rules=get_shell_syntax_rules(),
+                    collab_protocol=collab_protocol,
+                    context=context,
+                    is_content=True,
+                    tech_stack_instruction=tech_stack_instruction,
+                )
                 prompt = f"""撰写以下章节。
 
 章节名: {module.name}
@@ -910,22 +906,15 @@ class ParallelCollaborator:
                     Message(role=Role.USER, content=prompt)
                 ]
             else:
-                system_prompt = f"""你是 {task.role.value} 模型，负责实现并行协作分配的代码模块。你可以使用工作区工具与协作工具。
-用户需求: {user_request}
-{tech_stack_instruction}
-
-{get_shell_syntax_rules()}
-
-协作工具协议:
-{collab_protocol}
-
-共享工作区上下文:
-{context}
-
-通用要求:
-1. 实现完整的代码
-2. 遵循接口定义
-3. 使用工具读取/写入文件"""
+                system_prompt = build_parallel_worker_system_prompt(
+                    role_value=task.role.value,
+                    user_request=user_request,
+                    shell_rules=get_shell_syntax_rules(),
+                    collab_protocol=collab_protocol,
+                    context=context,
+                    is_content=False,
+                    tech_stack_instruction=tech_stack_instruction,
+                )
                 prompt = f"""实现以下模块。
 
 模块名: {module.name}

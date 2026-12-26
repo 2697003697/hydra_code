@@ -493,3 +493,28 @@ flowchart TD
 4. **CLI 与 Web 交互对称性与体验细节**：
    - 在添加/编辑模型时同步内嵌独立的「思考模式配置」区块（自动推断联动、自定义字段与自定义强度行、实时 JSON 参数预览），从配置源头定义协议与自定义档位，保存后 Web 角色映射、底栏胶囊与 CLI `/think` / `/model list` 自动同步。
    - 同步将 Web 端 AI 消息显示名称统一由 `"助手"` 改为 `"hydra"`，保持品牌与命令行人设一致。
+
+---
+
+## 29. 面向开发场景的提示词与确定性 Harness 协同优化（含毕设消融实验设计）
+
+观察到 Kimi、DeepSeek、Qwen、GLM 等国产模型在 Claude Code 上的基准表现普遍优于通用外壳，核心成因在于两点叠加：一是模型后训练/RL 轨迹已与“先读后改、并行只读、专用工具优先、改完实测”的交互范式高度对齐；二是宿主系统提示词与工具层护栏共同提供了强工程纪律与可行动反馈。因此单纯堆砌长篇文案收益有限，必须让提示词、工具契约与运行时 Harness 形成闭环。
+
+1. **统一提示词内核（`hydra_code/prompts.py`）与缓存友好排布**：
+   - 将原先分散且手写重复 16 行工具清单的 `chat.py`、`coordinator.py`、`leader.py`、`parallel.py` 提示词收拢到单一模块，用高信噪比精炼中文（保留工具名与工程术语英文）表达核心工程纪律、工具选择/并发策略（明确引导同轮并行发起独立只读调用以激活 `execute_batch()`）与简洁事实输出要求。
+   - 严格保持“静态工程规则前置 → 半静态 Shell 与环境画像居中 → 动态任务/上下文后置”，同时确保 `Leader` / `Parallel` 同角色跨子任务与跨模块的 `SYSTEM` 前缀逐字节一致，兼顾指令密度与 Prompt Cache 命中率。
+   - Leader 审查提示明确以 `[客观执行账单]` 为第一真相源（Worker 改代码未跑验证或有失败命令时优先 `review_task(approved=false)` 打回）。
+
+2. **工具层硬护栏与可行动报错（`tools/base.py`、`tools/file_tools.py`）**：
+   - **Read-before-Edit（方案 A）**：`ToolRegistry` 对已存在且非空的文件强制要求本会话先通过 `read_file` 或 `@文件` 预读注入建立快照，否则拦截并引导先读后改（新建文件与空文件直接放行）；校验顺序置于交互确认弹窗之前，避免用户点完批准才得知未先读文件。
+   - **`edit_file` 近似行号定位与行号回报**：匹配失败时用锚点行 + `difflib.SequenceMatcher` 快速定位最接近的行号范围与 5 行预览，直接返回可执行的 `read_file(offset=..., limit=60)` 指令；编辑成功时回报变更起止行号，减少多余回读。
+   - **工具 Schema 精修**：统一说明相对/绝对路径均支持、优先专用工具而非 Shell 替代、同文件多处改优先 `edits` 数组、`todo_write` 面向 3 步以上复杂任务。
+
+3. **零子进程工作区工具链画像（`codebase/context.py`）**：
+   - `detect_workspace_toolchain()` 仅读取根目录元数据（`.git/HEAD`、`.venv` 与 `site-packages`、`pyproject.toml`、`package.json` 及锁文件、`go.mod`、`Cargo.toml`、`pom.xml`/`build.gradle*`、`*.csproj`、`CMakeLists.txt`/`Makefile`），在 <5ms 内自动生成最多 8 行开发环境与验证命令提示注入轻量上下文，消除模型开局猜错 `pytest`/`unittest` 或 `npm`/`pnpm` 的试错轮数。
+
+4. **改后验证单次闭环提醒（方案 A，`verify_after_edit`）**：
+   - 在单模型与 Auto 简单路径中，若本轮修改了源码文件（`CODE_FILE_EXTENSIONS`）且之后未成功执行 `run_command`，在模型准备收尾时自动附带最多 1 次轻量提醒（改 `.md`/`.txt` 等非源码不打扰，最后一轮不强行超限，并可通过 YAML 或 Web「全局参数」关闭）。
+
+5. **毕设量化消融实验建议**：
+   - 依托 Hydra 现有的 `--output-format json`，固定同一模型与 10–20 道开发/修 Bug 任务，对比优化前后（或逐项开关 `enforce_read_before_write`、工具链画像、`verify_after_edit`）的四项核心指标：一次通过率、工具报错率（尤其是 `edit_file` 失配与 Shell 语法错）、平均交互轮数及缓存命中率（`cached_tokens / prompt_tokens`）。

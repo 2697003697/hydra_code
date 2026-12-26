@@ -2,6 +2,16 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.3.0] - 2026-12-26
+
+### 面向开发场景的统一提示词内核与确定性 Harness 协同升级
+
+- **统一提示词内核（`hydra_code/prompts.py`）**：收拢 `chat.py`、`coordinator.py`、`leader.py`、`parallel.py` 中分散且手写重复的 16 行工具清单，采用“静态规则前置 → 半静态环境居中 → 动态上下文后置”的缓存友好布局；系统性注入先读后改、事实优先、最小必要改动、根因修复、验证闭环以及专用工具优于 Shell、同轮并行只读探索（激活 `execute_batch()`）、批量 `edits` 与 `todo_write` 拆解策略；Leader 审查强化以 `[客观执行账单]` 为第一真相源，Worker/Parallel 保持同角色跨任务/跨模块 `SYSTEM` 前缀逐字节一致。
+- **零子进程工作区工具链画像（`hydra_code/codebase/context.py`）**：新增 `detect_workspace_toolchain()`，仅读取根目录元数据（`.git/HEAD`、`.venv` 及 `site-packages`、`pyproject.toml`、`package.json` 及锁文件、`go.mod`、`Cargo.toml`、`pom.xml`/`build.gradle*`、`*.csproj`、`CMakeLists.txt`/`Makefile`），在轻量上下文中注入最多 8 行 `## 开发环境与工具链` 提示，减少开局猜错解释器或测试框架的轮数。
+- **Read-before-Edit 硬护栏、`edit_file` 近似行号定位与 Schema 精修**：`ToolRegistry` 默认开启 `enforce_read_before_write`，对已存在且非空的文件要求本会话先 `read_file` 或经 `@文件` 预读注入，否则在弹出交互确认前拦截并引导先读后改（新建与空文件放行，非交互未授权拒绝仍最优先）；`edit_file` 匹配失败时基于锚点行与 `difflib.SequenceMatcher` 返回最接近的行号范围、预览片段与可直接执行的 `read_file(offset=..., limit=60)` 指引，成功输出附带变更行号区间；精修 `read_file`/`write_file`/`edit_file`/`search_files`/`search_code`/`run_command`/`todo_write` 描述。
+- **改后验证单次闭环提醒（`verify_after_edit`）**：新增 `verify_after_edit` 全局配置（默认 `true`，同步至 CLI `/config` 与 Web「设置 → 全局参数」）；在单模型与 Auto 简单路径本轮修改源码文件且之后未成功执行 `run_command` 时，收尾前精确提醒最多 1 次（非源码文件不打扰，最后一轮不强制超限）。
+- **文档与测试补齐**：`docs/ARCHITECTURE_DECISIONS.md` 追加第 29 节“面向开发场景的提示词与确定性 Harness 协同优化（含毕设消融实验设计）”；新增 `tests/test_developer_harness.py` 并适配 5 处既有测试断言，全量单元测试 **215/215 通过**。
+
 ## [2.2.0] - 2026-12-26
 
 ### 可自定义模型思考程度（CLI + Web 全链路同步）、消息名 `hydra` 与 Worker KV Cache 优化

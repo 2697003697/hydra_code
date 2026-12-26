@@ -34,6 +34,12 @@ from .orchestration.loop_guard import (
     resolve_max_turns,
 )
 from .orchestration.utils import clip_head_tail
+from .prompts import (
+    build_main_system_prompt,
+    build_plan_system_prompt,
+    build_verify_after_edit_nudge,
+    is_code_file,
+)
 from . import session_store
 from .tools import READ_ONLY_TOOLS
 from .tools.command_tools import get_shell_syntax_rules
@@ -51,55 +57,6 @@ _MUTATING_TOOLS = frozenset({
     "copy_file",
     "create_directory",
 })
-
-
-SYSTEM_PROMPT = """你是hydra，是一个动态多模型协作的聊天会话管理助手，可以帮助用户完成软件工程任务。
-
-你可以使用以下工具：
-- read_file: 读取文件内容 (参数: file_path, offset, limit)
-- write_file: 写入文件 (参数: file_path, content) - 必须提供 file_path 和 content
-- edit_file: 编辑文件 (参数: file_path, old_content, new_content, replace_all 或批量 edits)
-- list_directory: 列出目录 (参数: path)
-- search_files: 搜索文件 (参数: pattern, path)
-- delete_file: 删除文件或目录 (参数: file_path)
-- create_directory: 创建目录 (参数: directory_path)
-- move_file: 移动或重命名文件/目录 (参数: source, destination)
-- copy_file: 复制文件或目录 (参数: source, destination)
-- get_file_info: 获取文件元数据 (参数: file_path)
-- run_command: 执行命令 (参数: command, timeout, background)
-- check_command: 查询后台任务状态与输出 (参数: job_id, wait_seconds, tail_lines, since)
-- stop_command: 停止后台任务 (参数: job_id)
-- search_code: 搜索代码 (参数: pattern, path, file_pattern, max_matches, offset)
-- fetch_url: 读取网页内容 (参数: url, timeout, max_length, raw)
-- todo_write: 创建或更新任务清单 (参数: items, title)
-
-重要提示：
-1. 打开文件/链接：
-   - 如果用户要求"打开"文件（如浏览器查看html）或链接，请使用 run_command 工具。
-   - Windows: 使用 start <path> (例如: start index.html)
-   - Mac/Linux: 使用 open <path> 或 xdg-open <path>
-
-2. 工具参数校验：
-   - write_file: 必须提供 'file_path' 和 'content'。
-   - file_path: 必须是完整绝对路径（如 "C:/Users/project/index.html"），不能是目录。
-   - 不要使用 'path' 代替 'file_path'，除非工具定义允许。
-
-3. 路径处理：
-   - 始终使用正斜杠 '/' 或转义的反斜杠 '\\'。
-   - 基于当前工作目录: {working_dir}
-
-4. 代码编辑：
-   - 使用 edit_file 进行小范围修改，提供准确的 old_content（默认要求唯一匹配）。
-   - 使用 write_file 覆盖整个文件或创建新文件。
-
-{shell_rules}
-
-{project_instructions}
-
-{codebase_context}
-
-{memory_context}
-"""
 
 
 def _format_compact_user_text(text: str, limit: int = 3000) -> str:
@@ -137,6 +94,8 @@ class ChatSession:
     interactive: Optional[bool] = None
     reasoning_effort: Optional[str] = None
     role_reasoning_efforts: dict[str, str] = field(default_factory=dict)
+    _turn_mutated_code_files: list[str] = field(init=False, default_factory=list)
+    _turn_code_mutated_since_last_cmd: bool = field(init=False, default=False)
 
     @property
     def plan_mode(self) -> bool:
@@ -375,9 +334,9 @@ class ChatSession:
         self.loaded_instruction_files = loaded_files
         memory_context = self.memory.get_compact_history()
 
-        system_content = SYSTEM_PROMPT.format(
-            working_dir=self.working_dir,
-            shell_rules=get_shell_syntax_rules(),
+        system_content = build_main_system_prompt(
+            self.working_dir,
+            get_shell_syntax_rules(),
             project_instructions=instructions,
             codebase_context=context_str,
             memory_context=memory_context,
@@ -385,11 +344,18 @@ class ChatSession:
 
         self.messages = [Message(role=Role.SYSTEM, content=system_content)]
 
+    def _mark_attached_files_read(self, attached: list[tuple[str, str]]) -> None:
+        for rel, meta in attached:
+            if not rel or rel.endswith("/") or meta in ("跳过二进制", "超出预算"):
+                continue
+            self.coordinator.tool_registry.mark_file_read(rel, self.working_dir)
+
     async def process_message(self, user_input: str):
         self.last_error = None
         self.last_response = ""
         expanded_input, attached = expand_at_mentions(user_input, self.working_dir)
         if attached:
+            self._mark_attached_files_read(attached)
             summary = ", ".join(f"{path} ({meta})" for path, meta in attached)
             console.print(Text(f"- 已附加上下文: {summary}", style="dim"))
 
@@ -514,7 +480,9 @@ class ChatSession:
             self.last_error = "没有可用于规划的模型，请检查配置。"
             return f"错误：{self.last_error}"
 
-        expanded_task, _ = expand_at_mentions(task_text, self.working_dir)
+        expanded_task, attached = expand_at_mentions(task_text, self.working_dir)
+        if attached:
+            self._mark_attached_files_read(attached)
         ctx = get_smart_context(Path(self.working_dir), self.work_history)
         context_str = ctx.get_lightweight_context()
         instructions, loaded_files = load_project_instructions(Path(self.working_dir))
@@ -525,16 +493,10 @@ class ChatSession:
         if memory_context:
             context_str += "\n\n## 对话记忆\n" + memory_context
 
-        plan_system = (
-            "你正处于【只读规划模式 (/plan)】。\n"
-            "只能调用本地只读工具（read_file、list_directory、search_files、search_code、get_file_info）和 ask_user 调研需求。\n"
-            "严禁尝试修改文件或运行命令。\n"
-            "请充分调研后，输出结构化中文执行方案，包含：\n"
-            "1. 任务目标与边界\n"
-            "2. 涉及文件清单\n"
-            "3. 设计要点与分步实施计划\n"
-            "4. 风险点与验证步骤\n\n"
-            f"工作目录：{self.working_dir}\n\n{context_str}"
+        plan_system = build_plan_system_prompt(
+            self.working_dir,
+            get_shell_syntax_rules(),
+            context_str,
         )
 
         user_prompt = expanded_task
@@ -882,6 +844,9 @@ class ChatSession:
         step = 0
         had_successful_tool = False
         last_reply_text = ""
+        self._turn_mutated_code_files: list[str] = []
+        self._turn_code_mutated_since_last_cmd = False
+        verification_nudged = False
 
         while max_turns is None or step < max_turns:
             step += 1
@@ -941,6 +906,19 @@ class ChatSession:
                     self.last_response = reply_text
 
                 if wrapping_up or not response.tool_calls:
+                    if (
+                        not wrapping_up
+                        and not response.tool_calls
+                        and reply_text.strip()
+                        and self.config.verify_after_edit
+                        and not verification_nudged
+                        and self._turn_code_mutated_since_last_cmd
+                        and not self.plan_mode
+                        and (max_turns is None or step < max_turns)
+                    ):
+                        verification_nudged = True
+                        pending_nudge = build_verify_after_edit_nudge(self._turn_mutated_code_files)
+                        continue
                     break
 
                 any_succeeded, any_mutated = await self._process_tool_calls(response.tool_calls)
@@ -1161,6 +1139,9 @@ class ChatSession:
                 is_created = bool(meta.get("created", True))
                 actual_target = str(meta.get("target_path") or path)
                 if tool_call.name == "write_file":
+                    if path and is_code_file(path):
+                        self._turn_mutated_code_files.append(path)
+                        self._turn_code_mutated_since_last_cmd = True
                     if is_created:
                         self.work_history.add_file_created(path)
                         if path and path not in self.memory.files_created:
@@ -1170,12 +1151,18 @@ class ChatSession:
                         if path and path not in self.memory.files_modified:
                             self.memory.files_modified.append(path)
                 elif tool_call.name == "edit_file":
+                    if path and is_code_file(path):
+                        self._turn_mutated_code_files.append(path)
+                        self._turn_code_mutated_since_last_cmd = True
                     self.work_history.add_file_modified(path)
                     if path and path not in self.memory.files_modified:
                         self.memory.files_modified.append(path)
                 elif tool_call.name == "delete_file":
                     self.work_history.add_file_deleted(path)
                 elif tool_call.name in ("move_file", "copy_file"):
+                    if actual_target and is_code_file(actual_target):
+                        self._turn_mutated_code_files.append(actual_target)
+                        self._turn_code_mutated_since_last_cmd = True
                     if is_created:
                         self.work_history.add_file_created(actual_target)
                     else:
@@ -1185,6 +1172,7 @@ class ChatSession:
                         if src:
                             self.work_history.add_file_deleted(src)
                 elif tool_call.name == "run_command":
+                    self._turn_code_mutated_since_last_cmd = False
                     self.work_history.add_command(args.get("command", ""))
 
             message = result.to_message(tool_call.id)

@@ -26,6 +26,7 @@ from .utils import clip_head_tail, is_within_target_files
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..tools import ToolRegistry, ToolResult
 from ..tools.base import is_readonly_command
+from ..prompts import build_leader_system_prompt, build_worker_system_prompt
 from ..tools.command_tools import get_shell_syntax_rules
 from ..ui import ui
 
@@ -578,31 +579,21 @@ class LeaderCollaborator:
                 "- 请完成充分调研后，通过 finish_task(summary) 提交结构化执行方案（任务目标、涉及文件、设计要点、验证步骤）。"
             )
 
-        system_prompt = f"""你是团队的 Leader ({self.leader_role.value})。
-你负责完成用户请求："{user_request}"。
-工作目录: {self.working_dir}
-
-任务领域: {domain}
-{domain_instruction}
-
-任务意图: {intent}
-{intent_instruction}
-
-任务复杂度: {complexity}
-{complexity_instruction}
-
-可用 Workers:
-{workers_profile}
-
-{role_guide}
-
-{get_shell_syntax_rules()}
-
-当前上下文：
-{context}
-
-请一步步思考并行动。
-"""
+        system_prompt = build_leader_system_prompt(
+            leader_role_value=self.leader_role.value,
+            user_request=user_request,
+            working_dir=self.working_dir,
+            domain=domain,
+            domain_instruction=domain_instruction,
+            intent=intent,
+            intent_instruction=intent_instruction,
+            complexity=complexity,
+            complexity_instruction=complexity_instruction,
+            workers_profile=workers_profile,
+            role_guide=role_guide,
+            shell_rules=get_shell_syntax_rules(),
+            context=context,
+        )
 
         messages = [
             Message(role=Role.SYSTEM, content=system_prompt),
@@ -1129,17 +1120,13 @@ class LeaderCollaborator:
         extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
 
         # 静态上下文固定在 SYSTEM 以保护同角色多子任务前缀缓存，动态任务与移交信息统一放在 USER
-        system_prompt = f"""你是 {task.assigned_to.value} 执行角色，负责高质量完成 Leader 委派的具体子任务。
-工作目录: {self.working_dir}
-用户原始请求：{self.user_request}
-
-{get_shell_syntax_rules()}
-
-当前工作区上下文：
-{self.context}
-
-请使用工作区工具完成具体任务，并简要汇报改动、验证结果与遗留问题。
-"""
+        system_prompt = build_worker_system_prompt(
+            role_value=task.assigned_to.value,
+            working_dir=self.working_dir,
+            user_request=self.user_request,
+            shell_rules=get_shell_syntax_rules(),
+            context=self.context,
+        )
         user_prompt = f"""Leader 分配给你一个子任务：
 {task.description}
 

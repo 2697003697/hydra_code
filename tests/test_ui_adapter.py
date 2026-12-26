@@ -177,6 +177,7 @@ class UIAdapterTests(unittest.IsolatedAsyncioTestCase):
             target.write_text("old line\n", encoding="utf-8")
             registry = ToolRegistry(auto_approve=False, interactive=True)
             registry.register(WriteFileTool())
+            registry.mark_file_read("hello.txt", tmp)
             adapter = WebUIAdapter()
 
             async def approve_once():

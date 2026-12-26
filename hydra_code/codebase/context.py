@@ -2,7 +2,9 @@
 为大型代码库提供轻量的工作区文件索引与摘要构建。
 """
 
+import json
 import os
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -95,6 +97,160 @@ PRIORITY_EXTENSIONS = {
     ".py": 1, ".js": 2, ".ts": 2, ".tsx": 2, ".jsx": 2,
     ".json": 3, ".yaml": 3, ".yml": 3, ".md": 4, ".html": 5, ".css": 5,
 }
+
+
+def _read_git_branch_name(root_path: Path) -> str:
+    current = root_path.resolve()
+    for candidate in (current, *current.parents[:6]):
+        dot_git = candidate / ".git"
+        if not dot_git.exists():
+            continue
+        git_dir = dot_git
+        if dot_git.is_file():
+            try:
+                content = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                return ""
+            if not content.lower().startswith("gitdir:"):
+                return ""
+            raw_target = content.split(":", 1)[1].strip()
+            target = Path(raw_target)
+            git_dir = target if target.is_absolute() else (candidate / target)
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return ""
+        try:
+            head = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            return ""
+        if head.startswith("ref: "):
+            return head[5:].strip().removeprefix("refs/heads/")
+        return head[:7] if head else ""
+    return ""
+
+
+def _venv_site_packages_dirs(venv_dir: Path) -> list[Path]:
+    candidates = [venv_dir / "Lib" / "site-packages"]
+    lib_dir = venv_dir / "lib"
+    if lib_dir.is_dir():
+        try:
+            for child in lib_dir.iterdir():
+                sp = child / "site-packages"
+                if sp.is_dir():
+                    candidates.append(sp)
+        except OSError:
+            pass
+    return [p for p in candidates if p.is_dir()]
+
+
+def detect_workspace_toolchain(root_path: Path) -> list[str]:
+    """零子进程读取根目录元数据文件，生成紧凑的开发环境与验证命令提示。"""
+    hints: list[str] = []
+    root = root_path.resolve()
+
+    branch = _read_git_branch_name(root)
+    if branch:
+        hints.append(f"- Git 分支: `{branch}`")
+
+    # Python 虚拟环境与常用工具链
+    venv_dir: Optional[Path] = None
+    py_exe: Optional[str] = None
+    for cand_venv, rel_py in (
+        (".venv", "Scripts/python.exe"),
+        (".venv", "bin/python"),
+        ("venv", "Scripts/python.exe"),
+        ("venv", "bin/python"),
+    ):
+        vp = root / cand_venv
+        exe = vp / rel_py
+        if exe.is_file():
+            venv_dir = vp
+            py_exe = f"{cand_venv}/{rel_py}"
+            break
+
+    pyproject_path = root / "pyproject.toml"
+    has_python = bool(
+        py_exe
+        or pyproject_path.is_file()
+        or (root / "requirements.txt").is_file()
+        or (root / "setup.py").is_file()
+        or (root / "pytest.ini").is_file()
+    )
+    if has_python:
+        installed_tools: set[str] = set()
+        if venv_dir is not None:
+            for sp in _venv_site_packages_dirs(venv_dir):
+                for name in ("pytest", "ruff", "mypy"):
+                    if (sp / name).exists() or (sp / f"{name}.py").is_file():
+                        installed_tools.add(name)
+        py_cmd = py_exe or "python"
+        parts = [f"解释器 `{py_cmd}`" if py_exe else "Python 项目"]
+        has_pytest_cfg = (root / "pytest.ini").is_file()
+        if pyproject_path.is_file():
+            try:
+                data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    tool_tbl = data.get("tool")
+                    if isinstance(tool_tbl, dict) and "pytest" in tool_tbl:
+                        has_pytest_cfg = True
+            except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+                pass
+        if "pytest" in installed_tools:
+            parts.append(f"测试 `{py_cmd} -m pytest`")
+        elif (root / "tests").is_dir():
+            if has_pytest_cfg and venv_dir is None:
+                parts.append("测试 `pytest` 或 `python -m unittest discover -s tests`")
+            else:
+                parts.append(f"测试 `{py_cmd} -m unittest discover -s tests`")
+        elif has_pytest_cfg:
+            parts.append(f"测试 `{py_cmd} -m pytest`")
+        extra = [t for t in ("ruff", "mypy") if t in installed_tools]
+        if extra:
+            parts.append("已安装 " + "/".join(extra))
+        hints.append("- Python: " + "，".join(parts))
+
+    # Node / TypeScript
+    pkg_json = root / "package.json"
+    if pkg_json.is_file():
+        if (root / "pnpm-lock.yaml").is_file():
+            pm = "pnpm"
+        elif (root / "yarn.lock").is_file():
+            pm = "yarn"
+        elif (root / "bun.lockb").is_file() or (root / "bun.lock").is_file():
+            pm = "bun"
+        else:
+            pm = "npm"
+        scripts_hint = ""
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+            scripts = pkg.get("scripts") if isinstance(pkg, dict) else None
+            if isinstance(scripts, dict):
+                picked = [k for k in ("test", "build", "lint", "typecheck", "check") if k in scripts]
+                if picked:
+                    scripts_hint = "，可用脚本: " + ", ".join(f"`{k}`" for k in picked)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            pass
+        hints.append(f"- Node/TS: 包管理器 `{pm}`{scripts_hint}")
+
+    if (root / "go.mod").is_file():
+        hints.append("- Go: 验证 `go test ./...`")
+    if (root / "Cargo.toml").is_file():
+        hints.append("- Rust: 验证 `cargo test` / `cargo check`")
+    if (root / "pom.xml").is_file():
+        hints.append("- Java (Maven): 验证 `mvn test`")
+    elif (root / "build.gradle").is_file() or (root / "build.gradle.kts").is_file():
+        hints.append("- Java/Kotlin (Gradle): 验证 `gradle test`")
+    try:
+        if any(root.glob("*.csproj")) or any(root.glob("*.sln")):
+            hints.append("- .NET: 验证 `dotnet test`")
+    except OSError:
+        pass
+    if (root / "CMakeLists.txt").is_file():
+        hints.append("- CMake: 构建/测试通常使用 `cmake --build` 与 `ctest`")
+    elif (root / "Makefile").is_file() and len(hints) < 7:
+        hints.append("- 存在 `Makefile`")
+
+    return hints[:8]
 
 
 class SmartContext:
@@ -196,9 +352,16 @@ class SmartContext:
             f"# 工作区: {self.root_path.name}",
             f"路径: {self.root_path}",
             f"文件数: {len(self.files)}",
-            "",
-            "## 文件列表",
         ]
+
+        toolchain_hints = detect_workspace_toolchain(self.root_path)
+        if toolchain_hints:
+            lines.append("")
+            lines.append("## 开发环境与工具链")
+            lines.extend(toolchain_hints)
+
+        lines.append("")
+        lines.append("## 文件列表")
 
         for f in self.files[:30]:
             size_str = f"{f.size}B" if f.size < 1024 else f"{f.size // 1024}KB"

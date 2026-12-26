@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import difflib
 import locale
 import os
 import re
@@ -179,7 +180,11 @@ def _resolve_safe_path(file_path: str, working_dir: str, *, allow_extra_read: bo
 
 class ReadFileTool(Tool):
     name = "read_file"
-    description = "Read the contents of a file. Use offset and limit to read in chunks. If file is larger than limit, use offset to continue reading from where you left off."
+    description = (
+        "Read file contents using offset and limit. "
+        "Prefer this over shell commands (cat/Get-Content). "
+        "Always read existing files before calling edit_file or overwriting with write_file."
+    )
 
     def get_definition(self) -> ToolDefinition:
         return ToolDefinition(
@@ -190,7 +195,7 @@ class ReadFileTool(Tool):
                 "properties": {
                     "file_path": {
                         "type": "string",
-                        "description": "The absolute path to the file to read.",
+                        "description": "Path to the file (relative to working directory or absolute).",
                     },
                     "offset": {
                         "type": "integer",
@@ -340,7 +345,11 @@ class ReadFileTool(Tool):
 
 class WriteFileTool(Tool):
     name = "write_file"
-    description = "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. ALWAYS provide both file_path (e.g., '/path/to/file.html') and content."
+    description = (
+        "Create a new file or overwrite an entire existing file. "
+        "Prefer edit_file for localized changes; read existing non-empty files first. "
+        "Always provide both file_path and content (do not use shell redirection)."
+    )
 
     def get_definition(self) -> ToolDefinition:
         return ToolDefinition(
@@ -351,7 +360,7 @@ class WriteFileTool(Tool):
                 "properties": {
                     "file_path": {
                         "type": "string",
-                        "description": "The absolute path to the file to write. MUST be a file path like '/path/to/file.html', NOT a directory.",
+                        "description": "Target file path (relative to working directory or absolute), NOT a directory.",
                     },
                     "content": {
                         "type": "string",
@@ -453,6 +462,87 @@ def _parse_edit_spec(entry: dict[str, Any], *, prefix: str = "") -> tuple[str, s
     return old_content, new_content, replace_all
 
 
+def _find_near_match_hint(content: str, old_content: str, path: Path) -> str:
+    """在 edit_file 匹配失败时快速定位近似行号与片段，给出可直接执行的 read_file 指引。"""
+    lines = content.splitlines()
+    old_lines = old_content.splitlines()
+    if not lines or not old_lines:
+        return f"建议先调用 read_file(file_path=\"{path}\") 确认最新内容。"
+
+    win = len(old_lines)
+    non_empty_old = [ln.strip() for ln in old_lines if ln.strip()]
+    anchor = non_empty_old[0] if non_empty_old else old_lines[0].strip()
+    norm_old_block = "\n".join(ln.strip() for ln in old_lines)
+
+    candidate_starts: list[int] = []
+    if anchor:
+        probe = anchor[:24].lower()
+        for idx, line in enumerate(lines):
+            if probe and probe in line.lower():
+                candidate_starts.append(idx)
+                if len(candidate_starts) >= 40:
+                    break
+    if not candidate_starts:
+        step = max(1, (len(lines) - win + 1) // 60)
+        candidate_starts = list(range(0, max(1, len(lines) - win + 1), step))[:60]
+
+    best_ratio = 0.0
+    best_start = 0
+    best_end = min(len(lines), win)
+    for start in candidate_starts:
+        end = min(len(lines), start + max(1, win))
+        candidate_block = "\n".join(ln.strip() for ln in lines[start:end])
+        ratio = difflib.SequenceMatcher(None, norm_old_block, candidate_block).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_start = start
+            best_end = end
+
+    if best_ratio < 0.45:
+        return (
+            f"未找到近似片段。请先调用 search_code 或 read_file(file_path=\"{path}\") 核对实际内容后重试。"
+        )
+
+    line_start = best_start + 1
+    line_end = max(line_start, best_end)
+    preview_lines = []
+    for idx in range(best_start, min(best_end, best_start + 5)):
+        snippet = lines[idx]
+        if len(snippet) > 120:
+            snippet = snippet[:120] + "..."
+        preview_lines.append(f"  {idx + 1}: {snippet}")
+    offset_hint = max(1, line_start - 5)
+    return (
+        f"最接近的内容位于约第 {line_start}-{line_end} 行（相似度 {best_ratio:.0%}）：\n"
+        + "\n".join(preview_lines)
+        + f"\n请先调用 read_file(file_path=\"{path}\", offset={offset_hint}, limit=60) 核对准确内容后重试。"
+    )
+
+
+def _locate_edit_line_span(
+    content: str,
+    old_content: str,
+    replace_all: bool,
+) -> Optional[tuple[int, int]]:
+    if not old_content:
+        return None
+    if old_content in content:
+        idx = content.find(old_content)
+        start_line = content.count("\n", 0, idx) + 1
+        end_line = start_line + old_content.count("\n")
+        return start_line, end_line
+    lines = content.splitlines()
+    old_lines = old_content.splitlines()
+    norm_lines = [l.strip() for l in lines]
+    norm_old_lines = [l.strip() for l in old_lines]
+    if norm_old_lines:
+        limit = len(norm_lines) - len(norm_old_lines)
+        for i in range(max(0, limit + 1)):
+            if all(norm_lines[i + j] == norm_old_lines[j] for j in range(len(norm_old_lines))):
+                return i + 1, i + len(norm_old_lines)
+    return None
+
+
 def _apply_edit_spec(
     content: str,
     old_content: str,
@@ -500,16 +590,19 @@ def _apply_edit_spec(
             updated[found_idx:found_idx + len(old_lines)] = replacement_lines
         return "\n".join(updated) + ("\n" if content.endswith("\n") else ""), None
 
+    hint = _find_near_match_hint(content, old_content, path)
     return None, (
         f"{tag}Could not find the content to replace in {path}. "
-        "Tried exact match and line-based whitespace-insensitive match."
+        "Tried exact match and line-based whitespace-insensitive match.\n"
+        f"{hint}"
     )
 
 
 class EditFileTool(Tool):
     name = "edit_file"
     description = (
-        "Edit a file by replacing a specific section, or apply multiple atomic edits in one file via `edits`. "
+        "Edit an existing file by exact replacement (read the file first via read_file). "
+        "Batch multiple edits in the same file atomically via `edits`. "
         "All edits are validated in memory before writing."
     )
 
@@ -522,7 +615,7 @@ class EditFileTool(Tool):
                 "properties": {
                     "file_path": {
                         "type": "string",
-                        "description": "The absolute path to the file to edit.",
+                        "description": "Path to the file to edit (relative to working directory or absolute).",
                     },
                     "old_content": {
                         "type": "string",
@@ -626,23 +719,29 @@ class EditFileTool(Tool):
                 )
 
             working_content = content
+            spans: list[str] = []
             for idx, (old_c, new_c, rep_all) in enumerate(edit_ops):
                 label = f"edits[{idx}]" if is_batch else ""
+                span = _locate_edit_line_span(working_content, old_c, rep_all)
                 updated, err = _apply_edit_spec(working_content, old_c, new_c, rep_all, path, label=label)
                 if err is not None or updated is None:
                     return ToolResult(success=False, output="", error=err or "Edit failed.")
+                if span is not None:
+                    s_line, e_line = span
+                    spans.append(f"第 {s_line} 行" if s_line == e_line else f"第 {s_line}-{e_line} 行")
                 working_content = updated
 
             _atomic_write_text(path, working_content, encoding=encoding)
+            span_note = f"（约 {', '.join(spans[:4])}{' 等' if len(spans) > 4 else ''}）" if spans else ""
 
             if is_batch:
                 return ToolResult(
                     success=True,
-                    output=f"Successfully applied {len(edit_ops)} edits to file: {path}",
+                    output=f"Successfully applied {len(edit_ops)} edits to file: {path}{span_note}",
                 )
             return ToolResult(
                 success=True,
-                output=f"Successfully edited file: {path}",
+                output=f"Successfully edited file: {path}{span_note}",
             )
         except PermissionError:
             return ToolResult(
@@ -710,7 +809,10 @@ class ListDirectoryTool(Tool):
 
 class SearchFilesTool(Tool):
     name = "search_files"
-    description = "Search for files matching a glob pattern in a directory."
+    description = (
+        "Search for files matching a glob pattern in a directory (respects .gitignore). "
+        "Prefer this over shell find/dir/ls commands."
+    )
 
     def get_definition(self) -> ToolDefinition:
         return ToolDefinition(

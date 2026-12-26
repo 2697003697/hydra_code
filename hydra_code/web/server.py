@@ -408,6 +408,7 @@ class SettingsUpdateRequest(BaseModel):
     max_turns: Optional[int] = Field(default=None, ge=0)
     request_timeout: Optional[float] = Field(default=None, gt=0.0)
     auto_compact: Optional[bool] = None
+    verify_after_edit: Optional[bool] = None
     default_reasoning_effort: Optional[str] = None
 
 
@@ -562,6 +563,7 @@ class WorkbenchState:
                 "max_turns": self.config.max_turns,
                 "request_timeout": self.config.request_timeout,
                 "auto_compact": self.config.auto_compact,
+                "verify_after_edit": self.config.verify_after_edit,
                 "default_reasoning_effort": self.config.default_reasoning_effort,
             },
         }
@@ -1097,6 +1099,8 @@ def create_app(
             state.config.request_timeout = body.request_timeout
         if "auto_compact" in fields_set and body.auto_compact is not None:
             state.config.auto_compact = bool(body.auto_compact)
+        if "verify_after_edit" in fields_set and body.verify_after_edit is not None:
+            state.config.verify_after_edit = bool(body.verify_after_edit)
         if "default_reasoning_effort" in fields_set:
             try:
                 state.config.default_reasoning_effort = normalize_reasoning_effort(

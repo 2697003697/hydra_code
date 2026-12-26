@@ -68,7 +68,8 @@ class SearchCodebaseTool(Tool):
     name = "search_code"
     description = (
         "Search for text patterns in code files using regex (prefers ripgrep when installed, "
-        "falls back to Python scan). Supports pagination via offset and max_matches."
+        "falls back to Python scan). Prefer this over shell grep/findstr/Select-String. "
+        "Supports pagination via offset and max_matches."
     )
 
     def get_definition(self) -> ToolDefinition:

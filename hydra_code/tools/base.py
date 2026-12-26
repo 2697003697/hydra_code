@@ -457,12 +457,14 @@ class ToolRegistry:
         auto_approve: bool = False,
         auto_approve_readonly: bool = True,
         interactive: bool = True,
+        enforce_read_before_write: bool = True,
     ):
         self._tools: dict[str, Tool] = {}
         self._auto_approve = auto_approve is True
         self._auto_approve_edits = False
         self.auto_approve_readonly = auto_approve_readonly is True
         self.interactive = interactive is True
+        self.enforce_read_before_write = enforce_read_before_write is True
         self._approval_lock = asyncio.Lock()
         self._denied: set[tuple[str, str]] = set()
         self._session_allowed_tools: set[str] = set()
@@ -679,23 +681,40 @@ class ToolRegistry:
                 return False
         return True
 
-    def _check_stale_file(self, call: ToolCall, working_dir: str) -> Optional[str]:
-        """校验目标文件自上次 read_file 后是否已被外部改动。"""
+    def mark_file_read(self, file_path: str, working_dir: str) -> None:
+        """登记通过 @文件 等渠道已注入上下文的文件指纹，视为已读。"""
+        _, resolved = _resolve_target_path({"file_path": file_path}, working_dir)
+        if resolved is None or not resolved.is_file():
+            return
+        fp = _compute_file_fingerprint(resolved)
+        if fp is not None:
+            with self._state_lock:
+                self._read_snapshots[str(resolved)] = fp
+
+    def _check_write_preconditions(self, call: ToolCall, working_dir: str) -> Optional[str]:
+        """校验修改现有非空文件前是否已读取，以及自上次读取后是否被外部改动。"""
         if call.name not in ("edit_file", "write_file"):
             return None
         target_arg, resolved = _resolve_target_path(call.arguments, working_dir)
         if resolved is None or not resolved.exists() or not resolved.is_file():
             return None
+        try:
+            st = resolved.stat()
+        except OSError:
+            return None
+        if st.st_size == 0:
+            return None
         key = str(resolved)
         with self._state_lock:
             saved = self._read_snapshots.get(key)
         if saved is None:
+            if self.enforce_read_before_write:
+                return (
+                    f"请先调用 read_file 读取现有文件 '{target_arg}' 核对当前内容后再执行 {call.name}，"
+                    "避免凭印象盲改。"
+                )
             return None
-        try:
-            st = resolved.stat()
-            if st.st_mtime_ns == saved[0] and st.st_size == saved[1]:
-                return None
-        except OSError:
+        if st.st_mtime_ns == saved[0] and st.st_size == saved[1]:
             return None
         current = _compute_file_fingerprint(resolved)
         if current is None or current[2] != saved[2]:
@@ -706,6 +725,9 @@ class ToolRegistry:
         with self._state_lock:
             self._read_snapshots[key] = current
         return None
+
+    def _check_stale_file(self, call: ToolCall, working_dir: str) -> Optional[str]:
+        return self._check_write_preconditions(call, working_dir)
 
     def _update_snapshot_after_tool(self, call: ToolCall, working_dir: str) -> None:
         _, resolved = _resolve_target_path(call.arguments, working_dir)
@@ -743,16 +765,26 @@ class ToolRegistry:
             return ToolResult(False, "", error)
 
         risk_level, _ = assess_tool_risk(call.name, call.arguments, working_dir)
+        needs_approval = self._needs_approval(call.name, risk_level, call.arguments)
+
+        # 非交互模式下安全授权拒绝仍最优先
+        if needs_approval and not self.interactive:
+            error = (
+                f"非交互模式禁止执行未获授权的工具 '{call.name}'（风险级别：{risk_level}）。"
+                "工具未执行；如需在无人值守模式下允许，请显式传入 -y/--yes。"
+            )
+            ui.print_tool_result(call.name, False, error, role=role)
+            return ToolResult(False, "", error)
+
+        # 在弹出交互确认框前拦住未读盲改与过期快照，避免用户批准后才失败
+        precondition_error = await asyncio.to_thread(self._check_write_preconditions, call, working_dir)
+        if precondition_error:
+            ui.print_tool_result(call.name, False, precondition_error, role=role)
+            await asyncio.sleep(0)
+            return ToolResult(False, "", precondition_error)
 
         # 锁仅保护终端交互确认阶段，已批准的工具可以并发执行
-        if self._needs_approval(call.name, risk_level, call.arguments):
-            if not self.interactive:
-                error = (
-                    f"非交互模式禁止执行未获授权的工具 '{call.name}'（风险级别：{risk_level}）。"
-                    "工具未执行；如需在无人值守模式下允许，请显式传入 -y/--yes。"
-                )
-                ui.print_tool_result(call.name, False, error, role=role)
-                return ToolResult(False, "", error)
+        if needs_approval:
             key = (call.name, json.dumps(call.arguments, sort_keys=True, ensure_ascii=False))
             async with self._approval_lock:
                 # 二次检查：前一个并发请求可能刚被用户选了“a（本会话允许该工具/命令前缀）”
@@ -769,12 +801,6 @@ class ToolRegistry:
                 if key in self._denied:
                     ui.print_tool_result(call.name, False, f"已取消 {role} 的工具调用，未执行。", role=role)
                     return ToolResult(False, "", "Tool execution denied by user. Do not retry this action.")
-
-        stale_error = await asyncio.to_thread(self._check_stale_file, call, working_dir)
-        if stale_error:
-            ui.print_tool_result(call.name, False, stale_error, role=role)
-            await asyncio.sleep(0)
-            return ToolResult(False, "", stale_error)
 
         captured_paths = await asyncio.to_thread(
             self.checkpoints.capture_before, call.name, call.arguments, working_dir

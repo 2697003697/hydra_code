@@ -183,6 +183,7 @@ def show_config(
   温度: [cyan]{config.temperature}[/cyan]
   自动确认: [cyan]{auto_approve}[/cyan]
   单模型模式: [cyan]{config.single_model_mode}[/cyan]
+  改后验证提醒: [cyan]{config.verify_after_edit}[/cyan]
   默认思考强度: [cyan]{get_reasoning_level_label(config.default_reasoning_effort)}[/cyan]
   工作目录: [cyan]{working_dir}[/cyan]
 

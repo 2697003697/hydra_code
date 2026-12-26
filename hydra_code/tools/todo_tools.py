@@ -12,7 +12,10 @@ _VALID_STATUSES = {status.value: status for status in TaskStatus}
 
 class TodoWriteTool(Tool):
     name = "todo_write"
-    description = "Create or replace the current session task checklist to track multi-step work progress."
+    description = (
+        "Create or replace the current session task checklist to track multi-step work progress "
+        "(use for tasks with 3+ steps; keep at most 1 item in_progress, mark completed only after verification)."
+    )
 
     def __init__(self, todo_list: Optional[TodoList] = None):
         self.todo_list = todo_list if todo_list is not None else TodoList(title="任务清单")

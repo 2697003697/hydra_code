@@ -56,6 +56,7 @@ class ToolApprovalTests(IsolatedAsyncioTestCase):
     async def test_enter_executes_n_and_eof_deny(self):
         target = self.root / "existing.txt"
         target.write_text("old", encoding="utf-8")
+        self.registry.mark_file_read(target.name, str(self.root))
         with patch("sys.stdin", StringIO("\nn\n")):
             with ui.live_monitor(ui.create_parallel_monitor(), refresh_per_second=4):
                 allowed = await self.registry.execute(write("ok.txt"), str(self.root), "fast")

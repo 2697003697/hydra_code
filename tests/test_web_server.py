@@ -348,7 +348,7 @@ class WebServerTests(unittest.TestCase):
                 ) as ws:
                     welcome = ws.receive_json()
                     self.assertEqual(welcome["type"], "connected")
-                    ws.send_json({"type": "user_message", "content": "把 note.txt 改成 after"})
+                    ws.send_json({"type": "user_message", "content": "把 @note.txt 改成 after"})
                     while True:
                         ev = ws.receive_json()
                         seen_types.append(ev["type"])
@@ -474,7 +474,7 @@ class WebServerTests(unittest.TestCase):
                     },
                 ) as ws:
                     ws.receive_json()
-                    ws.send_json({"type": "user_message", "content": "更新 live.txt"})
+                    ws.send_json({"type": "user_message", "content": "更新 @live.txt"})
                     while True:
                         ev = ws.receive_json()
                         if ev["type"] == "turn_start":
