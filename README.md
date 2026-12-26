@@ -81,7 +81,7 @@ roles:
     model_name: "gpt-4"
 ```
 
-`single_model_mode: true` 时按 `default_work_mode` 选择单模型角色；设为 `false` 时启动自动路由。更改配置后可先运行 `hydra --roles` 核对角色映射。
+`single_model_mode: true` 时按 `default_work_mode` 选择单模型角色；设为 `false` 时启动自动路由。`provider` 仅用于协议适配（支持 `openai` / `openai-compatible` / `deepseek` / `azure`，其他兼容 OpenAI 接口的服务商统一填 `openai` 并设置 `base_url`）。配置同时支持可选的 `context_window`（窗口 Token 数，未填按模型名推断）、`request_timeout`（请求超时秒数，角色 → 模型 → 全局 → 120s）、`auto_compact`（默认 `true`）及 Azure 专用的 `api_version`。更改配置后可先运行 `hydra --roles` 核对角色映射。
 
 ## 使用方法
 
@@ -104,6 +104,9 @@ hydra --max-turns 30 "修复失败的测试"
 # 非交互结构化 JSON 评测输出（含响应、分角色 Token、费用与文件变更）
 hydra --output-format json "解释 @README.md"
 
+# 禁用终端 ANSI 颜色输出（也支持 NO_COLOR 环境变量）
+hydra --no-color "解释项目结构"
+
 # 非交互管道模式（出错时返回退出码 1）
 git diff | hydra "审查这些改动"
 ```
@@ -114,8 +117,8 @@ git diff | hydra "审查这些改动"
 
 默认 `auto_approve: false`，单模型、Auto、Leader、Worker 和并行模式统一经过三级风险门禁：
 
-- **本地只读工具默认免确认**：`read_file`（`.env`、私钥等敏感文件除外）、`list_directory`、`search_files`、`search_code`、`get_file_info` 可直接执行，减少高频打断。
-- **常规操作 `[Y/a/n]`**：写入/编辑/移动/复制/创建目录、`read_file` 读取敏感文件、`fetch_url` 及常规终端命令弹出黄色确认框与 Diff 预览。回车或 `y` 允许本次，`a` 在本会话内免确认该工具（包装器命令与带 `-C` 等全局选项的 `git` 仅按精确命令放行），`n` 拒绝。
+- **本地只读工具默认免确认**：`read_file`（`.env`、私钥等敏感文件除外）、`list_directory`、`search_files`、`search_code`、`get_file_info`、`todo_write`、`check_command` 可直接执行，减少高频打断。连续的本地免确认只读工具会自动并发执行（`todo_write` 除外）以降低多文件探索延迟。
+- **常规操作 `[Y/a/n]`**：写入/编辑/移动/复制/创建目录、`read_file` 读取敏感文件、`fetch_url`、`run_command(background=true)`、`stop_command` 及常规终端命令弹出黄色确认框与 Diff 预览。回车或 `y` 允许本次，`a` 在本会话内免确认该工具（包装器命令与带 `-C` 等全局选项的 `git` 仅按精确命令放行），`n` 拒绝。
 - **高危操作 `[y/N]`**：`delete_file` 以及匹配高危规则的命令（如 `rm -rf`、`rmdir /s`、`git reset --hard`、`git push --force`、管道执行远程脚本等）弹出红色 `⚠ 高危预警` 面板，回车默认拒绝，且不会因之前对常规工具选择 `a` 而跳过确认。
 - 并行任务依次询问，已批准的工具仍可并行执行。Leader 内部的任务分派和审核无需确认，但不能替 Worker 批准工具调用。
 - 非交互模式（含 `--output-format json`）下默认仅放行本地只读工具，未获授权的常规/高危工具直接拒绝而不等待键盘输入；如需在无人值守场景下放行，请显式传入 `-y/--yes` 或配置 `auto_approve: true`。
@@ -189,7 +192,7 @@ Leader 会根据用户意图调整行为：
 | 命令 | 描述 |
 |------|------|
 | `/help` | 显示帮助信息 |
-| `/new` | 重启程序 |
+| `/new` | 原地开启新会话（重载磁盘配置并保留当前工作目录、轮数与自动确认覆盖参数） |
 | `/roles` | 显示角色梯队配置 |
 | `/config` | 显示当前配置 |
 | `/model list` | 列出模型库 |
@@ -217,6 +220,10 @@ Leader 会根据用户意图调整行为：
 - Leader 通过结构化 `delegate_task` 分派子任务、通过 `review_task` 审查并驱动返工/升级、通过 `take_over` 按需解锁写与命令工具，并通过 `finish_task` 提交最终总结。
 - 命令与文件安全精修：无 shell 元字符的纯只读查询命令（如 `git status`/`git diff`/`python --version`）默认免确认；常规命令选 `a` 仅在本会话放行该命令前缀（如 `pytest *`）；`edit_file`/覆盖写入附带 `read_file` 后指纹乐观锁防盲写。
 - 轻量 AST 符号级 Repo Map：`/context` 与各模式轻量上下文会自动附带 Python AST / 多语言正则顶层符号索引，降低前期探索轮数。
+- 模型感知上下文预算与自动压缩：单模型上下文改按当前模型窗口（配置 `context_window` 或按模型名推断）扣除预留输出与系统提示后的 Token 预算裁剪；交互会话达预算 80% 时默认自动调用 `compact_conversation()`（设 `auto_compact: false` 可关闭，非交互单次模式不额外触发压缩调用）。
+- 超长工具输出落盘与分页回读：超过 8000 字符的工具输出自动落盘至会话临时目录（仅向 `read_file` 开放只读白名单，写/改/删仍严守工作区边界），消息内展示头尾预览与 `read_file` 分页路径，会话重置或退出时自动销毁清理。
+- 搜索、编码、批量编辑与后台长任务：`search_code` 优先调用 `rg`（无 `rg` 或中文零命中时回退 Python 扫描，支持 `offset`/`max_matches` 分页）；`read_file`/`edit_file`/`search_code` 自动探测 BOM / UTF-8 / GB18030 / 系统编码并按原编码写回；`edit_file` 支持 `edits` 数组同文件原子批量编辑；`run_command` 支持 `background=true` 配合 `check_command`/`stop_command` 执行长耗时测试或构建（退出自动清理残留进程）；模型可通过 `todo_write` 维护多步骤任务清单。
+- API 重试与超时控制：支持可配置 `request_timeout`（连接/读超时分离）以及带 jitter、优先遵循 `Retry-After` 并受总时长上限（30s）约束的指数退避重试。
 - 模型单价与费用核算：在 `models`（或内联角色）中按需配置 `input_price_per_1m`、`output_price_per_1m`、`cached_price_per_1m`、`currency` 后，`/stats` 与 `--output-format json` 会自动核算估算费用。
 - 并行模式按模块与 `target_files` 分批执行，自动拆开目标文件重叠的并发模块并按模块唯一 ID 原子加锁，并同样遵守 `--max-turns` / `max_turns` 上限；内置结构化协作工具 `share_discovery`（增量同步发现至下游、修复与整合阶段）与 `request_help`（预读文件 + 只读工具协助），并接入 `LoopDetector` 与并发写范围保护。
 - 非交互错误传播与退出码一致性：纯文本与 `--output-format json` 在单模型、Auto、Leader、Parallel 四种模式下共用同一失败判定；无可用模型、API 异常、环路停滞、达到轮数/步数上限、零动作空响应，或 Parallel 存在失败且未修复/未在整合阶段写盘补救的模块时，均返回退出码 `1` 并在 JSON 中标记 `"ok": false` 与保留原始 `error`。这里的 `ok: true` 表示本轮模型/协作流程成功收敛完成（允许执行期间个别工具失败后由模型自行纠错），工具执行后的静默完成以及失败模块经修复或整合补救后成功收尾均返回退出码 `0` / `"ok": true`。

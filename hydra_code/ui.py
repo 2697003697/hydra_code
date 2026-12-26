@@ -7,6 +7,7 @@ Hydra Code 终端 UI 组件。
 import asyncio
 import ctypes
 import difflib
+import os
 import sys
 import time
 import unicodedata
@@ -56,8 +57,22 @@ def _enable_windows_vt_mode() -> None:
         pass
 
 
-_enable_windows_vt_mode()
-console = Console()
+def is_no_color_env() -> bool:
+    """判断环境变量是否要求禁用终端颜色（遵循 NO_COLOR 规范）。"""
+    return bool(os.environ.get("NO_COLOR", ""))
+
+
+if not is_no_color_env():
+    _enable_windows_vt_mode()
+console = Console(no_color=is_no_color_env())
+
+
+def configure_console(*, no_color: bool = False) -> None:
+    """按 CLI 参数或 NO_COLOR 环境变量统一配置终端着色开关。"""
+    disabled = bool(no_color) or is_no_color_env()
+    console.no_color = disabled
+    if disabled:
+        console._color_system = None
 
 
 _AMBIGUOUS_CHAR_MAP: dict[str, str] = {
@@ -908,10 +923,26 @@ class HydraUI:
                         if len(raw_lines) > 10:
                             preview_lines.append((f"... 其余 {len(raw_lines) - 10} 行已省略", "dim"))
             elif name == "edit_file":
-                old_text = args.get("old_content") if "old_content" in args else args.get("old_str")
-                new_text = args.get("new_content") if "new_content" in args else args.get("new_str")
-                if isinstance(old_text, str) and isinstance(new_text, str):
-                    preview_lines = _build_diff_preview(old_text, new_text, max_lines=24)
+                edits = args.get("edits")
+                if isinstance(edits, list) and edits:
+                    lines.append(f"批量编辑段数：{len(edits)}")
+                    for idx, item in enumerate(edits, 1):
+                        if not isinstance(item, dict):
+                            continue
+                        old_text = item.get("old_content") if "old_content" in item else item.get("old_str")
+                        new_text = item.get("new_content") if "new_content" in item else item.get("new_str")
+                        if isinstance(old_text, str) and isinstance(new_text, str):
+                            if len(preview_lines) >= 24:
+                                preview_lines.append(("... 其余编辑预览已省略", "dim"))
+                                break
+                            preview_lines.append((f"--- 第 {idx} 处 ---", "cyan"))
+                            seg = _build_diff_preview(old_text, new_text, max_lines=max(2, 24 - len(preview_lines)))
+                            preview_lines.extend(seg)
+                else:
+                    old_text = args.get("old_content") if "old_content" in args else args.get("old_str")
+                    new_text = args.get("new_content") if "new_content" in args else args.get("new_str")
+                    if isinstance(old_text, str) and isinstance(new_text, str):
+                        preview_lines = _build_diff_preview(old_text, new_text, max_lines=24)
 
         details = Text()
         if risk_level == "high":

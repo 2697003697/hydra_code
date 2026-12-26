@@ -14,7 +14,7 @@ from .orchestration.roles import ModelRole
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/help", "显示帮助信息"),
-    ("/new", "重启程序"),
+    ("/new", "原地开启新会话"),
     ("/roles", "显示模型角色配置"),
     ("/config", "显示当前配置"),
     ("/clear", "清空对话历史"),
@@ -46,6 +46,7 @@ try:
     from prompt_toolkit.formatted_text import FormattedText
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.output import ColorDepth
 
     _PROMPT_TOOLKIT_AVAILABLE = True
 except ImportError:
@@ -55,10 +56,17 @@ except ImportError:
     FormattedText = None  # type: ignore[assignment]
     FileHistory = None  # type: ignore[assignment]
     KeyBindings = None  # type: ignore[assignment]
+    ColorDepth = None  # type: ignore[assignment]
     _PROMPT_TOOLKIT_AVAILABLE = False
 
 
-def build_prompt_message(mode_label: str, auto_approve: bool = False, plan_mode: bool = False):
+def build_prompt_message(
+    mode_label: str,
+    auto_approve: bool = False,
+    plan_mode: bool = False,
+    *,
+    no_color: bool = False,
+):
     """构建带当前模式、规划态与自动确认状态的输入提示符。"""
     parts = [mode_label]
     if plan_mode:
@@ -66,14 +74,14 @@ def build_prompt_message(mode_label: str, auto_approve: bool = False, plan_mode:
     if auto_approve:
         parts.append("自动确认")
     tag = f"[{' | '.join(parts)}]"
-    if FormattedText is not None:
-        return FormattedText([
-            ("ansicyan", tag),
-            ("", " "),
-            ("ansigreen bold", ">"),
-            ("", " "),
-        ])
-    return f"{tag} > "
+    if no_color or bool(os.environ.get("NO_COLOR", "")) or FormattedText is None:
+        return f"{tag} > "
+    return FormattedText([
+        ("ansicyan", tag),
+        ("", " "),
+        ("ansigreen bold", ">"),
+        ("", " "),
+    ])
 
 
 def is_prompt_toolkit_available() -> bool:
@@ -186,7 +194,12 @@ class HydraCompleter(Completer):  # type: ignore[misc]
             yield Completion(text, start_position=start_pos, display_meta=meta)
 
 
-def create_prompt_session(working_dir: Path, config: Config) -> Optional[object]:
+def create_prompt_session(
+    working_dir: Path,
+    config: Config,
+    *,
+    no_color: bool = False,
+) -> Optional[object]:
     """创建配置好的 PromptSession；若 prompt_toolkit 不可用则返回 None。"""
     if not _PROMPT_TOOLKIT_AVAILABLE:
         return None
@@ -206,11 +219,14 @@ def create_prompt_session(working_dir: Path, config: Config) -> Optional[object]
     def _handle_alt_enter(event) -> None:
         event.current_buffer.insert_text("\n")
 
-    return PromptSession(
-        history=FileHistory(str(history_path)),
-        completer=HydraCompleter(working_dir, config),
-        complete_while_typing=False,
-        multiline=True,
-        key_bindings=kb,
-        prompt_continuation="... ",
-    )
+    kwargs: dict = {
+        "history": FileHistory(str(history_path)),
+        "completer": HydraCompleter(working_dir, config),
+        "complete_while_typing": False,
+        "multiline": True,
+        "key_bindings": kb,
+        "prompt_continuation": "... ",
+    }
+    if (no_color or bool(os.environ.get("NO_COLOR", ""))) and ColorDepth is not None:
+        kwargs["color_depth"] = ColorDepth.MONOCHROME
+    return PromptSession(**kwargs)

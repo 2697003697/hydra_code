@@ -8,6 +8,9 @@ import locale
 import os
 import signal
 import sys
+import time
+import uuid
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ..clients.base import ToolDefinition
@@ -227,9 +230,197 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
             pass
 
 
+MAX_BACKGROUND_JOBS = 10
+MAX_BACKGROUND_BUFFER_CHARS = 200_000
+
+
+@dataclass
+class BackgroundJob:
+    job_id: str
+    command: str
+    working_dir: str
+    process: asyncio.subprocess.Process
+    job_obj: Optional[_WindowsJobObject]
+    started_at: float = field(default_factory=time.monotonic)
+    finished_at: Optional[float] = None
+    exit_code: Optional[int] = None
+    buffer: str = ""
+    total_chars: int = 0
+    stopped: bool = False
+    reader_task: Optional[asyncio.Task] = None
+    done_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def is_running(self) -> bool:
+        return not self.done_event.is_set()
+
+
+class BackgroundJobManager:
+    """管理当前会话的后台长耗时命令进程，支持轮询日志、停止与退出清理。"""
+
+    def __init__(self, max_jobs: int = MAX_BACKGROUND_JOBS):
+        self.max_jobs = max(1, max_jobs)
+        self._jobs: dict[str, BackgroundJob] = {}
+
+    async def start(self, command: str, working_dir: str) -> BackgroundJob:
+        if len(self._jobs) >= self.max_jobs:
+            exited = [jid for jid, job in self._jobs.items() if not job.is_running]
+            for jid in exited:
+                self._jobs.pop(jid, None)
+                if len(self._jobs) < self.max_jobs:
+                    break
+        if len(self._jobs) >= self.max_jobs:
+            raise RuntimeError("后台任务数已达上限，请先使用 stop_command 停止不再需要的任务。")
+
+        kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.STDOUT,
+            "cwd": working_dir,
+        }
+        if sys.platform != "win32":
+            kwargs["start_new_session"] = True
+
+        process = await asyncio.create_subprocess_shell(command, **kwargs)
+        job_obj = _WindowsJobObject() if sys.platform == "win32" else None
+        if job_obj is not None:
+            job_obj.assign(process.pid)
+
+        job_id = f"job_{uuid.uuid4().hex[:8]}"
+        job = BackgroundJob(
+            job_id=job_id,
+            command=command,
+            working_dir=working_dir,
+            process=process,
+            job_obj=job_obj,
+        )
+        job.reader_task = asyncio.create_task(self._drain_job(job))
+        self._jobs[job_id] = job
+        return job
+
+    async def _drain_job(self, job: BackgroundJob) -> None:
+        try:
+            stream = job.process.stdout
+            if stream is not None:
+                while True:
+                    chunk = await stream.read(4096)
+                    if not chunk:
+                        break
+                    text = _decode_output(chunk)
+                    job.total_chars += len(text)
+                    combined = job.buffer + text
+                    if len(combined) > MAX_BACKGROUND_BUFFER_CHARS:
+                        combined = combined[-MAX_BACKGROUND_BUFFER_CHARS:]
+                    job.buffer = combined
+            await job.process.wait()
+            job.exit_code = job.process.returncode
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_line = f"\n[后台读取异常] {exc}\n"
+            job.total_chars += len(err_line)
+            job.buffer = (job.buffer + err_line)[-MAX_BACKGROUND_BUFFER_CHARS:]
+        finally:
+            job.finished_at = time.monotonic()
+            if job.exit_code is None:
+                job.exit_code = job.process.returncode
+            if job.job_obj is not None:
+                job.job_obj.close()
+                job.job_obj = None
+            job.done_event.set()
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        items: list[dict[str, Any]] = []
+        for job in self._jobs.values():
+            end = job.finished_at if job.finished_at is not None else now
+            items.append({
+                "job_id": job.job_id,
+                "command": job.command[:120],
+                "status": "running" if job.is_running else ("stopped" if job.stopped else "exited"),
+                "exit_code": job.exit_code,
+                "elapsed_seconds": round(max(0.0, end - job.started_at), 2),
+                "total_chars": job.total_chars,
+            })
+        return items
+
+    async def wait_or_status(
+        self,
+        job_id: str,
+        *,
+        wait_seconds: int = 0,
+        tail_lines: int = 80,
+        since: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return None
+        clamped_wait = max(0, min(30, int(wait_seconds or 0)))
+        if clamped_wait > 0 and job.is_running:
+            try:
+                await asyncio.wait_for(job.done_event.wait(), timeout=clamped_wait)
+            except asyncio.TimeoutError:
+                pass
+
+        now = time.monotonic()
+        end = job.finished_at if job.finished_at is not None else now
+        if since is not None and since >= 0:
+            buf_start = max(0, job.total_chars - len(job.buffer))
+            rel = max(0, since - buf_start)
+            snippet = job.buffer[rel:]
+        else:
+            lines = job.buffer.splitlines()
+            limit = max(1, min(500, int(tail_lines or 80)))
+            snippet = "\n".join(lines[-limit:]) if lines else ""
+        return {
+            "job_id": job.job_id,
+            "command": job.command,
+            "status": "running" if job.is_running else ("stopped" if job.stopped else "exited"),
+            "exit_code": job.exit_code,
+            "elapsed_seconds": round(max(0.0, end - job.started_at), 2),
+            "cursor": job.total_chars,
+            "output": snippet,
+        }
+
+    async def stop(self, job_id: str) -> tuple[bool, str]:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return False, f"未找到后台任务：{job_id}"
+        job.stopped = True
+        if job.is_running:
+            if job.job_obj is not None:
+                job.job_obj.terminate()
+            await _kill_process_tree(job.process)
+            if job.reader_task is not None and not job.reader_task.done():
+                job.reader_task.cancel()
+                try:
+                    await job.reader_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if job.job_obj is not None:
+                job.job_obj.close()
+                job.job_obj = None
+            job.finished_at = job.finished_at or time.monotonic()
+            job.exit_code = job.process.returncode
+            job.done_event.set()
+            return True, f"已停止后台任务 {job_id}（{job.command[:80]}）。"
+        return True, f"后台任务 {job_id} 已结束（退出码：{job.exit_code}）。"
+
+    async def cleanup_all(self) -> None:
+        running_ids = [jid for jid, job in self._jobs.items() if job.is_running]
+        for jid in running_ids:
+            await self.stop(jid)
+
+
 class RunCommandTool(Tool):
     name = "run_command"
-    description = "Execute a shell command and return the output. Use this to run terminal commands."
+    description = (
+        "Execute a shell command and return the output. "
+        "Set background=true for long-running builds/tests/servers and inspect via check_command/stop_command."
+    )
+
+    def __init__(self, job_manager: Optional[BackgroundJobManager] = None):
+        self.job_manager = job_manager if job_manager is not None else BackgroundJobManager()
 
     def get_definition(self) -> ToolDefinition:
         return ToolDefinition(
@@ -244,7 +435,11 @@ class RunCommandTool(Tool):
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": "Timeout in seconds (default 120, max 600).",
+                        "description": "Timeout in seconds for synchronous execution (default 120, max 600).",
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "If true, start command in background and return a job_id immediately.",
                     },
                 },
                 "required": ["command"],
@@ -313,9 +508,122 @@ class RunCommandTool(Tool):
         if not command:
             return ToolResult(success=False, output="", error="No command provided")
 
+        if arguments.get("background") is True:
+            try:
+                job = await self.job_manager.start(command, working_dir)
+            except Exception as exc:
+                return ToolResult(success=False, output="", error=str(exc))
+            return ToolResult(
+                success=True,
+                output=(
+                    f"后台任务已启动：{job.job_id}\n"
+                    f"命令：{command}\n"
+                    f'请使用 check_command(job_id="{job.job_id}", wait_seconds=5) 查看状态与输出，'
+                    f'或使用 stop_command(job_id="{job.job_id}") 终止。'
+                ),
+                metadata={"job_id": job.job_id},
+            )
+
         exit_code, output = await self._run_single_command(command, working_dir, timeout)
 
-        output = _truncate_head_tail(f"[Exit code: {exit_code}]\n{output}")
-
+        # 完整有界输出交由 ToolRegistry/ToolResult.to_message 统一预览与落盘，避免二次截断丢失中间日志
+        formatted = f"[Exit code: {exit_code}]\n{output}".strip()
         success = exit_code == 0
-        return ToolResult(success=success, output=output.strip())
+        return ToolResult(success=success, output=formatted)
+
+
+class CheckCommandTool(Tool):
+    name = "check_command"
+    description = "Inspect status and recent or incremental output of background commands started via run_command(background=true)."
+
+    def __init__(self, job_manager: Optional[BackgroundJobManager] = None):
+        self.job_manager = job_manager if job_manager is not None else BackgroundJobManager()
+
+    def get_definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name=self.name,
+            description=self.description,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Optional background job ID. Omit to list all background jobs.",
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "description": "Optional seconds to wait for completion before returning (max 30).",
+                    },
+                    "tail_lines": {
+                        "type": "integer",
+                        "description": "Number of recent lines to return when `since` is omitted (default 80).",
+                    },
+                    "since": {
+                        "type": "integer",
+                        "description": "Optional character cursor returned by a previous call for incremental output.",
+                    },
+                },
+            },
+        )
+
+    async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        job_id = str(arguments.get("job_id") or "").strip()
+        if not job_id:
+            jobs = self.job_manager.list_jobs()
+            if not jobs:
+                return ToolResult(True, "当前没有后台任务。")
+            lines = ["后台任务列表："]
+            for j in jobs:
+                lines.append(
+                    f"- {j['job_id']} | {j['status']} | 耗时 {j['elapsed_seconds']}s "
+                    f"| 退出码: {j['exit_code']} | {j['command']}"
+                )
+            return ToolResult(True, "\n".join(lines))
+
+        wait_seconds = arguments.get("wait_seconds") or 0
+        tail_lines = arguments.get("tail_lines") or 80
+        raw_since = arguments.get("since")
+        since = int(raw_since) if isinstance(raw_since, int) and not isinstance(raw_since, bool) else None
+        status = await self.job_manager.wait_or_status(
+            job_id, wait_seconds=wait_seconds, tail_lines=tail_lines, since=since
+        )
+        if status is None:
+            return ToolResult(False, "", f"未找到后台任务：{job_id}")
+        header = (
+            f"任务: {status['job_id']} | 状态: {status['status']} "
+            f"| 退出码: {status['exit_code']} | 耗时: {status['elapsed_seconds']}s "
+            f"| cursor: {status['cursor']}"
+        )
+        body = status["output"] or "（暂无新输出）"
+        return ToolResult(True, f"{header}\n{body}")
+
+
+class StopCommandTool(Tool):
+    name = "stop_command"
+    description = "Stop a running background command started via run_command(background=true)."
+
+    def __init__(self, job_manager: Optional[BackgroundJobManager] = None):
+        self.job_manager = job_manager if job_manager is not None else BackgroundJobManager()
+
+    def get_definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name=self.name,
+            description=self.description,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Background job ID to stop.",
+                    },
+                },
+                "required": ["job_id"],
+            },
+        )
+
+    async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+        job_id = str(arguments.get("job_id") or "").strip()
+        if not job_id:
+            return ToolResult(False, "", "job_id is required.")
+        ok, msg = await self.job_manager.stop(job_id)
+        return ToolResult(ok, msg if ok else "", "" if ok else msg)

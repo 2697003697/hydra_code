@@ -5,7 +5,10 @@ import hashlib
 import json
 import re
 import shlex
+import shutil
 import sys
+import tempfile
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +25,13 @@ READ_ONLY_TOOLS = frozenset({
     "search_files",
     "search_code",
     "get_file_info",
+    "todo_write",
+    "check_command",
 })
+
+MAX_TOOL_OUTPUT_CHARS = 8000
+TOOL_PREVIEW_HEAD_CHARS = 3200
+TOOL_PREVIEW_TAIL_CHARS = 3600
 
 _HIGH_RISK_COMMAND_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|[;&|]\s*)rm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*[rR]|-[a-zA-Z]*[rR]|--recursive)\b"), "递归或强制删除文件/目录"),
@@ -385,6 +394,8 @@ def assess_tool_risk(name: str, args: dict[str, Any], working_dir: str) -> tuple
                     if regex.search(inner_cmd):
                         return "high", reason
                 return "standard", ""
+        if args.get("background") is True:
+            return "standard", ""
         if is_readonly_command(cmd):
             return "readonly", ""
 
@@ -400,8 +411,21 @@ class ToolResult:
 
     def to_message(self, call_id: str) -> Message:
         content = self.output if self.success else f"Error: {self.error or self.output}"
-        if len(content) > 8000:
-            content = content[:8000] + "\n... [内容已截断]"
+        if len(content) > MAX_TOOL_OUTPUT_CHARS:
+            total_chars = len(content)
+            total_lines = content.count("\n") + 1
+            spill_path = self.metadata.get("spill_path") if isinstance(self.metadata, dict) else None
+            if spill_path:
+                marker = (
+                    f"\n\n... [输出共 {total_chars} 字符 / {total_lines} 行，中间已省略；"
+                    f'完整内容已保存至: {spill_path}，可使用 read_file(file_path="{spill_path}", '
+                    f"offset=1, limit=200) 分页查看] ...\n\n"
+                )
+            else:
+                marker = (
+                    f"\n\n... [内容已截断，原始长度 {total_chars} 字符 / {total_lines} 行] ...\n\n"
+                )
+            content = content[:TOOL_PREVIEW_HEAD_CHARS] + marker + content[-TOOL_PREVIEW_TAIL_CHARS:]
         return Message(role=Role.TOOL, content=content, tool_call_id=call_id)
 
 
@@ -435,7 +459,56 @@ class ToolRegistry:
         self._session_allowed_tools: set[str] = set()
         self.plan_mode: bool = False
         self._read_snapshots: dict[str, tuple[int, int, str]] = {}
+        self._spill_dir: Optional[Path] = None
         self.checkpoints = CheckpointManager()
+
+    def _spill_large_output(self, call_id: str, result: ToolResult) -> None:
+        """超长工具输出落盘到会话临时目录，供模型通过 read_file 分页回读。"""
+        content = result.output if result.success else f"Error: {result.error or result.output}"
+        if len(content) <= MAX_TOOL_OUTPUT_CHARS:
+            return
+        if not isinstance(result.metadata, dict):
+            result.metadata = {}
+        if result.metadata.get("spill_path"):
+            return
+        try:
+            if self._spill_dir is None or not self._spill_dir.exists():
+                from .file_tools import register_extra_read_dir
+
+                self._spill_dir = Path(tempfile.mkdtemp(prefix="hydra-tool-out-")).resolve()
+                register_extra_read_dir(self._spill_dir)
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", call_id or "out")[:48] or "out"
+            file_path = self._spill_dir / f"{safe_id}-{uuid.uuid4().hex[:6]}.txt"
+            file_path.write_text(content, encoding="utf-8")
+            result.metadata["spill_path"] = str(file_path)
+        except OSError:
+            pass
+
+    def cleanup_spill_dir(self) -> None:
+        """删除当前会话的落盘临时目录并撤销只读白名单授权。"""
+        if self._spill_dir is None:
+            return
+        spill_dir = self._spill_dir
+        self._spill_dir = None
+        from .file_tools import unregister_extra_read_dir
+
+        unregister_extra_read_dir(spill_dir)
+        shutil.rmtree(spill_dir, ignore_errors=True)
+
+    async def aclose(self) -> None:
+        """释放工具落盘目录与已登记的后台命令进程。"""
+        self.cleanup_spill_dir()
+        seen_managers: set[int] = set()
+        for tool in self._tools.values():
+            mgr = getattr(tool, "job_manager", None)
+            if mgr is None or id(mgr) in seen_managers:
+                continue
+            seen_managers.add(id(mgr))
+            cleanup = getattr(mgr, "cleanup_all", None)
+            if callable(cleanup):
+                res = cleanup()
+                if asyncio.iscoroutine(res):
+                    await res
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -458,6 +531,65 @@ class ToolRegistry:
     def begin_turn(self, label: str = "") -> None:
         self._denied.clear()
         self.checkpoints.begin_turn(label)
+
+    def reset_todo(self) -> None:
+        tool = self._tools.get("todo_write")
+        todo_list = getattr(tool, "todo_list", None)
+        if todo_list is not None and hasattr(todo_list, "clear"):
+            todo_list.clear()
+
+    def _can_run_concurrently(self, call: ToolCall, working_dir: str) -> bool:
+        if call.parse_error or not isinstance(call.arguments, dict):
+            return False
+        if call.name == "todo_write":
+            return False
+        if self.get(call.name) is None:
+            return False
+        risk_level, _ = assess_tool_risk(call.name, call.arguments, working_dir)
+        return risk_level == "readonly" and not self._needs_approval(call.name, risk_level, call.arguments)
+
+    async def execute_batch(
+        self,
+        calls: list[ToolCall],
+        working_dir: str,
+        role: str,
+        *,
+        max_concurrency: int = 6,
+    ) -> list[ToolResult]:
+        """对连续的本地免确认只读工具并发执行，非只读与需确认调用保持顺序屏障。"""
+        if not calls:
+            return []
+        results: list[Optional[ToolResult]] = [None] * len(calls)
+        semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+        async def _run_limited(call: ToolCall) -> ToolResult:
+            async with semaphore:
+                return await self.execute(call, working_dir, role=role)
+
+        idx = 0
+        total = len(calls)
+        while idx < total:
+            if not self._can_run_concurrently(calls[idx], working_dir):
+                results[idx] = await self.execute(calls[idx], working_dir, role=role)
+                idx += 1
+                continue
+            end = idx + 1
+            while end < total and self._can_run_concurrently(calls[end], working_dir):
+                end += 1
+            if end - idx == 1:
+                results[idx] = await self.execute(calls[idx], working_dir, role=role)
+            else:
+                batch_results = await asyncio.gather(
+                    *(_run_limited(calls[pos]) for pos in range(idx, end))
+                )
+                for offset, res in enumerate(batch_results):
+                    results[idx + offset] = res
+            idx = end
+
+        return [
+            r if r is not None else ToolResult(False, "", "Tool execution did not produce a result.")
+            for r in results
+        ]
 
     def _needs_approval(
         self,
@@ -578,5 +710,6 @@ class ToolRegistry:
             if captured_paths:
                 self.checkpoints.mark_mutated(captured_paths)
             self._update_snapshot_after_tool(call, working_dir)
+        self._spill_large_output(call.id, result)
         ui.print_tool_result(call.name, result.success, result.error or result.output, role=role)
         return result

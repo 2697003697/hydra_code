@@ -18,9 +18,10 @@ from .file_tools import (
     ReadFileTool, WriteFileTool, EditFileTool, ListDirectoryTool, SearchFilesTool,
     DeleteFileTool, CreateDirectoryTool, MoveFileTool, CopyFileTool, GetFileInfoTool,
 )
-from .command_tools import RunCommandTool
+from .command_tools import BackgroundJobManager, CheckCommandTool, RunCommandTool, StopCommandTool
 from .codebase_tools import SearchCodebaseTool
 from .network_tools import FetchUrlTool
+from .todo_tools import TodoWriteTool
 
 __all__ = [
     "READ_ONLY_TOOLS",
@@ -42,14 +43,19 @@ __all__ = [
     "MoveFileTool",
     "CopyFileTool",
     "GetFileInfoTool",
+    "BackgroundJobManager",
     "RunCommandTool",
+    "CheckCommandTool",
+    "StopCommandTool",
     "SearchCodebaseTool",
     "FetchUrlTool",
+    "TodoWriteTool",
     "get_default_tools",
 ]
 
 
 def get_default_tools() -> list[Tool]:
+    job_manager = BackgroundJobManager()
     return [
         ReadFileTool(),
         WriteFileTool(),
@@ -61,7 +67,10 @@ def get_default_tools() -> list[Tool]:
         MoveFileTool(),
         CopyFileTool(),
         GetFileInfoTool(),
-        RunCommandTool(),
+        RunCommandTool(job_manager),
+        CheckCommandTool(job_manager),
+        StopCommandTool(job_manager),
         SearchCodebaseTool(),
         FetchUrlTool(),
+        TodoWriteTool(),
     ]

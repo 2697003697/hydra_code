@@ -85,6 +85,19 @@ def _parse_optional_non_negative_float(value: Any) -> Optional[float]:
     return parsed
 
 
+def _parse_optional_positive_float(value: Any) -> Optional[float]:
+    """安全解析可选的正浮点数配置值（用于请求超时时间）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
 @dataclass
 class RoleConfig:
     """角色配置。"""
@@ -100,6 +113,9 @@ class RoleConfig:
     output_price_per_1m: Optional[float] = None
     cached_price_per_1m: Optional[float] = None
     currency: str = "USD"
+    request_timeout: Optional[float] = None
+    context_window: Optional[int] = None
+    api_version: Optional[str] = None
 
 
 @dataclass
@@ -116,9 +132,37 @@ class ModelProfile:
     output_price_per_1m: Optional[float] = None
     cached_price_per_1m: Optional[float] = None
     currency: str = "USD"
+    request_timeout: Optional[float] = None
+    context_window: Optional[int] = None
+    api_version: Optional[str] = None
 
 
 VALID_ROLES: tuple[str, ...] = ("fast", "pro", "sonnet", "opus")
+SUPPORTED_PROVIDERS: tuple[str, ...] = ("openai", "openai-compatible", "azure", "deepseek")
+
+
+def infer_context_window(model_name: Optional[str]) -> int:
+    """按常见模型命名推断默认上下文窗口（Token）；未知模型保守按 32k 处理。"""
+    name = (model_name or "").strip().lower()
+    if not name:
+        return 32_768
+    if any(k in name for k in ("gemini-2.5", "gemini-2", "gemini-1.5")):
+        return 1_000_000
+    if any(k in name for k in ("claude-4", "claude-3", "claude-sonnet", "claude-opus", "claude-haiku", "gpt-4.1", "gpt-5")):
+        return 200_000
+    if any(k in name for k in (
+        "gpt-4o", "gpt-4-turbo", "o1", "o3", "o4", "deepseek", "qwen", "glm-4",
+        "kimi", "moonshot", "step-", "minimax", "doubao",
+        "llama-3.1", "llama-3.2", "llama-3.3", "mistral-large",
+    )):
+        return 128_000
+    if any(k in name for k in ("gpt-4-32k", "mixtral")):
+        return 32_768
+    if "gpt-3.5" in name:
+        return 16_384
+    if "gpt-4" in name:
+        return 8_192
+    return 32_768
 
 
 @dataclass
@@ -134,6 +178,8 @@ class Config:
     single_model_mode: bool = True
     # 0 表示交互模式不设固定轮数硬上限（依赖环路检测），非交互模式默认 50 轮；正整数为显式硬上限
     max_turns: int = 0
+    request_timeout: Optional[float] = None
+    auto_compact: bool = True
 
     def __post_init__(self):
         # 确保四大核心角色项都存在，并丢弃未受支持的旧角色键
@@ -226,6 +272,50 @@ class Config:
 
         return bool(config.api_key and config.base_url and config.model_name)
 
+    def get_role_timeout(self, role: str) -> float:
+        """按 角色 -> 模型库 -> 全局 -> 默认 120s 解析请求超时秒数。"""
+        cfg = self.role_configs.get(role.lower())
+        if cfg:
+            if cfg.request_timeout is not None and cfg.request_timeout > 0:
+                return float(cfg.request_timeout)
+            if cfg.use_model:
+                model = self.models.get(cfg.use_model)
+                if model and model.request_timeout is not None and model.request_timeout > 0:
+                    return float(model.request_timeout)
+        if self.request_timeout is not None and self.request_timeout > 0:
+            return float(self.request_timeout)
+        return 120.0
+
+    def get_role_context_window(self, role: str) -> int:
+        """按 角色 -> 模型库 -> 模型名推断 解析上下文窗口 Token 数。"""
+        cfg = self.role_configs.get(role.lower())
+        model_name: Optional[str] = None
+        if cfg:
+            if cfg.context_window is not None and cfg.context_window > 0:
+                return int(cfg.context_window)
+            if cfg.use_model:
+                model = self.models.get(cfg.use_model)
+                if model:
+                    if model.context_window is not None and model.context_window > 0:
+                        return int(model.context_window)
+                    model_name = model.model_name
+            else:
+                model_name = cfg.model_name
+        return infer_context_window(model_name)
+
+    def get_role_api_version(self, role: str) -> Optional[str]:
+        """按 角色 -> 模型库 解析 Azure api_version。"""
+        cfg = self.role_configs.get(role.lower())
+        if not cfg:
+            return None
+        if cfg.api_version and cfg.api_version.strip():
+            return cfg.api_version.strip()
+        if cfg.use_model:
+            model = self.models.get(cfg.use_model)
+            if model and model.api_version and model.api_version.strip():
+                return model.api_version.strip()
+        return None
+
     def get_configured_roles(self) -> list[str]:
         """返回所有已完成配置的角色名称列表。"""
         return [role for role in self.role_configs.keys() if self.has_role_configured(role)]
@@ -294,6 +384,13 @@ def parse_config(data: dict) -> Config:
                 output_price_per_1m=_parse_optional_non_negative_float(model_data.get("output_price_per_1m")),
                 cached_price_per_1m=_parse_optional_non_negative_float(model_data.get("cached_price_per_1m")),
                 currency=str(model_data.get("currency") or "USD").strip() or "USD",
+                request_timeout=_parse_optional_positive_float(model_data.get("request_timeout")),
+                context_window=_parse_optional_positive_int(model_data.get("context_window")),
+                api_version=(
+                    str(model_data.get("api_version")).strip() or None
+                    if isinstance(model_data.get("api_version"), str)
+                    else None
+                ),
             )
 
     role_configs: dict[str, RoleConfig] = {}
@@ -322,6 +419,13 @@ def parse_config(data: dict) -> Config:
                     output_price_per_1m=_parse_optional_non_negative_float(role_data.get("output_price_per_1m")),
                     cached_price_per_1m=_parse_optional_non_negative_float(role_data.get("cached_price_per_1m")),
                     currency=str(role_data.get("currency") or "USD").strip() or "USD",
+                    request_timeout=_parse_optional_positive_float(role_data.get("request_timeout")),
+                    context_window=_parse_optional_positive_int(role_data.get("context_window")),
+                    api_version=(
+                        str(role_data.get("api_version")).strip() or None
+                        if isinstance(role_data.get("api_version"), str)
+                        else None
+                    ),
                 )
 
     raw_mode = data.get("default_work_mode") or "fast"
@@ -339,6 +443,8 @@ def parse_config(data: dict) -> Config:
         auto_approve=_parse_bool(data.get("auto_approve"), False),
         single_model_mode=_parse_bool(data.get("single_model_mode"), True),
         max_turns=_parse_non_negative_int(data.get("max_turns"), 0),
+        request_timeout=_parse_optional_positive_float(data.get("request_timeout")),
+        auto_compact=_parse_bool(data.get("auto_compact"), True),
     )
 
 
@@ -359,6 +465,10 @@ def save_config(config: Config) -> None:
         data["working_directory"] = config.working_directory
     if config.max_turns > 0:
         data["max_turns"] = config.max_turns
+    if config.request_timeout is not None and config.request_timeout > 0:
+        data["request_timeout"] = config.request_timeout
+    if not config.auto_compact:
+        data["auto_compact"] = False
 
     if config.models:
         data["models"] = {}
@@ -385,6 +495,12 @@ def save_config(config: Config) -> None:
                 or model.cached_price_per_1m is not None
             ):
                 model_data["currency"] = (model.currency or "USD").strip() or "USD"
+            if model.request_timeout is not None and model.request_timeout > 0:
+                model_data["request_timeout"] = model.request_timeout
+            if model.context_window is not None and model.context_window > 0:
+                model_data["context_window"] = model.context_window
+            if model.api_version:
+                model_data["api_version"] = model.api_version
             data["models"][name] = model_data
 
     for role_name, role_config in config.role_configs.items():
@@ -414,6 +530,12 @@ def save_config(config: Config) -> None:
                 or role_config.cached_price_per_1m is not None
             ):
                 role_data["currency"] = (role_config.currency or "USD").strip() or "USD"
+            if role_config.request_timeout is not None and role_config.request_timeout > 0:
+                role_data["request_timeout"] = role_config.request_timeout
+            if role_config.context_window is not None and role_config.context_window > 0:
+                role_data["context_window"] = role_config.context_window
+            if role_config.api_version:
+                role_data["api_version"] = role_config.api_version
             if not role_data:
                 continue
             if role_config.provider != "openai":
@@ -433,7 +555,8 @@ def create_sample_config() -> None:
 
     sample_config = """# Hydra Code 配置文件
 # 路径：~/.hydra-code，请将占位 API 密钥替换为你的真实配置，切勿提交到版本库。
-# 说明：当前客户端支持所有 OpenAI 兼容接口以及 Azure OpenAI（provider: azure）。
+# 说明：provider 仅用于协议适配，目前支持 openai / openai-compatible / deepseek / azure；
+# 其他兼容 OpenAI 协议的服务商统一填 provider: "openai" 并配置对应的 base_url。
 
 # 默认启动模式：
 # - single_model_mode: false 时支持 auto / leader / parallel
@@ -444,7 +567,9 @@ default_work_mode: auto
 max_tokens: 4096
 temperature: 0.0
 auto_approve: false
-# max_turns: 0  # 0 表示交互模式不设轮数硬上限（依赖环路检测）；非交互模式默认 50 轮
+# auto_compact: true   # 达到上下文窗口预算 80% 时自动压缩历史对话
+# request_timeout: 120 # 全局默认请求超时（秒），可在模型或角色上覆盖
+# max_turns: 0         # 0 表示交互模式不设轮数硬上限（依赖环路检测）；非交互模式默认 50 轮
 
 # 角色映射：按“轻量经济 → 旗舰统筹”四级梯队引用下方 models 中的模型名，也支持内联完整参数。
 roles:
@@ -462,6 +587,8 @@ models:
     model_name: "deepseek-chat"
     description: "DeepSeek 官方 OpenAI 兼容接口"
     max_tokens: 4096
+    # context_window: 128000  # 可选：显式指定上下文窗口 Token 数
+    # request_timeout: 120    # 可选：覆盖全局请求超时（秒）
     # 可选：每百万 Token 单价（配置后 /stats 与 --output-format json 会核算估算费用）
     # input_price_per_1m: 0.27
     # output_price_per_1m: 1.10
@@ -489,6 +616,7 @@ models:
     api_key: "..."
     base_url: "https://your-resource.openai.azure.com"
     model_name: "your-deployment-name"
+    api_version: "2024-05-01-preview"
     description: "Azure OpenAI 部署示例"
     max_tokens: 4096
 """

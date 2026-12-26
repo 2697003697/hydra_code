@@ -18,7 +18,7 @@ from . import stats
 from .clients import Message, Role, ToolCall, ToolDefinition
 from .config import Config
 from .codebase import WorkHistory, expand_at_mentions, get_smart_context, load_project_instructions
-from .memory import ConversationMemory, MessageType
+from .memory import ConversationMemory, MessageType, count_tokens
 from .orchestration import DynamicCoordinator, LeaderCollaborator, ModelRole
 from .orchestration.loop_guard import (
     LoopDetector,
@@ -50,7 +50,7 @@ SYSTEM_PROMPT = """你是hydra，是一个动态多模型协作的聊天会话�
 你可以使用以下工具：
 - read_file: 读取文件内容 (参数: file_path, offset, limit)
 - write_file: 写入文件 (参数: file_path, content) - 必须提供 file_path 和 content
-- edit_file: 编辑文件 (参数: file_path, old_content, new_content, replace_all)
+- edit_file: 编辑文件 (参数: file_path, old_content, new_content, replace_all 或批量 edits)
 - list_directory: 列出目录 (参数: path)
 - search_files: 搜索文件 (参数: pattern, path)
 - delete_file: 删除文件或目录 (参数: file_path)
@@ -58,9 +58,12 @@ SYSTEM_PROMPT = """你是hydra，是一个动态多模型协作的聊天会话�
 - move_file: 移动或重命名文件/目录 (参数: source, destination)
 - copy_file: 复制文件或目录 (参数: source, destination)
 - get_file_info: 获取文件元数据 (参数: file_path)
-- run_command: 执行命令 (参数: command, timeout)
-- search_code: 搜索代码 (参数: pattern, path, file_pattern)
+- run_command: 执行命令 (参数: command, timeout, background)
+- check_command: 查询后台任务状态与输出 (参数: job_id, wait_seconds, tail_lines, since)
+- stop_command: 停止后台任务 (参数: job_id)
+- search_code: 搜索代码 (参数: pattern, path, file_pattern, max_matches, offset)
 - fetch_url: 读取网页内容 (参数: url, timeout, max_length, raw)
+- todo_write: 创建或更新任务清单 (参数: items, title)
 
 重要提示：
 1. 打开文件/链接：
@@ -516,10 +519,25 @@ class ChatSession:
                 messages.append(response)
                 asked_user = False
                 any_succeeded = False
+                pending_ro: list[ToolCall] = []
+
+                async def _flush_ro() -> None:
+                    nonlocal any_succeeded
+                    if not pending_ro:
+                        return
+                    batch_results = await registry.execute_batch(
+                        pending_ro, self.working_dir, role=agent.role.value
+                    )
+                    for ro_tc, ro_res in zip(pending_ro, batch_results):
+                        if ro_res.success:
+                            any_succeeded = True
+                        messages.append(ro_res.to_message(ro_tc.id))
+                    pending_ro.clear()
 
                 for tc in response.tool_calls:
                     args = tc.arguments if isinstance(tc.arguments, dict) else {}
                     if tc.name == "ask_user":
+                        await _flush_ro()
                         question = str(args.get("question") or "").strip()
                         if not question:
                             messages.append(Message(Role.TOOL, "Error: question is required.", tool_call_id=tc.id))
@@ -548,16 +566,16 @@ class ChatSession:
                         any_succeeded = True
                         messages.append(Message(Role.TOOL, f"用户回复：{answer}", tool_call_id=tc.id))
                     elif tc.name not in READ_ONLY_TOOLS:
+                        await _flush_ro()
                         messages.append(Message(
                             Role.TOOL,
                             f"Error: 当前处于只读规划模式 (/plan)，禁止执行 '{tc.name}'。",
                             tool_call_id=tc.id,
                         ))
                     else:
-                        result = await registry.execute(tc, self.working_dir, role=agent.role.value)
-                        if result.success:
-                            any_succeeded = True
-                        messages.append(result.to_message(tc.id))
+                        pending_ro.append(tc)
+
+                await _flush_ro()
 
                 if asked_user:
                     loop_detector.reset_after_user_guidance()
@@ -880,8 +898,16 @@ class ChatSession:
             console.print(f"[yellow]{self.last_error}[/yellow]")
         if last_reply_text and not self.last_response:
             self.last_response = last_reply_text
-        non_sys_chars = sum(self._message_size(m) for m in self.messages if m.role != Role.SYSTEM)
-        footer_extra = "上下文较长，可 /compact 压缩" if non_sys_chars >= int(HISTORY_CHAR_BUDGET * 0.8) else ""
+        non_sys = [m for m in self.messages if m.role != Role.SYSTEM]
+        non_sys_tokens = sum(self._message_tokens(m) for m in non_sys)
+        budget = self._get_history_token_budget(role)
+        footer_extra = ""
+        if non_sys_tokens >= int(budget * 0.8):
+            if self.config.auto_compact and interactive and len(non_sys) >= 4:
+                ok_compact, _ = await self.compact_conversation()
+                footer_extra = "上下文接近阈值，已自动压缩" if ok_compact else "上下文较长，可 /compact 压缩"
+            else:
+                footer_extra = f"上下文较长（约 {non_sys_tokens}/{budget} tokens），可 /compact 压缩"
         ui.print_turn_footer(time.time() - started_at, stats.get_stats(), extra=footer_extra)
 
     def _sanitize_messages(self, messages: list[Message]) -> list[Message]:
@@ -923,10 +949,34 @@ class ChatSession:
                 size += len(str(tc))
         return size
 
-    def _get_compact_messages(self) -> list[Message]:
-        """以 self.messages 为唯一来源构建模型上下文。
+    @classmethod
+    def _message_tokens(cls, msg: Message) -> int:
+        parts = [msg.content or ""]
+        for tc in msg.tool_calls or []:
+            parts.append(tc.name)
+            try:
+                parts.append(json.dumps(tc.arguments, ensure_ascii=False))
+            except (TypeError, ValueError, AttributeError):
+                parts.append(str(tc))
+        return count_tokens("\n".join(parts)) + 4
 
-        始终保留系统提示词；历史超出字符预算时按整轮丢弃（绝不拆分工具调用配对）；
+    def _get_history_token_budget(self, role: Optional[str] = None) -> int:
+        active_role = role or (self.mode if self.mode in ("fast", "pro", "sonnet", "opus") else self.leader_role.value)
+        window = self.config.get_role_context_window(active_role)
+        _, _, _, _, role_max_tokens = self.config.get_role_config(active_role)
+        reserve_output = min(role_max_tokens or self.config.max_tokens, max(512, window // 3))
+        sys_tokens = (
+            self._message_tokens(self.messages[0])
+            if (self.messages and self.messages[0].role == Role.SYSTEM)
+            else 0
+        )
+        usable = max(1024, window - reserve_output - sys_tokens)
+        return max(1024, int(usable * 0.75))
+
+    def _get_compact_messages(self) -> list[Message]:
+        """以 self.messages 为唯一来源按当前模型 Token 预算构建上下文。
+
+        始终保留系统提示词；历史超出 Token 预算时按整轮丢弃（绝不拆分工具调用配对）；
         当前轮完整保留，仅对较早且超长的工具结果进行截断。
         """
         msgs = self._sanitize_messages(self.messages)
@@ -952,11 +1002,12 @@ class ChatSession:
             else:
                 turns[-1].append(m)
 
+        budget = self._get_history_token_budget()
         kept: list[list[Message]] = []
         used = 0
         for turn in reversed(turns):
-            size = sum(self._message_size(m) for m in turn)
-            if used + size > HISTORY_CHAR_BUDGET:
+            size = sum(self._message_tokens(m) for m in turn)
+            if used + size > budget:
                 break
             kept.append(turn)
             used += size
@@ -994,10 +1045,10 @@ class ChatSession:
     async def _process_tool_calls(self, tool_calls: list[ToolCall]) -> tuple[bool, bool]:
         any_succeeded = False
         any_mutated = False
-        for tool_call in tool_calls:
-            result = await self.coordinator.tool_registry.execute(
-                tool_call, self.working_dir, role=self.mode
-            )
+        results = await self.coordinator.tool_registry.execute_batch(
+            tool_calls, self.working_dir, role=self.mode
+        )
+        for tool_call, result in zip(tool_calls, results):
             if result.success:
                 any_succeeded = True
                 if tool_call.name in _MUTATING_TOOLS:

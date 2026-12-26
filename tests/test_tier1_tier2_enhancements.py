@@ -247,7 +247,7 @@ class PlanModeTests(IsolatedAsyncioTestCase):
 
         self.assertEqual(
             {d.name for d in registry.get_all_definitions()},
-            {"read_file", "list_directory", "search_files", "search_code", "get_file_info"},
+            {"read_file", "list_directory", "search_files", "search_code", "get_file_info", "todo_write", "check_command"},
         )
         with redirect_stdout(StringIO()):
             blocked = await registry.execute(

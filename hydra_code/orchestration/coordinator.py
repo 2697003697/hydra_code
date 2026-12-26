@@ -170,9 +170,11 @@ class DynamicCoordinator:
         self._last_delegate: Optional[Any] = None
         self._own_error: Optional[str] = None
         self._call_error: Optional[str] = None
-        # 切换/恢复/清空会话时隔离旧检查点与读快照，避免跨会话误回滚
+        # 切换/恢复/清空会话时隔离旧检查点、读快照、落盘临时目录与任务清单
         self.tool_registry.checkpoints.clear()
         self.tool_registry._read_snapshots.clear()
+        self.tool_registry.cleanup_spill_dir()
+        self.tool_registry.reset_todo()
 
     @property
     def last_error(self) -> Optional[str]:
@@ -196,8 +198,9 @@ class DynamicCoordinator:
                 pass
 
     async def aclose(self) -> None:
-        """关闭当前全部模型客户端的底层网络连接。"""
+        """关闭当前全部模型客户端、后台命令与工具落盘资源。"""
         await self._close_clients([agent.client for agent in self.agents.values()])
+        await self.tool_registry.aclose()
 
     def reload_agents(self):
         """根据当前配置就地重建模型客户端，并异步释放旧连接池。"""
@@ -221,6 +224,8 @@ class DynamicCoordinator:
                     base_url=base_url,
                     model_name=model_name,
                     provider=provider,
+                    request_timeout=self.config.get_role_timeout(role.value),
+                    api_version=self.config.get_role_api_version(role.value),
                 )
                 self.agents[role] = ModelAgent(
                     role=role,
@@ -465,6 +470,10 @@ class DynamicCoordinator:
 - run_command: 执行命令
 - search_code: 搜索代码
 - fetch_url: 读取网页内容
+- run_command: 执行命令（支持 background=true 启动后台长任务）
+- check_command: 查询后台任务状态与增量输出
+- stop_command: 停止后台任务
+- todo_write: 创建或更新任务清单
 
 提示：如需查看具体文件内容，请按需调用 read_file 或 search_code。
 当前工作目录: {self.working_dir}
@@ -523,10 +532,10 @@ class DynamicCoordinator:
 
             any_succeeded = False
             any_mutated = False
-            for tool_call in response.tool_calls:
-                result = await self.tool_registry.execute(
-                    tool_call, self.working_dir, role=agent.role.value
-                )
+            results = await self.tool_registry.execute_batch(
+                response.tool_calls, self.working_dir, role=agent.role.value
+            )
+            for tool_call, result in zip(response.tool_calls, results):
                 if result.success:
                     any_succeeded = True
                     had_successful_tool = True

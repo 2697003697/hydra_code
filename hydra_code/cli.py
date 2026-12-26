@@ -5,6 +5,7 @@ Hydra Code 的主 CLI 入口点。
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from contextlib import redirect_stdout
@@ -31,7 +32,7 @@ from .codebase import get_smart_context
 from .input_handler import build_prompt_message, create_prompt_session, is_prompt_toolkit_available
 from .orchestration import ModelRole, ROLE_PROFILES
 from . import __version__, session_store, stats
-from .ui import console, ui
+from .ui import configure_console, console, ui
 
 # 记录原始 Prompt.ask 底层函数，避免 classmethod 每次绑定生成新对象且兼容测试 patch Prompt.ask
 _ORIG_PROMPT_ASK_FUNC = getattr(Prompt.ask, "__func__", Prompt.ask)
@@ -46,7 +47,7 @@ def print_help():
     help_text = """
 [bold]命令列表:[/bold]
   [cyan]/help[/cyan]        - 显示帮助信息
-  [cyan]/new[/cyan]         - 重启程序
+  [cyan]/new[/cyan]         - 原地开启新会话
   [cyan]/roles[/cyan]       - 显示当前模型角色配置
   [cyan]/config[/cyan]      - 显示当前配置
   [cyan]/clear[/cyan]       - 清除对话历史
@@ -321,6 +322,7 @@ async def run_interactive(
     auto_approve: bool | None = None,
     working_dir: Path | None = None,
     max_turns: int | None = None,
+    no_color: bool = False,
 ):
     """运行交互式命令行会话。"""
     stats.reset_session_stats()
@@ -341,7 +343,11 @@ async def run_interactive(
         and sys.stdout.isatty()
         and not _is_prompt_ask_patched()
     )
-    prompt_session = create_prompt_session(working_dir, config) if use_enhanced_prompt else None
+    prompt_session = (
+        create_prompt_session(working_dir, config, no_color=no_color)
+        if use_enhanced_prompt
+        else None
+    )
 
     try:
         while True:
@@ -349,7 +355,12 @@ async def run_interactive(
                 console.print()
                 if prompt_session is not None:
                     raw_input = await prompt_session.prompt_async(
-                        build_prompt_message(session.mode_label, session.auto_approve, session.plan_mode)
+                        build_prompt_message(
+                            session.mode_label,
+                            session.auto_approve,
+                            session.plan_mode,
+                            no_color=no_color,
+                        )
                     )
                     user_input = raw_input.strip()
                 else:
@@ -372,13 +383,26 @@ async def run_interactive(
                         ui.print_goodbye()
                         break
                     elif command == "/new":
-                        console.print("[cyan]正在重启...[/cyan]")
-                        import subprocess
-                        if sys.platform == "win32":
-                            subprocess.Popen(["start", "cmd", "/k", sys.executable, "-m", "hydra_code"], shell=True)
-                        else:
-                            subprocess.Popen([sys.executable, "-m", "hydra_code"])
-                        break
+                        await session.aclose()
+                        if get_config_path().exists():
+                            fresh_config, cfg_err = load_config_with_error()
+                            if cfg_err:
+                                console.print(f"{cfg_err}，将继续使用当前配置。", style="yellow", markup=False)
+                            elif fresh_config.get_configured_roles():
+                                config = fresh_config
+                        stats.reset_session_stats()
+                        session = _create_session(
+                            config, working_dir, auto_approve, max_turns=max_turns, interactive=None
+                        )
+                        if use_enhanced_prompt:
+                            prompt_session = create_prompt_session(working_dir, config, no_color=no_color)
+                        console.print("[green]已原地开启新会话。[/green]")
+                        ui.print_welcome(
+                            working_dir,
+                            session.mode_label,
+                            session.available_roles,
+                            session.loaded_instruction_files,
+                        )
                     elif command == "/help":
                         print_help()
                     elif command == "/roles":
@@ -790,12 +814,19 @@ def main():
         help="列出可用角色配置",
     )
     parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="禁用终端 ANSI 颜色输出（同样支持 NO_COLOR 环境变量）",
+    )
+    parser.add_argument(
         "prompt",
         nargs="?",
         help="单次执行的提示内容（非交互模式）",
     )
 
     args = parser.parse_args()
+    no_color = bool(args.no_color) or bool(os.environ.get("NO_COLOR", ""))
+    configure_console(no_color=no_color)
     is_json = args.output_format == "json"
 
     if args.max_turns is not None and args.max_turns < 0:
@@ -868,7 +899,15 @@ def main():
         if is_json:
             _emit_json_error("--output-format json 仅支持非交互模式（请提供 prompt 或管道输入）。")
             sys.exit(2)
-        asyncio.run(run_interactive(config, auto_approve=args.yes, working_dir=working_dir, max_turns=args.max_turns))
+        asyncio.run(
+            run_interactive(
+                config,
+                auto_approve=args.yes,
+                working_dir=working_dir,
+                max_turns=args.max_turns,
+                no_color=no_color,
+            )
+        )
 
 
 if __name__ == "__main__":

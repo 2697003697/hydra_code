@@ -373,3 +373,26 @@ flowchart TD
    - 拒绝缺 `new_content`、非字符串内容或非布尔 `replace_all`（如 `"false"`），避免模型参数畸形时误删或批量误改；`ParallelCollaborator` 接收并执行 `max_turns` 与 `interactive`，确保直接 Parallel 与 Auto 分流 Parallel 均遵守 `--max-turns`。
 5. **跨目录 `/resume --all` 会话副本分叉**：
    - 跨目录恢复不再沿用原项目 `session_id`，而是在当前工作目录创建副本，防止下一次保存静默改写原会话的 `working_dir` 归属。
+
+---
+
+## 23. 上下文预算模型化、工具吞吐与长任务工程化改造
+
+针对工程能力审计中暴露的 9 项基础局限与 3 项实现缺陷，分两批完成以下架构取舍与落地：
+
+1. **模型感知 Token 预算 + 交互端自动压缩（#1）**：
+   - 弃用硬编码 `HISTORY_CHAR_BUDGET = 24000` 字符预算，改为基于 `context_window`（配置优先，未填则按模型名推断）扣除预留输出与系统提示后的 Token 预算，既避免 128k/200k 模型严重浪费，又避免 8k 小模型溢出。
+   - 自动压缩仅在交互会话达 80% 预算时于回合末触发（支持 `auto_compact: false` 关闭）；非交互单次模式不触发额外压缩 API 调用，以免浪费耗时与费用或污染 JSON 评测统计。
+2. **超长工具输出“头尾预览 + 会话只读白名单落盘”（#2）**：
+   - 超过 8000 字符的输出自动写入会话专属临时目录，仅向 `read_file` 注册只读白名单（写/改/删/搜索工具仍严守工作区边界），`ToolResult.to_message()` 提供头尾预览与精确分页读取指引，并在会话重置或退出时自动销毁目录与撤销授权，零污染工作区。
+3. **连续只读并发屏障、`ripgrep` 双路径与编码保真（#3、#5、#8）**：
+   - `ToolRegistry.execute_batch()` 仅将连续的本地免确认只读调用以 `Semaphore(6)` 并发执行并保序写回；写操作、敏感读取、`fetch_url` 与 `todo_write` 自然充当顺序屏障，在保持语义不变的前提下降低多文件探索延迟。
+   - `search_code` 优先调用 `rg --json` 并保留 Python 回退；当关键词包含非 ASCII 字符且 `rg` 返回零命中时自动回退 Python 探测路径，兼顾无 BOM 的 GBK/GB18030 中文项目。
+   - `_detect_text_encoding()` 处理采样边界截断并覆盖 BOM/UTF-8/GB18030/系统首选编码；`edit_file` 按原编码原子写回（无法无损解码时拒改），避免无意中把 GBK 项目文件转为 UTF-8 污染 diff。
+4. **单文件原子批量编辑与后台长任务生命周期（#7、#6）**：
+   - 相比脆弱的绝对行号型 unified diff，提供 `edits` 数组先在内存中全量校验再一次性原子落盘，更适合中小模型稳定执行且确认预览更清晰。
+   - `BackgroundJobManager` 复用 `_WindowsJobObject` 与 POSIX 进程组管理长耗时构建/测试，`run_command(background=true)` 强制走 `standard` 确认，只读 `check_command` 支持增量游标轮询，`aclose()` 退出时统一终止全部残留任务。
+5. **重试退避治理、协议适配诚实化与终端缺陷修复（#4、#9、C-1 ~ C-3）**：
+   - 将固定重试升级为指数退避 + jitter + `Retry-After`（秒数与 HTTP-date）+ 总时长封顶，并分离 connect/read 超时以适配思考模型。
+   - 在配置与文档中明确 `provider` 仅承担协议适配（`openai`/`openai-compatible`/`deepseek`/`azure`），开放 Azure `api_version` 配置，消除误导。
+   - `/new` 改为原地关闭旧客户端、按需重载配置并保留启动覆盖参数；新增免确认 `todo_write` 工具使单模型/Leader 具备自建任务清单能力；补齐 `--no-color` 与 `NO_COLOR` 同步关闭 Rich 及 `prompt_toolkit` 着色。

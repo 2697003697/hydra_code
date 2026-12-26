@@ -2,6 +2,26 @@
 
 所有重要变更将在此文件中记录。
 
+## [未发布]
+
+### 上下文窗口、工具输出落盘、并发只读与长任务能力
+
+- **模型感知 Token 预算与自动压缩（#1）**：`config.py` 新增 `infer_context_window()`、可选 `context_window` 与 `auto_compact`（默认开启）；`ChatSession` 改按当前模型窗口扣除输出与系统提示后的 Token 预算裁剪，交互会话达 80% 预算时自动调用 `compact_conversation()`，非交互单次模式不触发额外压缩调用。
+- **超长工具输出落盘与分页回读（#2）**：超过 8000 字符的工具输出自动落盘至会话临时目录（仅对 `read_file` 注册只读白名单，写/改/删仍严守工作区边界），`ToolResult.to_message()` 返回头尾预览与 `read_file` 分页路径，并在 `reset_context()` 与 `aclose()` 时自动清理。
+- **连续只读工具并发执行（#3）**：`ToolRegistry.execute_batch()` 将连续的本地免确认只读工具以 `Semaphore(6)` + `asyncio.gather` 并发执行并保序写回，写操作、需确认调用（含敏感文件、`fetch_url`）与 `todo_write` 作为顺序屏障，覆盖单模型、`/plan` 与 Auto 简单路径。
+- **重试工程化与可配置超时（#4）**：新增角色/模型/全局 `request_timeout`（连接超时与读超时分离，默认 120s）；重试升级为指数退避 `(1.0, 2.0, 4.0)` + jitter，优先解析 `Retry-After`（秒数与 HTTP-date）并受 `max_retry_elapsed = 30.0` 总时长封顶。
+- **`search_code` 优先 ripgrep 与分页（#5）**：环境存在 `rg` 时优先走 `rg --json`（遵循 `.gitignore`、逐文件工作区边界校验与 500 处早停），执行失败/语法不兼容或非 ASCII 关键词零命中时自动回退 Python 扫描；新增 `offset` 与 `max_matches` 分页参数。
+- **`run_command` 后台长任务（#6）**：新增 `BackgroundJobManager`（复用 `_WindowsJobObject` 与 POSIX 进程组）、`run_command(background=true)`（强制 `standard` 确认）、只读免确认 `check_command`（支持 `wait_seconds`/`tail_lines`/`since` 增量游标）与 `stop_command`；会话退出 `aclose()` 自动清理残留后台任务。
+- **`edit_file` 同文件原子批量编辑（#7）**：新增可选 `edits: [{old_content, new_content, replace_all?}]`，先在内存中逐段校验应用（任一段失败整文件零写入），全部通过后按原编码一次性原子写盘，并在确认面板合并展示多段 Diff 预览。
+- **文件编码自动探测与原编码保留（#8）**：`_detect_text_encoding()` 按 BOM → UTF-8 → GB18030 → 系统首选编码顺序探测（处理采样边界截断）；`read_file` 在脚标注明非 UTF-8 编码，`edit_file` 按原编码原子写回（无法无损解码时拒改），`search_code` 同步支持 GBK/GB18030 中文检索。
+- **`provider` 语义清晰化与可配置 Azure `api_version`（#9）**：明确 `provider` 仅用于协议适配（`openai`/`openai-compatible`/`deepseek`/`azure`），新增模型/角色级 `api_version` 字段并透传至 `AsyncAzureOpenAI`。
+
+### 终端交互与缺陷修复
+
+- **`/new` 原地热重置（C-1）**：移除 `subprocess.Popen` 新窗口重启逻辑，改为关闭旧会话客户端、按需重载磁盘配置、重置统计并在原地以新 `session_id` 开启会话，完整保留 `-d`/`-y`/`--max-turns`。
+- **模型可用任务清单 `todo_write`（C-2）**：新增 `TodoWriteTool` 注册至 `READ_ONLY_TOOLS`，复用 `TodoListRenderer` 渲染进度，并在 `reset_context()` 时自动清空。
+- **`--no-color` 与 `NO_COLOR` 统一无色适配（C-3）**：新增 `--no-color` CLI 参数与 `configure_console()`；启用无色模式时跳过 Windows VT 初始化、关闭 Rich 着色并将 `prompt_toolkit` 提示符降级为纯文本与 `ColorDepth.MONOCHROME`。
+
 ## [1.0.0] - 2026-12-26
 
 ### 撤销安全、无人值守 CLI、编辑校验与会话分叉

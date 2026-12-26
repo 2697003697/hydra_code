@@ -5,6 +5,10 @@ OpenAI兼容API客户端。
 
 import asyncio
 import json
+import random
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Optional
 
 import httpx
@@ -12,6 +16,9 @@ import openai
 from openai import AsyncOpenAI, AsyncAzureOpenAI
 
 from .base import BaseClient, Message, Role, TokenUsage, ToolCall, ToolDefinition
+
+
+DEFAULT_AZURE_API_VERSION = "2024-05-01-preview"
 
 
 class OpenAICompatibleClient(BaseClient):
@@ -22,21 +29,30 @@ class OpenAICompatibleClient(BaseClient):
         model_name: str,
         enable_reasoning: bool = True,
         provider: str = "openai",
+        request_timeout: Optional[float] = None,
+        api_version: Optional[str] = None,
     ):
         self.base_url = base_url
         self.model_name = model_name
         self.enable_reasoning = enable_reasoning
         self.provider = provider.lower()
+        self.api_version = (api_version or "").strip() or DEFAULT_AZURE_API_VERSION
         self._supports_stream_options: bool = True
         self._supports_enable_thinking: bool = True
-        self.retry_delays: tuple[float, ...] = (1.0, 2.0)
-        self._http_client = httpx.AsyncClient(timeout=120.0)
+        timeout_val = float(request_timeout) if request_timeout and request_timeout > 0 else 120.0
+        self.request_timeout = timeout_val
+        self.retry_delays: tuple[float, ...] = (1.0, 2.0, 4.0)
+        self.retry_jitter: float = 0.25
+        self.max_retry_elapsed: float = 30.0
+        self._http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_val, connect=min(30.0, timeout_val))
+        )
         
         if self.provider == "azure":
             self._client = AsyncAzureOpenAI(
                 api_key=api_key,
                 azure_endpoint=base_url,
-                api_version="2024-05-01-preview",
+                api_version=self.api_version,
                 http_client=self._http_client,
             )
         else:
@@ -214,8 +230,35 @@ class OpenAICompatibleClient(BaseClient):
             httpx.RemoteProtocolError,
         ))
 
+    @staticmethod
+    def _parse_retry_after(exc: Exception) -> Optional[float]:
+        """从响应头提取 Retry-After（支持秒数与 HTTP-date）。"""
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None)
+        if not headers:
+            return None
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        try:
+            seconds = float(text)
+            return max(0.0, seconds) if seconds >= 0 else None
+        except ValueError:
+            pass
+        try:
+            target = parsedate_to_datetime(text)
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            return max(0.0, (target - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
     async def _create_with_retry(self, kwargs: dict[str, Any]) -> Any:
         attempt = 0
+        started = time.monotonic()
         while True:
             try:
                 return await self._client.chat.completions.create(**kwargs)
@@ -231,7 +274,21 @@ class OpenAICompatibleClient(BaseClient):
                     kwargs.pop("extra_body", None)
                     continue
                 if self._is_retryable_error(e) and attempt < len(self.retry_delays):
-                    delay = self.retry_delays[attempt]
+                    base_delay = self.retry_delays[attempt]
+                    retry_after = self._parse_retry_after(e)
+                    if retry_after is not None:
+                        delay = retry_after
+                    elif base_delay > 0:
+                        jitter = max(0.0, float(self.retry_jitter))
+                        delay = base_delay * random.uniform(max(0.0, 1.0 - jitter), 1.0 + jitter)
+                    else:
+                        delay = 0.0
+                    if self.max_retry_elapsed > 0:
+                        remaining = self.max_retry_elapsed - (time.monotonic() - started)
+                        if remaining <= 0 or (retry_after is not None and retry_after > remaining):
+                            raise Exception(error_msg) from None
+                        if delay > remaining:
+                            delay = remaining
                     attempt += 1
                     if delay > 0:
                         await asyncio.sleep(delay)
@@ -416,6 +473,8 @@ def create_client(
     model_name: str,
     enable_reasoning: bool = True,
     provider: str = "openai",
+    request_timeout: Optional[float] = None,
+    api_version: Optional[str] = None,
 ) -> BaseClient:
     return OpenAICompatibleClient(
         api_key=api_key,
@@ -423,4 +482,6 @@ def create_client(
         model_name=model_name,
         enable_reasoning=enable_reasoning,
         provider=provider,
+        request_timeout=request_timeout,
+        api_version=api_version,
     )
