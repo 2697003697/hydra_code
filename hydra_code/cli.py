@@ -23,11 +23,24 @@ from rich.text import Text
 from .chat import ChatSession
 from .config import (
     Config,
+    VALID_ROLES,
     create_sample_config,
     get_config_path,
     load_config,
     load_config_with_error,
     save_config,
+)
+from .reasoning import (
+    PRESET_SPECS,
+    REASONING_PRESET_IDS,
+    STANDARD_REASONING_LEVELS,
+    get_reasoning_level_label,
+    normalize_reasoning_effort,
+    normalize_reasoning_preset,
+    parse_cli_think_spec,
+    parse_reasoning_value,
+    preview_reasoning_payload,
+    validate_reasoning_field,
 )
 from .codebase import get_smart_context
 from .input_handler import build_prompt_message, create_prompt_session, is_prompt_toolkit_available
@@ -70,7 +83,8 @@ def print_help():
   [cyan]/undo \\[n] \\[--force][/cyan] - 回滚最近的文件变更（支持外部修改检测）
   [cyan]/sessions \\[--all][/cyan] - 列出已保存的会话（默认仅当前目录）
   [cyan]/resume \\[id] \\[--all][/cyan] - 恢复历史会话（默认仅当前目录）
-  [cyan]/model[/cyan]       - 管理模型配置（list / use）
+  [cyan]/model[/cyan]       - 管理模型配置（list / use / think / role-think）
+  [cyan]/think \\[强度][/cyan] - 设置会话思考强度（统一或按角色：/think opus max）
   [cyan]/key \\[cmd][/cyan]  - 安全管理 API 密钥（status / set <model> / delete <model>）
   [cyan]/yes[/cyan]         - 开启/关闭全量自动确认
   [cyan]/exit[/cyan]        - 退出程序
@@ -118,17 +132,28 @@ def print_roles(config: Config):
     table.add_column("角色配置", style="yellow")
     table.add_column("角色定义", style="green")
     table.add_column("模型", style="green")
+    table.add_column("默认思考", style="cyan")
 
     for role in ModelRole:
         _, _, model_name, _, max_tokens = config.get_role_config(role.value)
         info = model_name or "未配置"
         if max_tokens:
             info += f"\n（最大 Token：{max_tokens}）"
+        rstate = config.resolve_role_reasoning_state(role.value)
+        eff = rstate["effective_effort"]
+        think_info = (
+            f"{get_reasoning_level_label(eff)} ({rstate['source']})"
+            if eff
+            else "未指定"
+        )
+        if not rstate["supported"]:
+            think_info = "不支持思考"
 
         table.add_row(
             f"{get_role_name(role)}\n({role.value})",
             get_role_description(role),
             info,
+            think_info,
         )
 
     console.print(table)
@@ -158,6 +183,7 @@ def show_config(
   温度: [cyan]{config.temperature}[/cyan]
   自动确认: [cyan]{auto_approve}[/cyan]
   单模型模式: [cyan]{config.single_model_mode}[/cyan]
+  默认思考强度: [cyan]{get_reasoning_level_label(config.default_reasoning_effort)}[/cyan]
   工作目录: [cyan]{working_dir}[/cyan]
 
 [bold]角色配置:[/bold]
@@ -207,6 +233,16 @@ def show_models(config: Config):
             info += f"\n地址：{model.base_url}"
         if model.max_tokens:
             info += f"\n最大 Token：{model.max_tokens}"
+        profile = config.get_model_reasoning_profile(name)
+        think_desc = f"协议={profile.preset}"
+        if profile.default_effort:
+            think_desc += f" · 默认={get_reasoning_level_label(profile.default_effort)}"
+        if profile.field:
+            think_desc += f" · 字段={profile.field}"
+        custom_levels = profile.custom_level_names()
+        if custom_levels:
+            think_desc += f" · 自定义={', '.join(custom_levels)}"
+        info += f"\n思考：{think_desc}"
         sec = config.get_model_secret_info(name)
         if sec["configured"]:
             info += f"\n凭据：已配置 ({sec['source']} · {sec['hint']})"
@@ -218,7 +254,163 @@ def show_models(config: Config):
         table.add_row(name, model.provider, info)
 
     console.print(table)
-    console.print("\n[dim]用法: /model list 或 /model use <role> <model_name> | /key set <model_name>[/dim]")
+    console.print(
+        "\n[dim]用法: /model list | /model use <role> <model> | "
+        "/model think <model> [preset|default|field|set|del] ... | /model role-think <role> <level>[/dim]"
+    )
+
+
+def show_reasoning_status(session: ChatSession) -> None:
+    """展示当前会话思考强度、四角色生效状态与底层参数预览。"""
+    state = session.get_reasoning_state()
+    source_labels = {
+        "session_role": "会话角色",
+        "session": "会话统一",
+        "role": "角色默认",
+        "model": "模型默认",
+        "global": "全局默认",
+        "none": "未指定",
+    }
+    global_label = get_reasoning_level_label(state["global_default"])
+    session_label = (
+        get_reasoning_level_label(state["session_effort"])
+        if state["session_effort"]
+        else "跟随默认"
+    )
+    table = Table(title="思考强度配置", show_header=True, header_style="bold cyan")
+    table.add_column("角色", style="yellow")
+    table.add_column("绑定模型", style="white")
+    table.add_column("思考协议", style="cyan")
+    table.add_column("生效强度", style="green")
+    table.add_column("来源", style="dim")
+    table.add_column("参数预览", style="dim")
+
+    for role_key in VALID_ROLES:
+        info = state["roles"][role_key]
+        eff = info["effective_effort"]
+        eff_label = "不支持思考" if not info["supported"] else (get_reasoning_level_label(eff) if eff else "未指定")
+        preview = json.dumps(info["preview_payload"], ensure_ascii=False) if info["preview_payload"] else "{}"
+        table.add_row(
+            role_key,
+            info["model_ref"] or info["model_name"] or "未配置",
+            info["effective_preset"],
+            eff_label,
+            source_labels.get(info["source"], info["source"]),
+            preview,
+        )
+
+    console.print(f"[dim]全局默认：{global_label} | 会话统一：{session_label}[/dim]")
+    console.print(table)
+    custom_levels = state["custom_levels"]
+    if custom_levels:
+        console.print(f"[dim]可用自定义档位：{', '.join(custom_levels)}[/dim]")
+    console.print(
+        "[dim]用法: /think | /think <强度> | /think <role> <强度> | "
+        "/think opus=max,fast=off | /think reset[/dim]"
+    )
+
+
+def show_model_reasoning_detail(config: Config, model_name: str) -> None:
+    model = config.models[model_name]
+    profile = config.get_model_reasoning_profile(model_name)
+    lines = [
+        f"模型：{model_name} ({model.provider} / {model.model_name or ''})",
+        f"协议预设：{profile.preset}",
+        f"默认强度：{get_reasoning_level_label(profile.default_effort)}",
+        f"自定义字段路径：{profile.field or '（使用预设默认）'}",
+        f"自定义/覆写映射：{json.dumps(profile.values, ensure_ascii=False) if profile.values else '（无）'}",
+        "",
+        "各档位注入预览：",
+    ]
+    preview_levels = list(STANDARD_REASONING_LEVELS) + profile.custom_level_names()
+    for lvl in preview_levels:
+        payload = preview_reasoning_payload(
+            profile,
+            lvl,
+            provider=model.provider,
+            base_url=model.base_url or "",
+            model_name=model.model_name or "",
+            fallback_effort=None,
+        )
+        lines.append(f"  {lvl}: {json.dumps(payload, ensure_ascii=False) if payload else '{}'}")
+    console.print(Panel(
+        Text("\n".join(lines)),
+        title=Text(f"模型思考配置 · {model_name}", style="bold cyan"),
+        title_align="left",
+        border_style="cyan",
+        box=ROUNDED,
+        padding=(0, 1),
+    ))
+
+
+def _handle_model_think_command(config: Config, session: ChatSession, raw_args: list[str]) -> None:
+    if not raw_args:
+        console.print(
+            "[yellow]用法: /model think <model> [preset <p>|default <lvl>|field <path|clear>|set <lvl> <val>|del <lvl>][/yellow]"
+        )
+        return
+    model_name = raw_args[0]
+    model = config.models.get(model_name)
+    if model is None:
+        console.print(f"[red]配置中未找到模型 '{model_name}'。[/red]")
+        return
+    if len(raw_args) == 1:
+        show_model_reasoning_detail(config, model_name)
+        return
+
+    action = raw_args[1].lower()
+    try:
+        if action == "preset" and len(raw_args) == 3:
+            model.reasoning_preset = normalize_reasoning_preset(raw_args[2], strict=True)
+        elif action == "default" and len(raw_args) == 3:
+            model.reasoning_effort = normalize_reasoning_effort(raw_args[2], strict=True)
+        elif action == "field" and len(raw_args) == 3:
+            val = raw_args[2].strip()
+            if val.lower() in ("clear", "none", "default"):
+                model.reasoning_field = None
+            else:
+                model.reasoning_field = validate_reasoning_field(val, required=True)
+        elif action == "set" and len(raw_args) >= 4:
+            lvl_raw = raw_args[2].strip()
+            if lvl_raw.lower() == "default" or not lvl_raw:
+                raise ValueError("档位名不能为空或使用保留词 'default'。")
+            lvl_key = lvl_raw.lower() if lvl_raw.lower() in STANDARD_REASONING_LEVELS else lvl_raw
+            val_raw = " ".join(raw_args[3:]).strip()
+            values = dict(model.reasoning_values or {})
+            values[lvl_key] = None if val_raw.lower() == "null" else parse_reasoning_value(val_raw)
+            model.reasoning_values = values
+        elif action == "del" and len(raw_args) == 3:
+            target = raw_args[2].strip()
+            values = dict(model.reasoning_values or {})
+            if target in values:
+                values.pop(target)
+            elif target.lower() in values:
+                values.pop(target.lower())
+            else:
+                console.print(f"[yellow]模型 '{model_name}' 未定义映射项 '{target}'。[/yellow]")
+                return
+            model.reasoning_values = values
+        else:
+            console.print(
+                "[yellow]用法: /model think <model> [preset <p>|default <lvl>|field <path|clear>|set <lvl> <val>|del <lvl>][/yellow]"
+            )
+            return
+    except ValueError as exc:
+        console.print(f"配置无效：{exc}", style="red", markup=False)
+        return
+
+    save_config(config)
+    session.coordinator.reload_agents()
+    console.print(f"[green]已更新模型 '{model_name}' 的思考配置。[/green]")
+    show_model_reasoning_detail(config, model_name)
+
+
+def _apply_think_spec(session: ChatSession, spec: str) -> None:
+    has_global, global_effort, role_overrides = parse_cli_think_spec(spec, VALID_ROLES)
+    if has_global:
+        session.set_reasoning_effort(global_effort)
+    for role_key, eff in role_overrides.items():
+        session.set_reasoning_effort(eff, role=role_key)
 
 
 def show_credentials_status(config: Config) -> None:
@@ -262,11 +454,14 @@ def _create_session(
     *,
     max_turns: int | None = None,
     interactive: bool | None = None,
+    think_spec: str | None = None,
 ) -> ChatSession:
     """创建会话并应用仅本次会话有效的覆盖项（不修改 config 对象）。"""
     session = ChatSession(config, str(working_dir), max_turns=max_turns, interactive=interactive)
     if auto_approve is not None:
         session.auto_approve = auto_approve
+    if think_spec:
+        _apply_think_spec(session, think_spec)
     return session
 
 
@@ -367,11 +562,19 @@ async def run_interactive(
     working_dir: Path | None = None,
     max_turns: int | None = None,
     no_color: bool = False,
+    think_spec: str | None = None,
 ):
     """运行交互式命令行会话。"""
     stats.reset_session_stats()
     working_dir = working_dir or (Path(config.working_directory) if config.working_directory else Path.cwd())
-    session = _create_session(config, working_dir, auto_approve, max_turns=max_turns, interactive=None)
+    session = _create_session(
+        config,
+        working_dir,
+        auto_approve,
+        max_turns=max_turns,
+        interactive=None,
+        think_spec=think_spec,
+    )
 
     ui.print_banner()
     ui.print_welcome(
@@ -403,12 +606,16 @@ async def run_interactive(
                             session.mode_label,
                             session.auto_approve,
                             session.plan_mode,
+                            reasoning_tag=session.get_reasoning_prompt_tag(),
                             no_color=no_color,
                         )
                     )
                     user_input = raw_input.strip()
                 else:
                     tag_parts = [session.mode_label]
+                    rtag = session.get_reasoning_prompt_tag()
+                    if rtag:
+                        tag_parts.append(rtag)
                     if session.plan_mode:
                         tag_parts.append("规划")
                     if session.auto_approve:
@@ -544,8 +751,58 @@ async def run_interactive(
                             # 就地重建模型客户端，保留当前模式、历史和自动确认状态，并同步单价
                             session.coordinator.reload_agents()
                             stats.configure_pricing(config.get_all_role_pricing())
+                        elif len(parts) >= 2 and parts[1].lower() == "think":
+                            _handle_model_think_command(config, session, parts[2:])
+                        elif len(parts) == 4 and parts[1].lower() == "role-think":
+                            role_name = parts[2].lower()
+                            if role_name not in VALID_ROLES:
+                                console.print(f"[red]无效角色：{role_name}。可选角色：{', '.join(VALID_ROLES)}[/red]")
+                                continue
+                            try:
+                                eff = normalize_reasoning_effort(parts[3], strict=True)
+                            except ValueError as exc:
+                                console.print(f"思考强度无效：{exc}", style="red", markup=False)
+                                continue
+                            config.role_configs[role_name].reasoning_effort = eff
+                            save_config(config)
+                            session.coordinator.reload_agents()
+                            label = get_reasoning_level_label(eff) if eff else "继承默认"
+                            console.print(f"[green]角色 '{role_name}' 的默认思考强度已设为：{label}。[/green]")
                         else:
-                            console.print("[yellow]用法: /model list 或 /model use <role> <model_name>[/yellow]")
+                            console.print(
+                                "[yellow]用法: /model list | /model use <role> <model> | "
+                                "/model think <model> ... | /model role-think <role> <level>[/yellow]"
+                            )
+                    elif command in ("/think", "/reasoning"):
+                        raw_arg = parts[1].strip() if len(parts) > 1 else ""
+                        if not raw_arg:
+                            show_reasoning_status(session)
+                        elif raw_arg.lower() == "reset":
+                            session.reset_reasoning_overrides()
+                            console.print("[green]已重置当前会话的思考强度覆盖。[/green]")
+                        else:
+                            sub_parts = raw_arg.split(maxsplit=1)
+                            if len(sub_parts) == 2 and sub_parts[0].lower() in VALID_ROLES:
+                                role_key = sub_parts[0].lower()
+                                try:
+                                    session.set_reasoning_effort(sub_parts[1], role=role_key)
+                                except ValueError as exc:
+                                    console.print(f"思考强度无效：{exc}", style="red", markup=False)
+                                    continue
+                                new_val = session.role_reasoning_efforts.get(role_key)
+                                msg = (
+                                    f"角色 '{role_key}' 本会话思考强度已设为：{get_reasoning_level_label(new_val)}"
+                                    if new_val
+                                    else f"角色 '{role_key}' 已恢复跟随统一/默认思考强度"
+                                )
+                                console.print(msg, style="green", markup=False)
+                            else:
+                                try:
+                                    _apply_think_spec(session, raw_arg)
+                                except ValueError as exc:
+                                    console.print(f"思考强度参数无效：{exc}", style="red", markup=False)
+                                    continue
+                                show_reasoning_status(session)
                     elif command == "/key":
                         key_parts = user_input.split()
                         if len(key_parts) == 1 or (len(key_parts) == 2 and key_parts[1].lower() == "status"):
@@ -794,6 +1051,7 @@ async def _run_once(
     *,
     max_turns: int | None = None,
     output_format: str = "text",
+    think_spec: str | None = None,
 ) -> int:
     """执行单次非交互请求并在出错时返回非零退出码；支持 JSON 结构化输出。"""
     stats.reset_session_stats()
@@ -806,12 +1064,22 @@ async def _run_once(
             console.quiet = True
             with redirect_stdout(StringIO()):
                 session = _create_session(
-                    config, working_dir, auto_approve, max_turns=max_turns, interactive=False
+                    config,
+                    working_dir,
+                    auto_approve,
+                    max_turns=max_turns,
+                    interactive=False,
+                    think_spec=think_spec,
                 )
                 await session.process_message(prompt)
         else:
             session = _create_session(
-                config, working_dir, auto_approve, max_turns=max_turns, interactive=False
+                config,
+                working_dir,
+                auto_approve,
+                max_turns=max_turns,
+                interactive=False,
+                think_spec=think_spec,
             )
             await session.process_message(prompt)
         session.save_to_store()
@@ -825,6 +1093,10 @@ async def _run_once(
                 "error": session.last_error,
                 "elapsed_seconds": round(time.time() - started_at, 3),
                 "stats": stats.get_session_stats().to_dict(),
+                "reasoning": {
+                    "session_effort": session.reasoning_effort,
+                    "role_overrides": dict(session.role_reasoning_efforts),
+                },
                 "files_created": list(session.work_history.files_created),
                 "files_modified": list(session.work_history.files_modified),
                 "files_deleted": list(session.work_history.files_deleted),
@@ -923,6 +1195,14 @@ def main():
         help="仅本次会话设置最大轮数（0 表示交互不限、非交互默认 50；正整数为硬上限）",
     )
     parser.add_argument(
+        "--think",
+        "--reasoning-effort",
+        dest="think",
+        type=str,
+        default=None,
+        help="仅本次会话设置思考强度（如 high、max、off、opus=max,fast=off 或自定义值）",
+    )
+    parser.add_argument(
         "--output-format",
         choices=["text", "json"],
         default="text",
@@ -956,6 +1236,17 @@ def main():
         else:
             console.print(f"[red]{err}[/red]")
         sys.exit(2)
+
+    if args.think is not None:
+        try:
+            parse_cli_think_spec(args.think, VALID_ROLES)
+        except ValueError as exc:
+            err = f"--think 参数无效：{exc}"
+            if is_json:
+                _emit_json_error(err)
+            else:
+                console.print(err, style="red", markup=False)
+            sys.exit(2)
 
     if args.init:
         create_sample_config()
@@ -1007,27 +1298,27 @@ def main():
         prompt = f"{prompt}\n\n---\n{stdin_text}" if prompt else stdin_text
 
     if prompt:
+        run_kwargs: dict = {"max_turns": args.max_turns}
         if is_json:
-            exit_code = asyncio.run(
-                _run_once(config, working_dir, args.yes, prompt, max_turns=args.max_turns, output_format="json")
-            )
-        else:
-            exit_code = asyncio.run(_run_once(config, working_dir, args.yes, prompt, max_turns=args.max_turns))
+            run_kwargs["output_format"] = "json"
+        if args.think is not None:
+            run_kwargs["think_spec"] = args.think
+        exit_code = asyncio.run(_run_once(config, working_dir, args.yes, prompt, **run_kwargs))
         if exit_code != 0:
             sys.exit(exit_code)
     else:
         if is_json:
             _emit_json_error("--output-format json 仅支持非交互模式（请提供 prompt 或管道输入）。")
             sys.exit(2)
-        asyncio.run(
-            run_interactive(
-                config,
-                auto_approve=args.yes,
-                working_dir=working_dir,
-                max_turns=args.max_turns,
-                no_color=no_color,
-            )
-        )
+        inter_kwargs: dict = {
+            "auto_approve": args.yes,
+            "working_dir": working_dir,
+            "max_turns": args.max_turns,
+            "no_color": no_color,
+        }
+        if args.think is not None:
+            inter_kwargs["think_spec"] = args.think
+        asyncio.run(run_interactive(config, **inter_kwargs))
 
 
 if __name__ == "__main__":

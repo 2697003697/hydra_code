@@ -218,8 +218,8 @@ class LeaderArchitectureTests(IsolatedAsyncioTestCase):
         self.assertIn("[客观执行账单]", d1_res)
         self.assertIn("a.txt", d1_res)
 
-        pro_system = pro_stream.await_args.kwargs["messages"][0].content
-        self.assertIn("a.txt", pro_system)
+        pro_user = pro_stream.await_args.kwargs["messages"][1].content
+        self.assertIn("a.txt", pro_user)
 
         round3_msgs = opus_stream.await_args_list[2].kwargs["messages"]
         d2_res = [m for m in round3_msgs if m.role == Role.TOOL and m.tool_call_id == "d2"][0].content
@@ -285,10 +285,13 @@ class LeaderArchitectureTests(IsolatedAsyncioTestCase):
         ][0].content
         self.assertIn("[无进展预警]", after_r1)
 
-        # Escalation switched to pro with previous ledger and feedback.
-        pro_sys = pro_stream.await_args_list[0].kwargs["messages"][0].content
-        self.assertIn("前序尝试执行账单", pro_sys)
-        self.assertIn("take over", pro_sys)
+        # Escalation switched to pro with previous ledger and feedback in USER message.
+        pro_msgs = pro_stream.await_args_list[0].kwargs["messages"]
+        self.assertEqual(pro_msgs[0].role, Role.SYSTEM)
+        self.assertEqual(pro_msgs[1].role, Role.USER)
+        pro_user = pro_msgs[1].content
+        self.assertIn("前序尝试执行账单", pro_user)
+        self.assertIn("take over", pro_user)
 
         # Hard cap reached at MAX_TOTAL_REVISIONS (3).
         after_r4 = [
@@ -378,3 +381,42 @@ class LeaderArchitectureTests(IsolatedAsyncioTestCase):
         self.assertEqual(guarded[3].tool_call_id, "c1")
         self.assertIn("已为控制上下文长度而截断", guarded[3].content)
         self.assertEqual(len(guarded), len(long_msgs))
+
+    async def test_leader_worker_system_prefix_is_stable_across_tasks(self):
+        d1 = ToolCall("t1", "delegate_task", {
+            "worker_role": "fast",
+            "task_description": "first task alpha",
+            "target_files": ["a.py"],
+        })
+        d2 = ToolCall("t2", "delegate_task", {
+            "worker_role": "fast",
+            "task_description": "second task beta",
+            "target_files": ["b.py"],
+        })
+        opus, _ = make_agent(
+            ModelRole.OPUS,
+            reply(None, d1),
+            reply(None, d2),
+            reply(None, ToolCall("fin", "finish_task", {"summary": "done"})),
+        )
+        fast, fast_stream = make_agent(
+            ModelRole.FAST,
+            reply(None, ToolCall("wa", "write_file", {"file_path": "a.py", "content": "a"})),
+            reply("alpha done"),
+            reply(None, ToolCall("wb", "write_file", {"file_path": "b.py", "content": "b"})),
+            reply("beta done"),
+        )
+        leader = self.make_leader(opus, fast)
+        await leader.execute("build two modules", context="SHARED_REPO_CONTEXT")
+
+        first_msgs = fast_stream.await_args_list[0].kwargs["messages"]
+        second_msgs = fast_stream.await_args_list[2].kwargs["messages"]
+        self.assertEqual(first_msgs[0].role, Role.SYSTEM)
+        self.assertEqual(second_msgs[0].role, Role.SYSTEM)
+        self.assertEqual(first_msgs[0].content, second_msgs[0].content)
+        self.assertIn("SHARED_REPO_CONTEXT", first_msgs[0].content)
+        self.assertNotIn("first task alpha", first_msgs[0].content)
+        self.assertNotIn("second task beta", second_msgs[0].content)
+        self.assertIn("first task alpha", first_msgs[1].content)
+        self.assertIn("second task beta", second_msgs[1].content)
+        self.assertIn("完成 task_1", second_msgs[1].content)

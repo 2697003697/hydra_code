@@ -16,6 +16,8 @@ from .clients.base import Message, Role, TokenUsage, ToolCall
 from .codebase.context import WorkHistory
 from .memory import ConversationMemory, KeyDecision, MemoryMessage, MessageType
 
+_VALID_ROLE_KEYS = frozenset({"fast", "pro", "sonnet", "opus"})
+
 SESSIONS_DIR_NAME = ".hydra-code-sessions"
 MAX_SAVED_SESSIONS = 30
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
@@ -439,9 +441,18 @@ def _load_and_validate_session_file(path: Path) -> Optional[dict[str, Any]]:
         return None
     if not isinstance(data, dict):
         return None
-    for key in ("session_id", "updated_at", "mode", "working_dir", "leader_role"):
+    for key in ("session_id", "updated_at", "mode", "working_dir", "leader_role", "reasoning_effort"):
         if not _is_valid_opt_str(data.get(key)):
             return None
+    role_efforts = data.get("role_reasoning_efforts")
+    if role_efforts is not None:
+        if not isinstance(role_efforts, dict):
+            return None
+        for r_key, r_val in role_efforts.items():
+            if not isinstance(r_key, str) or r_key.lower() not in _VALID_ROLE_KEYS:
+                return None
+            if not isinstance(r_val, str):
+                return None
     if not _validate_messages(data.get("messages")):
         return None
     if not _validate_work_history(data.get("work_history")):

@@ -876,73 +876,74 @@ class ParallelCollaborator:
                     f"（每模块最多 {MAX_HELP_CALLS_PER_MODULE} 次；可用角色: {', '.join(other_roles)}）。"
                 )
     
+            # 静态角色、规则、协作协议与共享上下文固定在 SYSTEM，动态模块信息后置到 USER 以复用前缀缓存
             if self.domain == "content":
+                system_prompt = f"""你是专业内容创作者，角色是 {task.role.value}。
+用户需求: {user_request}
+{tech_stack_instruction}
+
+协作工具协议:
+{collab_protocol}
+
+共享工作区上下文:
+{context}
+
+通用要求:
+1. 确保内容风格统一
+2. 遵循大纲结构
+3. 使用 write_file 将内容保存为 Markdown 文件"""
                 prompt = f"""撰写以下章节。
-                
-                用户需求: {user_request}
-                你的任务: {module.description}
-                章节名: {module.name}
-                要点: {module.interface}
-                目标文件: {target_files_text}
-                {tech_stack_instruction}
-                
-                上下文:
-                {context}
-                
-                共享协作状态 (注意避免文件冲突):
-                {shared_ctx_info}
-                
-                协作工具协议:
-                {collab_protocol}
-                
-                要求:
-                1. 确保内容风格统一
-                2. 遵循大纲结构
-                3. 使用 write_file 将内容保存为 Markdown 文件 ({module.name}.md)
-                
-                请使用工具完成创作。"""
-    
+
+章节名: {module.name}
+你的任务: {module.description}
+要点: {module.interface}
+目标文件: {target_files_text}
+推荐文件名: {module.name}.md
+
+共享协作状态 (注意避免文件冲突):
+{shared_ctx_info}
+
+请使用工具完成创作。"""
+
                 messages = [
-                    Message(role=Role.SYSTEM, content=f"你是专业内容创作者，角色是 {task.role.value}。负责撰写 {module.name}。"),
+                    Message(role=Role.SYSTEM, content=system_prompt),
                     Message(role=Role.USER, content=prompt)
                 ]
             else:
+                system_prompt = f"""你是 {task.role.value} 模型，负责实现并行协作分配的代码模块。你可以使用工作区工具与协作工具。
+用户需求: {user_request}
+{tech_stack_instruction}
+
+{get_shell_syntax_rules()}
+
+协作工具协议:
+{collab_protocol}
+
+共享工作区上下文:
+{context}
+
+通用要求:
+1. 实现完整的代码
+2. 遵循接口定义
+3. 使用工具读取/写入文件"""
                 prompt = f"""实现以下模块。
-                
-                用户需求: {user_request}
-                你的任务: {module.description}
-                模块名: {module.name}
-                接口定义: {module.interface}
-                目标文件: {target_files_text}
-                {tech_stack_instruction}
-                
-                依赖接口:
-                {interface_info}
-                
-                上下文:
-                {context}
-                
-                共享协作状态 (注意避免文件冲突):
-                {shared_ctx_info}
-                
-                协作工具协议:
-                {collab_protocol}
-                
-                要求:
-                1. 实现完整的代码
-                2. 遵循接口定义
-                3. 使用工具读取/写入文件 (推荐文件名: {module.name}.py 或对应后缀)
-                
-                请使用工具完成代码实现。"""
-    
+
+模块名: {module.name}
+你的任务: {module.description}
+接口定义: {module.interface}
+目标文件: {target_files_text}
+推荐文件名: {module.name}.py 或对应后缀
+
+依赖接口:
+{interface_info}
+
+共享协作状态 (注意避免文件冲突):
+{shared_ctx_info}
+
+请使用工具完成代码实现。"""
+
                 messages = [
-                    Message(
-                        role=Role.SYSTEM,
-                        content=(
-                            f"你是 {task.role.value} 模型，负责实现 {module.name} 模块。你可以使用工作区工具与协作工具。\n\n"
-                            f"{get_shell_syntax_rules()}"
-                        ),
-                    ),
+                    Message(role=Role.SYSTEM, content=system_prompt),
                     Message(role=Role.USER, content=prompt)
                 ]
             
@@ -1139,34 +1140,34 @@ class ParallelCollaborator:
         discoveries_text = self.state.format_discoveries() or "（无）"
         changes_list = self.state.get_changes()
         changes_text = "\n".join(f"- {c}" for c in changes_list[-20:]) if changes_list else "（无）"
+        repair_system = f"""你是专家，负责诊断并修复失败的模块。首先分析问题。
+用户需求: {user_request}
+
+{get_shell_syntax_rules()}
+
+共享工作区上下文:
+{context}"""
         analysis_prompt = f"""分析 {module.name} 模块失败的原因。
-        
-        用户需求: {user_request}
-        模块描述: {module.description}
-        接口定义: {module.interface}
-        
-        之前的客观执行账单:
-        {prev_ledger}
-        
-        之前的错误日志:
-        {chr(10).join(task.issues) if task.issues else '达到最大迭代次数'}
 
-        本轮已完成变更:
-        {changes_text}
+模块描述: {module.description}
+接口定义: {module.interface}
 
-        各模块已共享发现:
-        {discoveries_text}
-        
-        上下文:
-        {context}
-        
-        请简要分析失败原因，并提出具体的修复计划。不要写代码，只分析。"""
-        
+之前的客观执行账单:
+{prev_ledger}
+
+之前的错误日志:
+{chr(10).join(task.issues) if task.issues else '达到最大迭代次数'}
+
+本轮已完成变更:
+{changes_text}
+
+各模块已共享发现:
+{discoveries_text}
+
+请简要分析失败原因，并提出具体的修复计划。不要写代码，只分析。"""
+
         messages = [
-            Message(
-                role=Role.SYSTEM,
-                content=f"你是专家，负责诊断并修复失败的模块。首先分析问题。\n\n{get_shell_syntax_rules()}",
-            ),
+            Message(role=Role.SYSTEM, content=repair_system),
             Message(role=Role.USER, content=analysis_prompt)
         ]
         
@@ -1311,18 +1312,21 @@ class ParallelCollaborator:
         ledger_text = _format_run_ledger(record)
         extra_files = f"\n\n相关文件预览:\n{preloaded}" if preloaded else ""
 
+        helper_system = (
+            f"你是 {helper_role.value} 专家，提供有事实依据的只读技术协助。\n"
+            "你可以使用本地只读工具（read_file/search_code/list_directory 等）进一步核查，禁止修改文件。\n\n"
+            f"工作区上下文:\n{context}"
+        )
         prompt = (
-            f"你的同事（{module.name} / {task.role.value}）在实现模块时遇到阻碍，请基于事实协助解决。\n"
-            f"你可以使用本地只读工具（read_file/search_code/list_directory 等）进一步核查，禁止修改文件。\n\n"
+            f"你的同事（{module.name} / {task.role.value}）在实现模块时遇到阻碍，请基于事实协助解决。\n\n"
             f"求助问题: {question}\n\n"
             f"求助者当前客观账单:\n{ledger_text}\n\n"
             f"已共享发现:\n{discoveries_text}"
             f"{extra_files}\n\n"
-            f"工作区上下文:\n{context}\n\n"
             "请给出具体、可执行的解决方案或代码建议。"
         )
         messages = [
-            Message(role=Role.SYSTEM, content=f"你是 {helper_role.value} 专家，提供有事实依据的只读技术协助。"),
+            Message(role=Role.SYSTEM, content=helper_system),
             Message(role=Role.USER, content=prompt),
         ]
         readonly_defs = [

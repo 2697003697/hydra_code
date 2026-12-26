@@ -1128,28 +1128,31 @@ class LeaderCollaborator:
             extra_sections.append(f"Leader 移交与审查意见：\n{handoff_note}")
         extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
 
-        system_prompt = f"""你是 {task.assigned_to.value}。
-Leader 分配给你一个任务：
+        # 静态上下文固定在 SYSTEM 以保护同角色多子任务前缀缓存，动态任务与移交信息统一放在 USER
+        system_prompt = f"""你是 {task.assigned_to.value} 执行角色，负责高质量完成 Leader 委派的具体子任务。
+工作目录: {self.working_dir}
+用户原始请求：{self.user_request}
+
+{get_shell_syntax_rules()}
+
+当前工作区上下文：
+{self.context}
+
+请使用工作区工具完成具体任务，并简要汇报改动、验证结果与遗留问题。
+"""
+        user_prompt = f"""Leader 分配给你一个子任务：
 {task.description}
 
 目标文件范围: {target_text}
 验收标准: {criteria_text}
-用户的原始请求：{self.user_request}
-工作目录: {self.working_dir}
 
 本轮已有变更（避免冲突或重复修改）:
-{self._build_shared_changes_text()}
+{self._build_shared_changes_text()}{extra_block}
 
-{get_shell_syntax_rules()}
-
-当前上下文：
-{self.context}{extra_block}
-
-请使用工具完成任务，并简要汇报改动、验证结果与遗留问题。
-"""
+请开始执行任务。"""
         return [
             Message(role=Role.SYSTEM, content=system_prompt),
-            Message(role=Role.USER, content="开始执行任务。"),
+            Message(role=Role.USER, content=user_prompt),
         ]
 
     def _format_worker_return(self, task: SubTask, record: RunRecord, raw_text: str) -> str:

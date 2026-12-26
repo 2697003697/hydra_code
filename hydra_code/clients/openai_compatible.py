@@ -16,6 +16,12 @@ import openai
 from openai import AsyncOpenAI, AsyncAzureOpenAI
 
 from .base import BaseClient, Message, Role, TokenUsage, ToolCall, ToolDefinition
+from ..reasoning import (
+    ReasoningProfile,
+    get_reasoning_effort_override,
+    normalize_reasoning_effort,
+    resolve_reasoning_injection,
+)
 
 
 DEFAULT_AZURE_API_VERSION = "2024-05-01-preview"
@@ -31,14 +37,24 @@ class OpenAICompatibleClient(BaseClient):
         provider: str = "openai",
         request_timeout: Optional[float] = None,
         api_version: Optional[str] = None,
+        *,
+        reasoning_profile: Optional[ReasoningProfile] = None,
+        reasoning_effort: Optional[str] = None,
+        reasoning_fallback_effort: Optional[str] = "high",
     ):
         self.base_url = base_url
         self.model_name = model_name
         self.enable_reasoning = enable_reasoning
         self.provider = provider.lower()
         self.api_version = (api_version or "").strip() or DEFAULT_AZURE_API_VERSION
+        self.reasoning_profile = reasoning_profile or ReasoningProfile()
+        self.reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+        self.reasoning_fallback_effort = normalize_reasoning_effort(reasoning_fallback_effort)
         self._supports_stream_options: bool = True
         self._supports_enable_thinking: bool = True
+        self._reasoning_disabled: bool = False
+        self._downgraded_high_efforts: set[str] = set()
+        self._supports_temperature: bool = True
         timeout_val = float(request_timeout) if request_timeout and request_timeout > 0 else 120.0
         self.request_timeout = timeout_val
         self.retry_delays: tuple[float, ...] = (1.0, 2.0, 4.0)
@@ -78,18 +94,91 @@ class OpenAICompatibleClient(BaseClient):
         except Exception:
             pass
 
-    def _apply_reasoning_params(self, kwargs: dict[str, Any]) -> None:
-        """统一为非流式与流式请求注入思考模式参数。"""
-        if not self.enable_reasoning:
-            return
-        # DeepSeek 思考模式参数
-        if self.provider == "deepseek" or "api.deepseek.com" in self.base_url.lower():
-            kwargs["reasoning_effort"] = "high"
-        # 其他兼容服务商通过 extra_body 开启思考模式（不支持时会自动降级）
-        elif self._supports_enable_thinking:
-            kwargs["extra_body"] = {
-                "enable_thinking": True,
-            }
+    def set_reasoning_effort(self, effort: Optional[str]) -> None:
+        """原地更新客户端默认思考强度，无需重建 HTTP 连接池。"""
+        self.reasoning_effort = normalize_reasoning_effort(effort)
+
+    def _strip_reasoning_kwargs(self, kwargs: dict[str, Any], meta: dict[str, Any]) -> None:
+        for key in meta.get("top_keys") or ():
+            kwargs.pop(key, None)
+        extra_keys = meta.get("extra_keys") or ()
+        if extra_keys and isinstance(kwargs.get("extra_body"), dict):
+            extra = dict(kwargs["extra_body"])
+            for key in extra_keys:
+                extra.pop(key, None)
+            if extra:
+                kwargs["extra_body"] = extra
+            else:
+                kwargs.pop("extra_body", None)
+
+    def _apply_reasoning_params(
+        self,
+        kwargs: dict[str, Any],
+        *,
+        effort_override: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """按模型思考配置与当前覆盖强度为请求注入参数，并返回降级跟踪元数据。"""
+        if not self._supports_temperature:
+            kwargs.pop("temperature", None)
+        empty_meta: dict[str, Any] = {
+            "effective_preset": "",
+            "effective_effort": None,
+            "field": "",
+            "top_keys": [],
+            "extra_keys": [],
+            "from_override": False,
+        }
+        if not self.enable_reasoning or self._reasoning_disabled:
+            return empty_meta
+
+        ctx_override = get_reasoning_effort_override()
+        from_override = effort_override is not None or ctx_override is not None
+        chosen = effort_override if effort_override is not None else ctx_override
+        if chosen is None:
+            chosen = self.reasoning_effort
+        fallback = None if from_override else self.reasoning_fallback_effort
+
+        norm_chosen = normalize_reasoning_effort(chosen)
+        if norm_chosen and norm_chosen.lower() in self._downgraded_high_efforts:
+            chosen = "high"
+
+        top_level, extra_body, meta = resolve_reasoning_injection(
+            self.reasoning_profile,
+            chosen,
+            provider=self.provider,
+            base_url=self.base_url,
+            model_name=self.model_name,
+            fallback_effort=fallback,
+        )
+        eff = meta.get("effective_effort")
+        if eff and str(eff).lower() in self._downgraded_high_efforts:
+            top_level, extra_body, meta = resolve_reasoning_injection(
+                self.reasoning_profile,
+                "high",
+                provider=self.provider,
+                base_url=self.base_url,
+                model_name=self.model_name,
+                fallback_effort=None,
+            )
+        if not self._supports_enable_thinking and "enable_thinking" in extra_body:
+            return empty_meta
+
+        meta["from_override"] = from_override
+        applied_top: list[str] = []
+        for k, v in top_level.items():
+            kwargs[k] = v
+            applied_top.append(k)
+        applied_extra: list[str] = []
+        if extra_body:
+            existing_extra = kwargs.get("extra_body")
+            merged = dict(existing_extra) if isinstance(existing_extra, dict) else {}
+            for k, v in extra_body.items():
+                merged[k] = v
+                applied_extra.append(k)
+            kwargs["extra_body"] = merged
+        meta["top_keys"] = applied_top
+        meta["extra_keys"] = applied_extra
+        return meta
 
     def _convert_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         result = []
@@ -256,23 +345,98 @@ class OpenAICompatibleClient(BaseClient):
         except (TypeError, ValueError, OverflowError):
             return None
 
-    async def _create_with_retry(self, kwargs: dict[str, Any]) -> Any:
+    @staticmethod
+    def _is_param_rejection_error(err: Exception, lower_err: str) -> bool:
+        status = getattr(err, "status_code", None)
+        if status in (400, 422):
+            return True
+        return any(
+            token in lower_err
+            for token in (
+                "400",
+                "422",
+                "invalid",
+                "unknown",
+                "unsupported",
+                "unrecognized",
+                "extra_forbidden",
+                "not allowed",
+                "not supported",
+                "bad request",
+            )
+        )
+
+    async def _create_with_retry(
+        self,
+        kwargs: dict[str, Any],
+        *,
+        reasoning_meta: Optional[dict[str, Any]] = None,
+    ) -> Any:
         attempt = 0
         started = time.monotonic()
+        meta = dict(reasoning_meta) if reasoning_meta else None
+        downgraded_this_call = False
         while True:
             try:
                 return await self._client.chat.completions.create(**kwargs)
             except Exception as e:
                 error_msg = str(e)
                 lower_err = error_msg.lower()
+                is_param_err = self._is_param_rejection_error(e, lower_err)
                 if "stream_options" in kwargs and "stream_options" in lower_err:
                     self._supports_stream_options = False
                     kwargs.pop("stream_options", None)
                     continue
-                if "extra_body" in kwargs and "enable_thinking" in lower_err:
-                    self._supports_enable_thinking = False
-                    kwargs.pop("extra_body", None)
+                if (
+                    is_param_err
+                    and "temperature" in kwargs
+                    and "temperature" in lower_err
+                    and any(
+                        tok in lower_err
+                        for tok in ("unsupported", "not support", "only", "invalid", "reasoning", "thinking", "does not support")
+                    )
+                ):
+                    self._supports_temperature = False
+                    kwargs.pop("temperature", None)
                     continue
+                if meta and (meta.get("top_keys") or meta.get("extra_keys")) and is_param_err:
+                    eff = str(meta.get("effective_effort") or "").lower()
+                    injected_keys = [
+                        str(k).lower()
+                        for k in (*(meta.get("top_keys") or ()), *(meta.get("extra_keys") or ()))
+                    ]
+                    field_tail = str(meta.get("field") or "").split(".")[-1].lower()
+                    if (
+                        eff in ("xhigh", "max")
+                        and not downgraded_this_call
+                        and any(
+                            tok in lower_err
+                            for tok in (*injected_keys, "reasoning", "effort", "enum", "invalid", "xhigh", "max")
+                        )
+                    ):
+                        downgraded_this_call = True
+                        self._strip_reasoning_kwargs(kwargs, meta)
+                        self._downgraded_high_efforts.add(eff)
+                        meta = self._apply_reasoning_params(kwargs, effort_override="high")
+                        continue
+                    match_tokens = set(injected_keys) | {
+                        "enable_thinking",
+                        "reasoning_effort",
+                        "thinking_budget",
+                        "extra_body",
+                        "extra inputs",
+                    }
+                    if field_tail:
+                        match_tokens.add(field_tail)
+                    if any(tok in lower_err for tok in match_tokens if tok):
+                        self._strip_reasoning_kwargs(kwargs, meta)
+                        if "enable_thinking" in injected_keys:
+                            self._supports_enable_thinking = False
+                        # off 档位拒绝（如接口不支持 reasoning_effort="none"）不应永久禁用后续高档位
+                        if eff != "off":
+                            self._reasoning_disabled = True
+                        meta = None
+                        continue
                 if self._is_retryable_error(e) and attempt < len(self.retry_delays):
                     base_delay = self.retry_delays[attempt]
                     retry_after = self._parse_retry_after(e)
@@ -301,6 +465,8 @@ class OpenAICompatibleClient(BaseClient):
         tools: Optional[list[ToolDefinition]] = None,
         max_tokens: int = 4096,
         temperature: float = 0.0,
+        *,
+        reasoning_effort: Optional[str] = None,
     ) -> Message:
         converted_messages = self._convert_messages(messages)
         converted_tools = self._convert_tools(tools)
@@ -315,9 +481,9 @@ class OpenAICompatibleClient(BaseClient):
         if converted_tools:
             kwargs["tools"] = converted_tools
         
-        self._apply_reasoning_params(kwargs)
+        reasoning_meta = self._apply_reasoning_params(kwargs, effort_override=reasoning_effort)
 
-        response = await self._create_with_retry(kwargs)
+        response = await self._create_with_retry(kwargs, reasoning_meta=reasoning_meta)
 
         if not response.choices:
             return Message(role=Role.ASSISTANT, content=None)
@@ -354,6 +520,8 @@ class OpenAICompatibleClient(BaseClient):
         on_content: Optional[Callable[[str], None]] = None,
         on_thinking: Optional[Callable[[str], None]] = None,
         on_tool_update: Optional[Callable[[str, str], None]] = None,
+        *,
+        reasoning_effort: Optional[str] = None,
     ) -> Message:
         converted_messages = self._convert_messages(messages)
         converted_tools = self._convert_tools(tools)
@@ -371,9 +539,9 @@ class OpenAICompatibleClient(BaseClient):
         if self._supports_stream_options:
             kwargs["stream_options"] = {"include_usage": True}
         
-        self._apply_reasoning_params(kwargs)
+        reasoning_meta = self._apply_reasoning_params(kwargs, effort_override=reasoning_effort)
 
-        stream = await self._create_with_retry(kwargs)
+        stream = await self._create_with_retry(kwargs, reasoning_meta=reasoning_meta)
 
         content_parts: list[str] = []
         thinking_parts: list[str] = []
@@ -481,6 +649,10 @@ def create_client(
     provider: str = "openai",
     request_timeout: Optional[float] = None,
     api_version: Optional[str] = None,
+    *,
+    reasoning_profile: Optional[ReasoningProfile] = None,
+    reasoning_effort: Optional[str] = None,
+    reasoning_fallback_effort: Optional[str] = "high",
 ) -> BaseClient:
     return OpenAICompatibleClient(
         api_key=api_key,
@@ -490,4 +662,7 @@ def create_client(
         provider=provider,
         request_timeout=request_timeout,
         api_version=api_version,
+        reasoning_profile=reasoning_profile,
+        reasoning_effort=reasoning_effort,
+        reasoning_fallback_effort=reasoning_fallback_effort,
     )

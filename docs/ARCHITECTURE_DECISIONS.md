@@ -452,3 +452,44 @@ flowchart TD
    - 若将 Token 统计、检查点计数与看板秒表都绑定到“整轮结束”或“后端主动推送帧”，在模型长思考/工具静默期间界面会显得卡死；通过 `stats.listen_stats_updates()` `ContextVar` 回调实时推送 `stats_update`，并将协作看板计时改为后端提供 `active`/`elapsed` 锚点、前端本地 1 秒 `setInterval` 原地更新 DOM 文本，同时支持看板自由折叠并保留用户折叠与日志展开偏好。
 5. **在工具 Schema 与全模式系统提示词统一注入 Windows PowerShell 5.1 约束**：
    - 仅在单一入口提示容易在 Auto/Leader/Worker/Parallel 切换时失效；将 `get_shell_syntax_rules()` 集中维护在 `command_tools.py`，同步注入 `RunCommandTool` 参数说明与全部协作模式系统提示词，从源头减少 `&&`/`||`、POSIX 参数等跨 shell 语法错误。
+
+---
+
+## 27. 多 Agent 局限性思辨、KV Cache 前缀工程与确定性 Harness 边界
+
+针对社区对多 Agent 架构的典型质疑（“过量 Token 消耗、注意力分散、上下文互相污染、破坏前缀缓存、纯提示词注入治标不治本”），结合行业工程复盘（Cognition *Don't Build Multi-Agents*、Anthropic *Building Effective Agents*）与 Hydra Code 的源码实践，将核心立场与工程对策记录如下（可直接用于论文论证与答辩回应）：
+
+1. **客观承认多 Agent 的五类真实缺陷，不将其包装为“全面优于单模型”**：
+   - **用户参与度下降**：若追求“一句话黑盒跑完整个项目”，用户会丧失对需求边界与架构取舍的掌控感。Hydra Code 通过将人保留在高杠杆决策节点（`/plan` 先调研出方案再审批、Leader 按需 `ask_user` 澄清、敏感/高危操作确认、`LoopDetector` 停滞交还裁决）实现人在回路（Human-in-the-loop）。
+   - **重复执行与总控微管理干扰**：群聊式共享上下文或总控逐步插嘴会打散子 Agent 注意力。Hydra Code 采用“粗粒度派发 + 独立上下文闭环 + 客观验收”，总控一次性给出目标、`target_files` 与 `acceptance_criteria`，执行期间不干预子 Agent 推理流，并通过冲突拆批、资源锁与写范围守卫从程序侧消除重复与越界写入。
+   - **上下文堆积与污染两难**：若将全部原始工具输出堆回总控，总控迅速上下文爆炸；若完全不汇总，子 Agent 又容易接口割裂。同时单模型在超长跨模块任务中同样存在 Context Rot（上下文腐化）与全程旗舰单价问题。Hydra Code 的折中方案是**分层信息压缩**：子 Agent 吸收脏乱的试错过程，仅向总控返回程序核实的客观执行账单（`RunRecord`）与头尾保留的精简汇报。
+   - **跨 Agent 的 KV Cache 失效成本**：不同模型/服务商无法共享 KV Cache；单模型连续多轮工具调用往往能保持高前缀缓存命中率。因此 Hydra Code **坚持“单模型优先”的混合路由**：`Auto` 将简单和强耦合任务直接分流至单模型以最大化缓存命中与低延迟，仅在复杂度或模块独立性确实需要时才启用 Leader 或 Parallel。
+   - **纯 Prompt 注入治标不治本**：提示词只是软引导，确定性运行时机制（Harness）才是兜底。Hydra Code 的核心约束由程序硬逻辑承担——包括客观执行账单、写范围拦截与资源锁、窗口感知 Token 预算与自动压缩、超长输出落盘分页以及两级 `LoopDetector`。
+
+2. **面向 Prompt Cache 的静态前缀重排实践（`leader.py` / `parallel.py`）**：
+   - 此前自检发现一处真实的缓存缺陷：Leader 的 `_build_worker_messages()` 与 Parallel 的 `_execute_module()` / `_repair_module()` / `_handle_help_tool()` 曾将每次变化的任务描述、模块名、`shared_changes` 等动态字段放在 `SYSTEM` 消息开头，而把跨任务共享且篇幅最大的仓库上下文与 Shell 规则放在其后，导致同角色连续执行多个子任务时共享前缀无法命中缓存。
+   - 本次统一执行 **“静态前缀前置到 `SYSTEM`、动态指令后置到 `USER`”** 重排：
+     - `LeaderCollaborator._build_worker_messages()`：`SYSTEM` 固定为角色定位、工作目录、用户原始请求、Shell 约束与工作区上下文；`USER` 承载子任务描述、`target_files`、验收标准、`_shared_changes` 以及返工/升级移交信息。
+     - `ParallelCollaborator`：`_execute_module()`（`content` / `coding`）、`_repair_module()` 与 `_handle_help_tool()` 均移除 `SYSTEM` 中因模块/求助而异的动态字段，使同角色多个模块或连续修复/求助调用的 `SYSTEM` 前缀逐字节一致，为上游服务端前缀缓存复用创造条件。
+
+---
+
+## 28. 可自定义模型思考程度架构：统一档位抽象、自定义字段映射与分级覆盖
+
+在多厂商 OpenAI 兼容接入场景中，推理强度参数并无统一协议标准（OpenAI/DeepSeek/Azure 使用顶层 `reasoning_effort`，Qwen/vLLM 使用 `extra_body.enable_thinking`，百炼/硅基流动组合 `enable_thinking` + `thinking_budget`，智谱/豆包/Anthropic 兼容网关使用 `extra_body.thinking` 嵌套对象）。若把参数格式硬编码在客户端里，既无法按任务动态调节成本与推理深度，也难以适配新模型或中转站。
+
+1. **三层解耦模型（`hydra_code/reasoning.py`）**：
+   - **模型层（决定“怎么发”与“有哪些自定义档位”）**：在 `ModelProfile`（及内联 `RoleConfig`）中定义 `reasoning_preset`（7 种预设含 `auto` 与 `custom`）、`reasoning_effort`（模型默认）、`reasoning_field`（支持顶层键、点号嵌套与 `extra_body` 多键合并）及 `reasoning_values`（可添加自定义档位名与 JSON 值，显式 `null` 表示省略该字段）。`validate_reasoning_field()` 强制拦截 `model`、`messages`、`tools`、`stream`、`max_tokens` 等核心协议键，避免误配破坏请求结构。
+   - **角色层（决定“长期默认用多高”）**：`RoleConfig.reasoning_effort` 独立于模型协议保存角色永久默认，允许同一模型在不同梯队角色上使用不同默认强度（例如 `opus` 默认 `max`、`fast` 默认 `off`）；YAML 序列化对无覆盖角色保持简写字符串，仅在存在覆盖时写入字典以保持配置可读。
+   - **会话层（决定“本次对话临时怎么调”）**：CLI（`--think`、`/think`）与 Web 底栏胶囊（一级统一调节 + 二级「按角色分别设定 ▸」展开面板）均按 `会话角色 > 会话统一 > 角色默认 > 模型默认 > 全局默认` 解析并支持会话级原子持久化，临时调节不会污染全局 `~/.hydra-code`。
+
+2. **`"default"` 与厂商 `"auto"` 语义隔离**：
+   - 部分推理接口（如豆包）自身接受 `"auto"` 作为有效的思考取值，若将 `"auto"` 用作“继承默认”哨兵会导致无法透传。因此系统严格约定仅 `None` / `""` / `"default"` 表示继承，将 `"auto"` 等其他非空字符串完整保留为厂商值或自定义强度。
+
+3. **内部辅助调用隔离与两级 400 自动降级**：
+   - 通过 `ContextVar` 实现的 `use_reasoning_effort_override("off")` 在 Auto 路由分类与 `/compact` 对话压缩期间单次强制关闭思考，避免高思考档位拖慢低价值辅助调用；Web 模型连通性测试同样显式关闭思考。
+   - `OpenAICompatibleClient` 支持 `set_reasoning_effort()` 原地热切换（无需重建连接池），并在 `_create_with_retry()` 中提供面向 400/422 的保守降级：自动剔除与推理模型冲突的 `temperature`、`xhigh`/`max` 不受支持时先回退至 `high` 并记住该模型本会话状态、仍被拒绝时剥离注入的思考字段；且拒绝 `off`（如接口不支持 `reasoning_effort="none"`）时仅当次剥离，不会永久禁用后续高档位请求。
+
+4. **CLI 与 Web 交互对称性与体验细节**：
+   - 在添加/编辑模型时同步内嵌独立的「思考模式配置」区块（自动推断联动、自定义字段与自定义强度行、实时 JSON 参数预览），从配置源头定义协议与自定义档位，保存后 Web 角色映射、底栏胶囊与 CLI `/think` / `/model list` 自动同步。
+   - 同步将 Web 端 AI 消息显示名称统一由 `"助手"` 改为 `"hydra"`，保持品牌与命令行人设一致。

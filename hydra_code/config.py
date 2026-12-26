@@ -14,6 +14,15 @@ from typing import Any, Optional
 import yaml
 
 from .credentials import credential_store, is_valid_secret_ref
+from .reasoning import (
+    INHERIT_REASONING_LEVEL,
+    ReasoningProfile,
+    normalize_reasoning_effort,
+    normalize_reasoning_preset,
+    parse_reasoning_values_map,
+    preview_reasoning_payload,
+    validate_reasoning_field,
+)
 
 
 def _parse_bool(value: Any, default: bool) -> bool:
@@ -119,6 +128,10 @@ class RoleConfig:
     request_timeout: Optional[float] = None
     context_window: Optional[int] = None
     api_version: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    reasoning_preset: str = "auto"
+    reasoning_field: Optional[str] = None
+    reasoning_values: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -138,6 +151,10 @@ class ModelProfile:
     request_timeout: Optional[float] = None
     context_window: Optional[int] = None
     api_version: Optional[str] = None
+    reasoning_preset: str = "auto"
+    reasoning_effort: Optional[str] = None
+    reasoning_field: Optional[str] = None
+    reasoning_values: dict[str, Any] = field(default_factory=dict)
 
 
 VALID_ROLES: tuple[str, ...] = ("fast", "pro", "sonnet", "opus")
@@ -183,6 +200,8 @@ class Config:
     max_turns: int = 0
     request_timeout: Optional[float] = None
     auto_compact: bool = True
+    # 全局默认思考强度；None 表示不全局指定（继承模型或角色配置）
+    default_reasoning_effort: Optional[str] = "high"
 
     def __post_init__(self):
         # 确保四大核心角色项都存在，并丢弃未受支持的旧角色键
@@ -334,6 +353,136 @@ class Config:
                 return model.api_version.strip()
         return None
 
+    def get_model_reasoning_profile(self, model_name: str) -> ReasoningProfile:
+        model = self.models.get(model_name)
+        if not model:
+            return ReasoningProfile()
+        return ReasoningProfile(
+            preset=normalize_reasoning_preset(model.reasoning_preset),
+            default_effort=normalize_reasoning_effort(model.reasoning_effort),
+            field=model.reasoning_field,
+            values=dict(model.reasoning_values or {}),
+        )
+
+    def get_role_reasoning_profile(self, role: str) -> ReasoningProfile:
+        """优先读取绑定模型的思考协议配置，内联角色则使用自身字段。"""
+        cfg = self.role_configs.get(role.lower())
+        if not cfg:
+            return ReasoningProfile()
+        if cfg.use_model:
+            model = self.models.get(cfg.use_model)
+            if model:
+                return ReasoningProfile(
+                    preset=normalize_reasoning_preset(model.reasoning_preset),
+                    default_effort=normalize_reasoning_effort(model.reasoning_effort),
+                    field=model.reasoning_field,
+                    values=dict(model.reasoning_values or {}),
+                )
+            return ReasoningProfile()
+        return ReasoningProfile(
+            preset=normalize_reasoning_preset(cfg.reasoning_preset),
+            default_effort=normalize_reasoning_effort(cfg.reasoning_effort),
+            field=cfg.reasoning_field,
+            values=dict(cfg.reasoning_values or {}),
+        )
+
+    def get_all_custom_reasoning_levels(self) -> list[str]:
+        """汇总模型库中定义的全部自定义思考强度名称。"""
+        result: list[str] = []
+        seen: set[str] = set()
+        for model in self.models.values():
+            profile = self.get_model_reasoning_profile(model.name)
+            for name in profile.custom_level_names():
+                key = name.lower()
+                if key not in seen:
+                    seen.add(key)
+                    result.append(name)
+        for cfg in self.role_configs.values():
+            if not cfg.use_model:
+                profile = self.get_role_reasoning_profile(cfg.role)
+                for name in profile.custom_level_names():
+                    key = name.lower()
+                    if key not in seen:
+                        seen.add(key)
+                        result.append(name)
+        return result
+
+    def resolve_role_reasoning_state(
+        self,
+        role: str,
+        *,
+        session_effort: Optional[str] = None,
+        session_role_efforts: Optional[dict[str, str]] = None,
+    ) -> dict[str, Any]:
+        """按 会话角色 > 会话统一 > 角色默认 > 模型默认 > 全局默认 解析角色思考状态。"""
+        from .reasoning import PRESET_SPECS, infer_reasoning_preset
+
+        role_key = role.lower()
+        cfg = self.role_configs.get(role_key)
+        model_ref = (cfg.use_model or "") if cfg else ""
+        model = self.models.get(model_ref) if model_ref else None
+        _, base_url, model_name, provider, _ = self.get_role_config(role_key)
+        profile = self.get_role_reasoning_profile(role_key)
+        effective_preset = (
+            infer_reasoning_preset(provider or "openai", base_url, model_name)
+            if profile.preset == "auto"
+            else profile.preset
+        )
+        supported = effective_preset != "none"
+
+        norm_session_role = None
+        if session_role_efforts and role_key in session_role_efforts:
+            norm_session_role = normalize_reasoning_effort(session_role_efforts.get(role_key))
+        norm_session = normalize_reasoning_effort(session_effort)
+        role_default = normalize_reasoning_effort(cfg.reasoning_effort) if cfg else None
+        model_default = normalize_reasoning_effort(model.reasoning_effort) if model else None
+        global_default = normalize_reasoning_effort(self.default_reasoning_effort)
+
+        if norm_session_role is not None:
+            effective_effort = norm_session_role
+            source = "session_role"
+        elif norm_session is not None:
+            effective_effort = norm_session
+            source = "session"
+        elif role_default is not None:
+            effective_effort = role_default
+            source = "role"
+        elif model_default is not None:
+            effective_effort = model_default
+            source = "model"
+        elif global_default is not None:
+            effective_effort = global_default
+            source = "global"
+        else:
+            effective_effort = None
+            source = "none"
+
+        preview = preview_reasoning_payload(
+            profile,
+            effective_effort,
+            provider=provider or "openai",
+            base_url=base_url or "",
+            model_name=model_name or "",
+            fallback_effort=None,
+        )
+        spec_field = PRESET_SPECS[effective_preset]["field"] if effective_preset in PRESET_SPECS else ""
+        return {
+            "role": role_key,
+            "model_ref": model_ref,
+            "model_name": model_name or "",
+            "preset": profile.preset,
+            "effective_preset": effective_preset,
+            "field": profile.field or spec_field,
+            "supported": supported,
+            "effective_effort": effective_effort,
+            "source": source,
+            "session_override": norm_session_role,
+            "role_default": role_default,
+            "model_default": model_default,
+            "custom_levels": profile.custom_level_names(),
+            "preview_payload": preview,
+        }
+
     def get_configured_roles(self) -> list[str]:
         """返回所有已完成配置的角色名称列表。"""
         return [role for role in self.role_configs.keys() if self.has_role_configured(role)]
@@ -381,6 +530,15 @@ def load_config() -> Config:
     return config
 
 
+def _parse_optional_reasoning_field(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    try:
+        return validate_reasoning_field(raw, required=False)
+    except ValueError:
+        return None
+
+
 def parse_config(data: dict) -> Config:
     """将 YAML 字典解析并校验为 Config 对象。"""
     if not isinstance(data, dict):
@@ -413,6 +571,10 @@ def parse_config(data: dict) -> Config:
                     if isinstance(model_data.get("api_version"), str)
                     else None
                 ),
+                reasoning_preset=normalize_reasoning_preset(model_data.get("reasoning_preset")),
+                reasoning_effort=normalize_reasoning_effort(model_data.get("reasoning_effort")),
+                reasoning_field=_parse_optional_reasoning_field(model_data.get("reasoning_field")),
+                reasoning_values=parse_reasoning_values_map(model_data.get("reasoning_values")),
             )
 
     role_configs: dict[str, RoleConfig] = {}
@@ -429,11 +591,13 @@ def parse_config(data: dict) -> Config:
                     use_model=role_data.strip() or None,
                 )
             elif isinstance(role_data, dict):
-                # 内联格式：角色名: { provider, api_key_ref, base_url, model_name, max_tokens }
                 raw_ref = role_data.get("api_key_ref")
                 api_key_ref = raw_ref.strip() if is_valid_secret_ref(raw_ref) else None
+                raw_use_model = role_data.get("use_model")
+                use_model = raw_use_model.strip() or None if isinstance(raw_use_model, str) else None
                 role_configs[role_key] = RoleConfig(
                     role=role_key,
+                    use_model=use_model,
                     provider=str(role_data.get("provider") or "openai"),
                     api_key_ref=api_key_ref,
                     base_url=role_data.get("base_url"),
@@ -450,12 +614,20 @@ def parse_config(data: dict) -> Config:
                         if isinstance(role_data.get("api_version"), str)
                         else None
                     ),
+                    reasoning_effort=normalize_reasoning_effort(role_data.get("reasoning_effort")),
+                    reasoning_preset=normalize_reasoning_preset(role_data.get("reasoning_preset")),
+                    reasoning_field=_parse_optional_reasoning_field(role_data.get("reasoning_field")),
+                    reasoning_values=parse_reasoning_values_map(role_data.get("reasoning_values")),
                 )
 
     raw_mode = data.get("default_work_mode") or "fast"
     default_work_mode = str(raw_mode).strip().lower() or "fast"
     raw_dir = data.get("working_directory")
     working_directory = str(raw_dir).strip() if isinstance(raw_dir, str) and raw_dir.strip() else None
+    if "default_reasoning_effort" in data:
+        default_reasoning_effort = normalize_reasoning_effort(data.get("default_reasoning_effort"))
+    else:
+        default_reasoning_effort = "high"
 
     return Config(
         default_work_mode=default_work_mode,
@@ -469,6 +641,7 @@ def parse_config(data: dict) -> Config:
         max_turns=_parse_non_negative_int(data.get("max_turns"), 0),
         request_timeout=_parse_optional_positive_float(data.get("request_timeout")),
         auto_compact=_parse_bool(data.get("auto_compact"), True),
+        default_reasoning_effort=default_reasoning_effort,
     )
 
 
@@ -493,6 +666,10 @@ def save_config(config: Config) -> None:
         data["request_timeout"] = config.request_timeout
     if not config.auto_compact:
         data["auto_compact"] = False
+    if config.default_reasoning_effort is None:
+        data["default_reasoning_effort"] = INHERIT_REASONING_LEVEL
+    elif config.default_reasoning_effort != "high":
+        data["default_reasoning_effort"] = config.default_reasoning_effort
 
     if config.models:
         data["models"] = {}
@@ -526,13 +703,42 @@ def save_config(config: Config) -> None:
                 model_data["context_window"] = model.context_window
             if model.api_version:
                 model_data["api_version"] = model.api_version
+            if model.reasoning_preset and model.reasoning_preset != "auto":
+                model_data["reasoning_preset"] = model.reasoning_preset
+            if model.reasoning_effort:
+                model_data["reasoning_effort"] = model.reasoning_effort
+            if model.reasoning_field:
+                model_data["reasoning_field"] = model.reasoning_field
+            if model.reasoning_values:
+                model_data["reasoning_values"] = dict(model.reasoning_values)
             data["models"][name] = model_data
 
     for role_name, role_config in config.role_configs.items():
         if role_name not in VALID_ROLES:
             continue
         if role_config.use_model:
-            data["roles"][role_name] = role_config.use_model
+            has_overrides = bool(
+                role_config.reasoning_effort
+                or role_config.max_tokens
+                or (role_config.request_timeout is not None and role_config.request_timeout > 0)
+                or (role_config.context_window is not None and role_config.context_window > 0)
+                or role_config.api_version
+            )
+            if not has_overrides:
+                data["roles"][role_name] = role_config.use_model
+            else:
+                role_data = {"use_model": role_config.use_model}
+                if role_config.max_tokens:
+                    role_data["max_tokens"] = role_config.max_tokens
+                if role_config.request_timeout is not None and role_config.request_timeout > 0:
+                    role_data["request_timeout"] = role_config.request_timeout
+                if role_config.context_window is not None and role_config.context_window > 0:
+                    role_data["context_window"] = role_config.context_window
+                if role_config.api_version:
+                    role_data["api_version"] = role_config.api_version
+                if role_config.reasoning_effort:
+                    role_data["reasoning_effort"] = role_config.reasoning_effort
+                data["roles"][role_name] = role_data
         else:
             role_data: dict[str, Any] = {}
             if role_config.api_key_ref and is_valid_secret_ref(role_config.api_key_ref):
@@ -561,6 +767,14 @@ def save_config(config: Config) -> None:
                 role_data["context_window"] = role_config.context_window
             if role_config.api_version:
                 role_data["api_version"] = role_config.api_version
+            if role_config.reasoning_preset and role_config.reasoning_preset != "auto":
+                role_data["reasoning_preset"] = role_config.reasoning_preset
+            if role_config.reasoning_effort:
+                role_data["reasoning_effort"] = role_config.reasoning_effort
+            if role_config.reasoning_field:
+                role_data["reasoning_field"] = role_config.reasoning_field
+            if role_config.reasoning_values:
+                role_data["reasoning_values"] = dict(role_config.reasoning_values)
             if not role_data:
                 continue
             if role_config.provider != "openai":
@@ -611,6 +825,7 @@ auto_approve: false
 # auto_compact: true   # 达到上下文窗口预算 80% 时自动压缩历史对话
 # request_timeout: 120 # 全局默认请求超时（秒），可在模型或角色上覆盖
 # max_turns: 0         # 0 表示交互模式不设轮数硬上限（依赖环路检测）；非交互模式默认 50 轮
+# default_reasoning_effort: high # 全局默认思考强度（default/off/low/medium/high/xhigh/max 或自定义值）
 
 # 角色映射：按“轻量经济 → 旗舰统筹”四级梯队引用下方 models 中的模型名，也支持内联完整参数。
 roles:
@@ -630,6 +845,12 @@ models:
     max_tokens: 4096
     # context_window: 128000  # 可选：显式指定上下文窗口 Token 数
     # request_timeout: 120    # 可选：覆盖全局请求超时（秒）
+    # reasoning_preset: "auto" # 可选：auto / reasoning_effort / enable_thinking / thinking_budget / thinking_object / none / custom
+    # reasoning_effort: "high" # 可选：该模型默认思考强度
+    # reasoning_field: "extra_body" # 可选：自定义字段路径（支持点号嵌套或 extra_body 对象合并）
+    # reasoning_values:        # 可选：各档位与自定义强度映射值
+    #   low: { enable_thinking: true, thinking_budget: 2048 }
+    #   deep: { enable_thinking: true, thinking_budget: 24576 }
     # 可选：每百万 Token 单价（配置后 /stats 与 --output-format json 会核算估算费用）
     # input_price_per_1m: 0.27
     # output_price_per_1m: 1.10

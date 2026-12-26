@@ -206,6 +206,23 @@
                   <button
                     type="button"
                     class="pill-select"
+                    id="thinkMenuBtn"
+                    aria-haspopup="menu"
+                    aria-expanded="false"
+                    title="切换会话思考强度（支持统一与按角色展开配置）"
+                  >
+                    <span id="thinkPillLabel">思考 · 默认</span>
+                    <svg class="pill-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M6 9l6 6 6-6"/>
+                    </svg>
+                  </button>
+                  <div class="popover-menu popover-menu-right think-popover hidden" id="thinkMenu" role="menu" aria-label="思考强度设置"></div>
+                </div>
+
+                <div class="pill-wrap">
+                  <button
+                    type="button"
+                    class="pill-select"
                     id="collabMenuBtn"
                     aria-haspopup="menu"
                     aria-expanded="false"
@@ -310,6 +327,70 @@
                 </label>
               </div>
 
+              <div class="thinking-config-box" id="mReasoningBox">
+                <div class="thinking-config-head">
+                  <span class="thinking-config-title">思考模式配置</span>
+                  <span class="chip chip-cyan" id="mReasoningAutoHint">自动识别</span>
+                </div>
+                <div class="form-grid">
+                  <label>
+                    <span>思考协议预设</span>
+                    <select id="mReasoningPreset" class="control control-sm">
+                      <option value="auto">自动识别</option>
+                      <option value="reasoning_effort">reasoning_effort（顶层字段）</option>
+                      <option value="enable_thinking">enable_thinking（布尔开关）</option>
+                      <option value="thinking_budget">thinking_budget（开关 + 预算）</option>
+                      <option value="thinking_object">thinking 对象（type + budget_tokens）</option>
+                      <option value="none">不支持思考（不发送参数）</option>
+                      <option value="custom">完全自定义字段</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>模型默认思考强度</span>
+                    <select id="mReasoningEffort" class="control control-sm">
+                      <option value="">跟随角色/全局默认</option>
+                      <option value="off">关闭 (off)</option>
+                      <option value="low">低 (low)</option>
+                      <option value="medium">中 (medium)</option>
+                      <option value="high">高 (high)</option>
+                      <option value="xhigh">极高 (xhigh)</option>
+                      <option value="max">最大 (max)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="thinking-sub-hint" id="mReasoningPresetDesc"></div>
+                <button type="button" class="link-btn thinking-map-toggle" id="mReasoningAdvancedToggle">
+                  <span id="mReasoningAdvancedLabel">展开自定义字段与档位映射 ▸</span>
+                </button>
+                <div id="mReasoningMappingPanel" class="thinking-mapping-panel hidden">
+                  <label>
+                    <span>自定义字段路径（留空则使用预设默认）</span>
+                    <input type="text" id="mReasoningField" class="control control-sm mono-input" placeholder="如 reasoning_effort、extra_body.thinking.type 或 extra_body">
+                  </label>
+                  <div class="thinking-sub-hint">支持 JSON 值（如 true、8192、{"enable_thinking":true,"thinking_budget":8192}），填 null 表示该档位不发送字段，留空表示沿用预设默认值。</div>
+                  <div class="reasoning-rows-grid" id="mReasoningStdRows"></div>
+                  <div class="reasoning-custom-head">
+                    <span>自定义思考强度</span>
+                    <button type="button" class="btn btn-xs" id="addCustomReasoningRowBtn">+ 添加自定义强度</button>
+                  </div>
+                  <div class="reasoning-custom-rows" id="mReasoningCustomRows"></div>
+                </div>
+                <div class="reasoning-preview-bar" id="mReasoningPreviewBar">
+                  <div class="reasoning-preview-head">
+                    <span>请求参数预览</span>
+                    <select id="mReasoningPreviewLevel" class="control control-xs">
+                      <option value="off">off</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high" selected>high</option>
+                      <option value="xhigh">xhigh</option>
+                      <option value="max">max</option>
+                    </select>
+                  </div>
+                  <pre class="reasoning-preview-code" id="mReasoningPreview">{}</pre>
+                </div>
+              </div>
+
               <label>
                 <span>备注说明</span>
                 <input type="text" id="mDescription" class="control control-sm" placeholder="可选">
@@ -397,6 +478,18 @@
                 <label>
                   <span>全局超时（秒）</span>
                   <input type="number" id="sTimeout" class="control control-sm" min="1" step="0.5" placeholder="120">
+                </label>
+                <label>
+                  <span>默认思考强度</span>
+                  <select id="sDefaultReasoning" class="control control-sm">
+                    <option value="">不全局指定（继承模型/角色）</option>
+                    <option value="off">关闭 (off)</option>
+                    <option value="low">低 (low)</option>
+                    <option value="medium">中 (medium)</option>
+                    <option value="high">高 (high)</option>
+                    <option value="xhigh">极高 (xhigh)</option>
+                    <option value="max">最大 (max)</option>
+                  </select>
                 </label>
               </div>
               <div class="switch-group">

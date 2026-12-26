@@ -86,7 +86,11 @@ roles:
     model_name: "gpt-4"
 ```
 
-`single_model_mode: true` 时按 `default_work_mode` 选择单模型角色；设为 `false` 时启动自动路由。`provider` 仅用于协议适配（支持 `openai` / `openai-compatible` / `deepseek` / `azure`，其他兼容 OpenAI 接口的服务商统一填 `openai` 并设置 `base_url`）。配置同时支持可选的 `context_window`（窗口 Token 数，未填按模型名推断）、`request_timeout`（请求超时秒数，角色 → 模型 → 全局 → 120s）、`auto_compact`（默认 `true`）及 Azure 专用的 `api_version`。更改配置后可先运行 `hydra --roles` 核对角色映射。
+`single_model_mode: true` 时按 `default_work_mode` 选择单模型角色；设为 `false` 时启动自动路由。`provider` 仅用于协议适配（支持 `openai` / `openai-compatible` / `deepseek` / `azure`，其他兼容 OpenAI 接口的服务商统一填 `openai` 并设置 `base_url`）。配置同时支持可选的 `context_window`（窗口 Token 数，未填按模型名推断）、`request_timeout`（请求超时秒数，角色 → 模型 → 全局 → 120s）、`auto_compact`（默认 `true`）、Azure 专用的 `api_version`，以及模型/角色/全局思考强度配置（`default_reasoning_effort`、`reasoning_preset`、`reasoning_effort`、`reasoning_field`、`reasoning_values`）：
+
+- 支持标准档位 `default`（继承）/ `off` / `low` / `medium` / `high` / `xhigh` / `max` 以及模型级自定义强度名和会话级临时值（字符串、数值、布尔、JSON 对象）。
+- 协议预设支持 `auto`、`reasoning_effort`、`enable_thinking`、`thinking_budget`、`thinking_object`、`none`、`custom`；`reasoning_field` 支持点号嵌套路径与 `extra_body` 多键合并（禁止覆盖 `model`/`messages`/`tools`/`stream` 等核心协议字段）。
+- 生效优先级为：`会话角色 > 会话统一 > 角色默认 > 模型默认 > 全局默认`；无覆盖的角色仍保持简写字符串 `fast: deepseek-official`，有角色级 `reasoning_effort` 等覆盖时使用 `{ use_model: ..., reasoning_effort: ... }`。更改配置后可先运行 `hydra --roles` 核对角色映射。
 
 ## 使用方法
 
@@ -105,6 +109,10 @@ hydra -d ./demo "解释这个项目的目录结构"
 
 # 非交互模式显式限制最大轮数（0 表示交互不限、非交互默认 50）
 hydra --max-turns 30 "修复失败的测试"
+
+# 仅本次会话指定思考强度（支持统一档位或按角色批量覆盖）
+hydra --think high "分析性能瓶颈"
+hydra --think opus=max,fast=off "设计并实现模块拆分"
 
 # 非交互结构化 JSON 评测输出（含响应、分角色 Token、费用与文件变更）
 hydra --output-format json "解释 @README.md"
@@ -146,9 +154,9 @@ hydra web -d ./demo -p 8765 --no-browser
 
 工作台与 CLI 共享同一套多模型协作引擎，主要能力包括：
 
-- **可视化模型与凭据中心（左下角设置弹窗，`Ctrl+,`）**：整合「模型与凭据」「角色映射」「全局参数」「统计与变更」四个标签页，支持增删改模型库、掩码录入密钥（本机加密存储或 `env:` 引用）、一键测试连通性、四级角色映射、开关式全局参数以及分角色 Token、缓存命中、估算费用与文件变更统计。
-- **双栏协作工作台与自适应布局**：默认采用温暖亮色主题（支持切换暗色），左侧可自由拖拽调整宽度并支持收起（`Ctrl+B`）管理历史会话（支持当前/全部目录切换、进行中会话实时置顶及跨目录副本恢复）；输入栏外部上方提供工作目录胶囊（点击调用系统资源管理器选择目录，旁配手动输入按钮与 Git/规范文件标签）；主区采用块级增量流式渲染并完整支持 GFM Markdown 表格、未闭合代码块实时成块、暖色渐变粒子运行指示器、右上角 Token 实时同步，以及可自由折叠为最简状态条且实时走秒的 Leader/Parallel 看板、交互式工具审批/Diff/澄清/`/plan` 卡片（支持 `@文件` 自动补全、代码块复制与回到底部）。
-- **直观底栏选择器与四档权限模式**：输入框底栏直接显示当前选中的执行/权限模式与协作策略（`Auto` / `Leader` / `Parallel` / 单模型角色，切换即生效且不误触发发送）。权限模式在 `规划模式 (plan)`（只读调研出方案）、`请求审查 (review)`（常规与高危操作均需确认）、`自动模式 (auto)`（自动放行常规编辑、非高危命令与联网，高危操作与读取敏感文件仍须确认）与 `极速模式 (turbo)`（本会话全部免确认）四档间互斥切换；批准规划方案执行后自动恢复原非规划权限档位。
+- **可视化模型与凭据中心（左下角设置弹窗，`Ctrl+,`）**：整合「模型与凭据」「角色映射」「全局参数」「统计与变更」四个标签页，支持增删改模型库、掩码录入密钥（本机加密存储或 `env:` 引用）、一键测试连通性、在新增/编辑模型表单内直接配置「思考模式配置」（自动识别联动、协议预设、自定义字段与自定义强度行、实时 JSON 参数预览）、四级角色映射（含角色永久默认思考强度与不支持提示）、开关式全局参数（含全局默认思考强度）以及分角色 Token、缓存命中、估算费用与文件变更统计。
+- **双栏协作工作台与自适应布局**：默认采用温暖亮色主题（支持切换暗色），左侧可自由拖拽调整宽度并支持收起（`Ctrl+B`）管理历史会话（支持当前/全部目录切换、进行中会话实时置顶及跨目录副本恢复）；输入栏外部上方提供工作目录胶囊（点击调用系统资源管理器选择目录，旁配手动输入按钮与 Git/规范文件标签）；主区将 AI 消息名称统一展示为 `hydra`，采用块级增量流式渲染并完整支持 GFM Markdown 表格、未闭合代码块实时成块、暖色渐变粒子运行指示器、右上角 Token 实时同步，以及可自由折叠为最简状态条且实时走秒的 Leader/Parallel 看板、交互式工具审批/Diff/澄清/`/plan` 卡片（支持 `@文件` 自动补全、代码块复制与回到底部）。
+- **直观底栏选择器与四档权限模式**：输入框底栏直接显示当前选中的执行/权限模式、思考程度与协作策略（`Auto` / `Leader` / `Parallel` / 单模型角色，切换即生效且不误触发发送）。「思考程度」胶囊在一级菜单提供统一档位与自定义强度快捷输入，二级「按角色分别设定 ▸」展开面板可独立控制 `fast`/`pro`/`sonnet`/`opus` 四个角色并支持一键重置。权限模式在 `规划模式 (plan)`（只读调研出方案）、`请求审查 (review)`（常规与高危操作均需确认）、`自动模式 (auto)`（自动放行常规编辑、非高危命令与联网，高危操作与读取敏感文件仍须确认）与 `极速模式 (turbo)`（本会话全部免确认）四档间互斥切换；批准规划方案执行后自动恢复原非规划权限档位。
 - **四道本地安全护栏**：仅允许绑定回环地址（`127.0.0.1` / `localhost` / `::1`）；启动生成一次性引导令牌并兑换 `HttpOnly; SameSite=Strict` 会话 Cookie；校验 `Host` / `Origin` / `Referer` / `Sec-Fetch-Site` 防御 DNS 重绑定与跨站调用；任何接口、错误与日志均严禁回显完整明文密钥。
 
 ## 协作模式
@@ -219,8 +227,11 @@ Leader 会根据用户意图调整行为：
 | `/new` | 原地开启新会话（重载磁盘配置并保留当前工作目录、轮数与自动确认覆盖参数） |
 | `/roles` | 显示角色梯队配置 |
 | `/config` | 显示当前配置 |
-| `/model list` | 列出模型库 |
+| `/model list` | 列出模型库（含思考协议与自定义档位摘要） |
 | `/model use <role> <model_name>` | 切换角色绑定的模型并保存配置；就地重建客户端，保留当前模式和历史 |
+| `/model think <model> [preset\|default\|field\|set\|del]` | 查看或修改指定模型的思考协议预设、默认强度、自定义字段路径与档位映射 |
+| `/model role-think <role> <level>` | 设置或清除指定角色的永久默认思考强度（`default` 清除） |
+| `/think [强度 \| role 强度 \| opus=max,fast=off \| reset]` | 查看或切换当前会话思考强度（别名 `/reasoning`，支持统一、按角色覆盖与自定义强度） |
 | `/key status` / `set <model>` / `delete <model>` | 查看脱敏凭据状态、安全录入或清除模型 API 密钥（写入本机加密存储，不在配置文件落明文） |
 | `/fast` `/pro` `/sonnet` `/opus` | 切换到对应单模型档位 |
 | `/leader [role]` | 切换到 Leader 主从模式（默认 `opus`） |

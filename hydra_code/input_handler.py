@@ -11,6 +11,7 @@ from typing import Iterable, Optional
 from .codebase.ignore import GitIgnoreMatcher
 from .config import Config
 from .orchestration.roles import ModelRole
+from .reasoning import INHERIT_REASONING_LEVEL, STANDARD_REASONING_LEVELS
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/help", "显示帮助信息"),
@@ -35,7 +36,8 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/leader", "切换到 Leader 主从模式"),
     ("/parallel", "切换到 Parallel 并行模式"),
     ("/auto", "切换到 Auto 自动路由模式"),
-    ("/model", "管理模型绑定（list / use）"),
+    ("/model", "管理模型绑定与思考配置（list / use / think / role-think）"),
+    ("/think", "设置会话思考强度（统一或按角色）"),
     ("/key", "安全管理模型 API 密钥（status / set / delete）"),
     ("/yes", "切换自动确认"),
     ("/exit", "退出程序"),
@@ -66,10 +68,13 @@ def build_prompt_message(
     auto_approve: bool = False,
     plan_mode: bool = False,
     *,
+    reasoning_tag: str = "",
     no_color: bool = False,
 ):
-    """构建带当前模式、规划态与自动确认状态的输入提示符。"""
+    """构建带当前模式、思考覆盖、规划态与自动确认状态的输入提示符。"""
     parts = [mode_label]
+    if reasoning_tag:
+        parts.append(reasoning_tag)
     if plan_mode:
         parts.append("规划")
     if auto_approve:
@@ -157,7 +162,12 @@ class HydraCompleter(Completer):  # type: ignore[misc]
                     current = "" if ends_with_space else parts[1].lower()
                     return [
                         (sub, -len(current), desc)
-                        for sub, desc in (("list", "列出可用模型"), ("use", "切换角色绑定的模型"))
+                        for sub, desc in (
+                            ("list", "列出可用模型"),
+                            ("use", "切换角色绑定的模型"),
+                            ("think", "配置模型思考协议与档位映射"),
+                            ("role-think", "设置角色永久默认思考强度"),
+                        )
                         if sub.startswith(current)
                     ]
                 if len(parts) >= 2 and parts[1].lower() == "use":
@@ -174,6 +184,65 @@ class HydraCompleter(Completer):  # type: ignore[misc]
                             (name, -len(current), profile.model_name or "模型")
                             for name, profile in self.config.models.items()
                             if name.startswith(current)
+                        ]
+                if len(parts) >= 2 and parts[1].lower() == "think":
+                    if (len(parts) == 2 and ends_with_space) or (len(parts) == 3 and not ends_with_space):
+                        current = "" if ends_with_space else parts[2]
+                        return [
+                            (name, -len(current), profile.model_name or "模型")
+                            for name, profile in self.config.models.items()
+                            if name.startswith(current)
+                        ]
+                    if (len(parts) == 3 and ends_with_space) or (len(parts) == 4 and not ends_with_space):
+                        current = "" if ends_with_space else parts[3].lower()
+                        return [
+                            (sub, -len(current), desc)
+                            for sub, desc in (
+                                ("preset", "设置思考协议预设"),
+                                ("default", "设置模型默认思考强度"),
+                                ("field", "设置自定义字段路径"),
+                                ("set", "设置档位映射值"),
+                                ("del", "删除自定义映射项"),
+                            )
+                            if sub.startswith(current)
+                        ]
+                if len(parts) >= 2 and parts[1].lower() == "role-think":
+                    if (len(parts) == 2 and ends_with_space) or (len(parts) == 3 and not ends_with_space):
+                        current = "" if ends_with_space else parts[2].lower()
+                        return [
+                            (role.value, -len(current), "角色名")
+                            for role in ModelRole
+                            if role.value.startswith(current)
+                        ]
+                    if (len(parts) == 3 and ends_with_space) or (len(parts) == 4 and not ends_with_space):
+                        current = "" if ends_with_space else parts[3].lower()
+                        levels = [INHERIT_REASONING_LEVEL, *STANDARD_REASONING_LEVELS, *self.config.get_all_custom_reasoning_levels()]
+                        return [
+                            (lvl, -len(current), "思考强度")
+                            for lvl in levels
+                            if lvl.lower().startswith(current)
+                        ]
+
+            if cmd in ("/think", "/reasoning"):
+                custom = self.config.get_all_custom_reasoning_levels()
+                level_candidates = [INHERIT_REASONING_LEVEL, *STANDARD_REASONING_LEVELS, *custom]
+                if (len(parts) == 1 and ends_with_space) or (len(parts) == 2 and not ends_with_space):
+                    current = "" if ends_with_space else parts[1].lower()
+                    items = [(lvl, "设置统一思考强度") for lvl in level_candidates]
+                    items.append(("reset", "重置所有思考强度覆盖"))
+                    items.extend((role.value, "按角色单独设置") for role in ModelRole)
+                    return [
+                        (val, -len(current), desc)
+                        for val, desc in items
+                        if val.lower().startswith(current)
+                    ]
+                if len(parts) >= 2 and parts[1].lower() in {r.value for r in ModelRole}:
+                    if (len(parts) == 2 and ends_with_space) or (len(parts) == 3 and not ends_with_space):
+                        current = "" if ends_with_space else parts[2].lower()
+                        return [
+                            (lvl, -len(current), "角色思考强度")
+                            for lvl in level_candidates
+                            if lvl.lower().startswith(current)
                         ]
 
             if cmd == "/key":

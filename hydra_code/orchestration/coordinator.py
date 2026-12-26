@@ -25,6 +25,7 @@ from .utils import extract_json as _extract_json
 from ..clients import BaseClient, Message, Role, ToolCall, ToolDefinition, create_client
 from ..codebase import WorkHistory, get_smart_context, load_project_instructions
 from ..config import Config
+from ..reasoning import use_reasoning_effort_override
 from ..tools import ToolRegistry, get_default_tools
 from ..tools.command_tools import get_shell_syntax_rules
 from .. import stats
@@ -153,6 +154,8 @@ class DynamicCoordinator:
         self.config = config
         self.working_dir = working_dir
         self.agents: dict[ModelRole, ModelAgent] = {}
+        self._session_reasoning_effort: Optional[str] = None
+        self._session_role_reasoning_efforts: dict[str, str] = {}
         self.tool_registry = ToolRegistry(auto_approve=config.auto_approve, interactive=interactive)
         for tool in get_default_tools():
             self.tool_registry.register(tool)
@@ -215,11 +218,35 @@ class DynamicCoordinator:
             except RuntimeError:
                 pass
     
+    def apply_reasoning_overrides(
+        self,
+        session_effort: Optional[str],
+        role_efforts: Optional[dict[str, str]] = None,
+    ) -> None:
+        """同步会话级统一与单角色思考强度覆盖到所有已加载客户端。"""
+        self._session_reasoning_effort = session_effort
+        self._session_role_reasoning_efforts = dict(role_efforts or {})
+        for role, agent in self.agents.items():
+            setter = getattr(agent.client, "set_reasoning_effort", None)
+            if not callable(setter):
+                continue
+            resolved = self.config.resolve_role_reasoning_state(
+                role.value,
+                session_effort=self._session_reasoning_effort,
+                session_role_efforts=self._session_role_reasoning_efforts,
+            )
+            setter(resolved["effective_effort"])
+
     def _setup_agents(self):
         for role in ModelRole:
             api_key, base_url, model_name, provider, max_tokens = self.config.get_role_config(role.value)
             
             if api_key and base_url and model_name:
+                resolved = self.config.resolve_role_reasoning_state(
+                    role.value,
+                    session_effort=self._session_reasoning_effort,
+                    session_role_efforts=self._session_role_reasoning_efforts,
+                )
                 client = create_client(
                     api_key=api_key,
                     base_url=base_url,
@@ -227,6 +254,9 @@ class DynamicCoordinator:
                     provider=provider,
                     request_timeout=self.config.get_role_timeout(role.value),
                     api_version=self.config.get_role_api_version(role.value),
+                    reasoning_profile=self.config.get_role_reasoning_profile(role.value),
+                    reasoning_effort=resolved["effective_effort"],
+                    reasoning_fallback_effort=None,
                 )
                 self.agents[role] = ModelAgent(
                     role=role,
@@ -254,20 +284,21 @@ class DynamicCoordinator:
         messages = [Message(role=Role.USER, content=prompt)]
         
         try:
-            response = await self._call_agent(
-                routing_agent, messages, max_tokens=300, use_live_stream=False
-            )
-
-            json_match = _extract_json(response)
-
-            # Fast 未输出合法 JSON 时，如已配置 Pro 则回退重试一次
-            if not json_match and routing_agent.role == ModelRole.FAST and ModelRole.PRO in self.agents:
-                console.print("[dim]Fast模型分析失败，尝试使用Pro模型...[/dim]")
-                pro_agent = self.agents[ModelRole.PRO]
+            with use_reasoning_effort_override("off"):
                 response = await self._call_agent(
-                    pro_agent, messages, max_tokens=300, use_live_stream=False
+                    routing_agent, messages, max_tokens=300, use_live_stream=False
                 )
+
                 json_match = _extract_json(response)
+
+                # Fast 未输出合法 JSON 时，如已配置 Pro 则回退重试一次
+                if not json_match and routing_agent.role == ModelRole.FAST and ModelRole.PRO in self.agents:
+                    console.print("[dim]Fast模型分析失败，尝试使用Pro模型...[/dim]")
+                    pro_agent = self.agents[ModelRole.PRO]
+                    response = await self._call_agent(
+                        pro_agent, messages, max_tokens=300, use_live_stream=False
+                    )
+                    json_match = _extract_json(response)
 
             if json_match:
                 result = json.loads(json_match)

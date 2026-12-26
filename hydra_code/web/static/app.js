@@ -59,6 +59,68 @@ const SINGLE_MODEL_MODES = [
   { id: "opus", label: "Opus", desc: "旗舰统筹档单模型" },
 ];
 
+const STANDARD_REASONING_LEVELS = ["off", "low", "medium", "high", "xhigh", "max"];
+const REASONING_LEVEL_LABELS = {
+  default: "默认",
+  off: "关闭",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最大",
+};
+const PROTECTED_REQUEST_KEYS = new Set([
+  "model", "messages", "tools", "tool_choice", "stream", "stream_options",
+  "max_tokens", "max_completion_tokens", "n", "stop", "response_format",
+]);
+const DEFAULT_REASONING_PRESETS = [
+  { id: "auto", label: "自动识别", description: "按协议类型、接口地址与模型名自动推断思考参数格式", field: "", values: {} },
+  {
+    id: "reasoning_effort",
+    label: "reasoning_effort（顶层字段）",
+    description: "适用于 OpenAI、Azure、DeepSeek 及 Gemini 兼容接口",
+    field: "reasoning_effort",
+    values: { off: "none", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+  },
+  {
+    id: "enable_thinking",
+    label: "enable_thinking（布尔开关）",
+    description: "适用于 Qwen、vLLM 及常见中转站的 extra_body.enable_thinking 开关",
+    field: "extra_body.enable_thinking",
+    values: { off: false, low: true, medium: true, high: true, xhigh: true, max: true },
+  },
+  {
+    id: "thinking_budget",
+    label: "thinking_budget（开关 + 预算）",
+    description: "适用于阿里云百炼、硅基流动等支持 enable_thinking 与 thinking_budget 的接口",
+    field: "extra_body",
+    values: {
+      off: { enable_thinking: false },
+      low: { enable_thinking: true, thinking_budget: 2048 },
+      medium: { enable_thinking: true, thinking_budget: 8192 },
+      high: { enable_thinking: true, thinking_budget: 16384 },
+      xhigh: { enable_thinking: true, thinking_budget: 32768 },
+      max: { enable_thinking: true, thinking_budget: 65536 },
+    },
+  },
+  {
+    id: "thinking_object",
+    label: "thinking 对象（type + budget_tokens）",
+    description: "适用于智谱 GLM、豆包及 Anthropic 兼容网关",
+    field: "extra_body.thinking",
+    values: {
+      off: { type: "disabled" },
+      low: { type: "enabled", budget_tokens: 2048 },
+      medium: { type: "enabled", budget_tokens: 8192 },
+      high: { type: "enabled", budget_tokens: 16384 },
+      xhigh: { type: "enabled", budget_tokens: 32768 },
+      max: { type: "enabled", budget_tokens: 65536 },
+    },
+  },
+  { id: "none", label: "不支持思考（不发送参数）", description: "纯非思考模型，任何档位都不会附加思考参数", field: "", values: {} },
+  { id: "custom", label: "完全自定义字段", description: "自定义顶层字段、点号嵌套路径或 extra_body 多键对象合并", field: "extra_body", values: {} },
+];
+
 const LAYOUT_STORAGE_KEY = "hydra-layout-v2";
 const DEFAULT_LEFT_W = 260;
 const MIN_LEFT_W = 200;
@@ -114,6 +176,9 @@ const appState = {
   monitorTimerId: null,
   todoSnapshot: null,
   modelTests: {},
+  thinkRolesExpanded: false,
+  thinkRoleCustomEditing: {},
+  reasoningMappingExpanded: false,
   layout: {
     leftWidth: DEFAULT_LEFT_W,
     leftCollapsed: false,
@@ -660,7 +725,7 @@ function appendTimelineNode(node) {
   return node;
 }
 
-function createAssistantCard({ streaming = false, roleLabel = "助手" } = {}) {
+function createAssistantCard({ streaming = false, roleLabel = "hydra" } = {}) {
   const card = document.createElement("article");
   card.className = "msg msg-assistant";
   card.innerHTML = `
@@ -741,7 +806,7 @@ function ensureToolPillsBlock(card) {
   return wrap;
 }
 
-function ensureAssistantCard(roleLabel = "助手") {
+function ensureAssistantCard(roleLabel = "hydra") {
   if (!appState.currentAssistant) {
     appState.currentAssistant = createAssistantCard({ streaming: true, roleLabel });
   }
@@ -840,7 +905,7 @@ function renderStoredMessages(messages) {
     if (msg.role === "user") {
       renderUserMessage(msg.content || "");
     } else if (msg.role === "assistant") {
-      const card = createAssistantCard({ streaming: false, roleLabel: "助手" });
+      const card = createAssistantCard({ streaming: false, roleLabel: "hydra" });
       if (msg.reasoning_content) {
         updateAssistantThinking(card, msg.reasoning_content, true);
         card.thinkingBox.open = false;
@@ -1078,8 +1143,320 @@ function sendWs(payload) {
 function closePopovers() {
   $("permMenu").classList.add("hidden");
   $("permMenuBtn").setAttribute("aria-expanded", "false");
+  const thinkMenu = $("thinkMenu");
+  if (thinkMenu) {
+    thinkMenu.classList.add("hidden");
+    $("thinkMenuBtn")?.setAttribute("aria-expanded", "false");
+  }
   $("collabMenu").classList.add("hidden");
   $("collabMenuBtn").setAttribute("aria-expanded", "false");
+}
+
+function getReasoningPresets() {
+  const presets = appState.config?.reasoning_presets;
+  return Array.isArray(presets) && presets.length ? presets : DEFAULT_REASONING_PRESETS;
+}
+
+function getReasoningPresetSpec(id) {
+  return getReasoningPresets().find((p) => p.id === id) || DEFAULT_REASONING_PRESETS[0];
+}
+
+function getReasoningLabel(level) {
+  if (!level || String(level).toLowerCase() === "default") return REASONING_LEVEL_LABELS.default;
+  return REASONING_LEVEL_LABELS[String(level).toLowerCase()] || String(level);
+}
+
+function inferReasoningPresetClient(provider, baseUrl, modelName) {
+  const prov = String(provider || "").trim().toLowerCase();
+  const url = String(baseUrl || "").trim().toLowerCase();
+  const model = String(modelName || "").trim().toLowerCase();
+  if (
+    prov === "deepseek" ||
+    prov === "azure" ||
+    url.includes("api.deepseek.com") ||
+    url.includes("api.openai.com") ||
+    url.includes("generativelanguage.googleapis.com") ||
+    model.startsWith("o1") || model.startsWith("o3") || model.startsWith("o4") || model.startsWith("gpt-5")
+  ) {
+    return "reasoning_effort";
+  }
+  if (url.includes("open.bigmodel.cn") || url.includes("volces.com") || url.includes("ark.cn-")) {
+    return "thinking_object";
+  }
+  return "enable_thinking";
+}
+
+function formatReasoningValueInput(val) {
+  if (val === undefined) return "";
+  if (val === null) return "null";
+  if (typeof val === "string") return val;
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+function parseReasoningValueClient(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string") return raw;
+  const text = raw.trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function setNestedPreview(target, parts, value) {
+  let cursor = target;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const key = parts[i];
+    if (!cursor[key] || typeof cursor[key] !== "object" || Array.isArray(cursor[key])) {
+      cursor[key] = {};
+    }
+    cursor = cursor[key];
+  }
+  cursor[parts[parts.length - 1]] = value;
+}
+
+function buildReasoningPreviewPayload(profile, level, provider, baseUrl, modelName) {
+  const effectivePreset = profile.preset === "auto"
+    ? inferReasoningPresetClient(provider, baseUrl, modelName)
+    : profile.preset;
+  if (effectivePreset === "none" || !level) return {};
+  const spec = getReasoningPresetSpec(effectivePreset);
+  const field = (profile.field || "").trim() || spec.field || "";
+  if (!field) return {};
+
+  const values = profile.values || {};
+  let hasOverride = false;
+  let value = null;
+  if (Object.prototype.hasOwnProperty.call(values, level)) {
+    hasOverride = true;
+    value = values[level];
+  } else {
+    const hitKey = Object.keys(values).find((k) => k.toLowerCase() === level.toLowerCase());
+    if (hitKey !== undefined) {
+      hasOverride = true;
+      value = values[hitKey];
+    }
+  }
+  if (!hasOverride) {
+    const presetVals = spec.values || {};
+    if (Object.prototype.hasOwnProperty.call(presetVals, level.toLowerCase())) {
+      value = presetVals[level.toLowerCase()];
+    } else {
+      const parsed = parseReasoningValueClient(level);
+      if (effectivePreset === "thinking_budget" && field === "extra_body" && typeof parsed === "number" && Number.isInteger(parsed)) {
+        value = { enable_thinking: true, thinking_budget: parsed };
+      } else if (effectivePreset === "thinking_object" && field === "extra_body.thinking" && typeof parsed === "number" && Number.isInteger(parsed)) {
+        value = { type: "enabled", budget_tokens: parsed };
+      } else {
+        value = parsed;
+      }
+    }
+  }
+  if (value === null || value === undefined) return {};
+
+  const out = {};
+  if (field === "extra_body") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const extra = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k && !PROTECTED_REQUEST_KEYS.has(k)) extra[k] = v;
+    }
+    if (Object.keys(extra).length) out.extra_body = extra;
+    return out;
+  }
+  const parts = field.split(".").filter(Boolean);
+  if (!parts.length || PROTECTED_REQUEST_KEYS.has(parts[0])) return {};
+  setNestedPreview(out, parts, value);
+  return out;
+}
+
+function sendReasoningSwitch(payload) {
+  sendWs({ type: "mode_switch", ...payload });
+}
+
+function renderThinkPillAndMenu() {
+  const btn = $("thinkMenuBtn");
+  const menu = $("thinkMenu");
+  const labelEl = $("thinkPillLabel");
+  if (!btn || !menu || !labelEl) return;
+
+  const rState = appState.session?.reasoning || {};
+  const sessionEffort = rState.session_effort || "";
+  const roleOverrides = rState.role_overrides || {};
+  const overrideKeys = Object.keys(roleOverrides);
+  const customLevels = Array.isArray(rState.custom_levels) ? rState.custom_levels : [];
+
+  let pillText = "思考 · 默认";
+  let isCustomActive = false;
+  if (overrideKeys.length) {
+    pillText = `思考 · 按角色 (${overrideKeys.length})`;
+    isCustomActive = true;
+    btn.title = overrideKeys
+      .map((r) => `${r}: ${getReasoningLabel(roleOverrides[r])}`)
+      .join(" | ");
+  } else if (sessionEffort) {
+    pillText = `思考 · ${getReasoningLabel(sessionEffort)}`;
+    isCustomActive = true;
+    btn.title = `当前会话统一思考强度：${getReasoningLabel(sessionEffort)}`;
+  } else {
+    btn.title = `跟随配置默认（全局：${getReasoningLabel(rState.global_default)}）`;
+  }
+  labelEl.textContent = pillText;
+  btn.classList.toggle("think-active", isCustomActive);
+
+  const quickLevels = ["default", ...STANDARD_REASONING_LEVELS];
+  const quickChipsHtml = quickLevels
+    .map((lvl) => {
+      const active = lvl === "default" ? !sessionEffort : sessionEffort === lvl;
+      return `<button type="button" class="think-chip ${active ? "active" : ""}" data-think-level="${escapeHtml(lvl)}">${escapeHtml(getReasoningLabel(lvl))}</button>`;
+    })
+    .join("");
+  const customChipsHtml = customLevels
+    .map((lvl) => {
+      const active = sessionEffort === lvl;
+      return `<button type="button" class="think-chip custom ${active ? "active" : ""}" data-think-level="${escapeHtml(lvl)}">${escapeHtml(lvl)}</button>`;
+    })
+    .join("");
+
+  const rolesInfo = rState.roles || {};
+  const rolesRowsHtml = (appState.config?.valid_roles || ["fast", "pro", "sonnet", "opus"])
+    .map((role) => {
+      const info = rolesInfo[role] || {};
+      const currentOverride = roleOverrides[role] || "";
+      const roleCustomLevels = Array.isArray(info.custom_levels) ? info.custom_levels : [];
+      const modelHint = info.model_ref || info.model_name || "未绑定";
+      const optionValues = ["", ...STANDARD_REASONING_LEVELS, ...roleCustomLevels];
+      if (currentOverride && !optionValues.includes(currentOverride)) {
+        optionValues.push(currentOverride);
+      }
+      const optionsHtml = optionValues
+        .map((val) => {
+          const text = val === ""
+            ? `跟随统一/默认（当前：${info.supported === false ? "不支持" : getReasoningLabel(info.effective_effort)}）`
+            : `${getReasoningLabel(val)}${STANDARD_REASONING_LEVELS.includes(val) ? ` (${val})` : ""}`;
+          return `<option value="${escapeHtml(val)}" ${currentOverride === val ? "selected" : ""}>${escapeHtml(text)}</option>`;
+        })
+        .join("") + `<option value="__custom__">自定义强度...</option>`;
+      const editingCustom = Boolean(appState.thinkRoleCustomEditing[role]);
+      return `
+        <div class="think-role-row">
+          <div class="think-role-row-head">
+            <strong>${escapeHtml(role)}</strong>
+            <span class="think-role-model" title="${escapeHtml(modelHint)}">${escapeHtml(modelHint)}${info.supported === false ? " · 不支持思考" : ""}</span>
+          </div>
+          <select class="control control-xs" data-think-role-select="${escapeHtml(role)}">${optionsHtml}</select>
+          ${editingCustom ? `
+            <div class="think-role-custom-inline">
+              <input type="text" class="control control-xs mono-input" data-think-role-custom-input="${escapeHtml(role)}" value="${escapeHtml(currentOverride)}" placeholder="如 minimal、12000 或 JSON">
+              <button type="button" class="btn btn-xs btn-primary" data-think-role-custom-apply="${escapeHtml(role)}">应用</button>
+            </div>
+          ` : ""}
+        </div>
+      `;
+    })
+    .join("");
+
+  const expanded = Boolean(appState.thinkRolesExpanded);
+  const customInputVal = sessionEffort && !quickLevels.includes(sessionEffort) && !customLevels.includes(sessionEffort)
+    ? sessionEffort
+    : "";
+
+  menu.innerHTML = `
+    <div class="popover-group-label">会话思考强度</div>
+    <div class="think-chip-grid">${quickChipsHtml}${customChipsHtml}</div>
+    <div class="think-custom-row">
+      <input type="text" class="control control-xs mono-input" id="thinkCustomInput" value="${escapeHtml(customInputVal)}" placeholder="自定义强度（如 minimal、12000）">
+      <button type="button" class="btn btn-xs btn-primary" id="thinkCustomApplyBtn">应用</button>
+    </div>
+    <div class="popover-sep"></div>
+    <button type="button" class="think-role-toggle" id="thinkRolesToggle" aria-expanded="${String(expanded)}">
+      <span>按角色分别设定${overrideKeys.length ? ` (${overrideKeys.length})` : ""}</span>
+      <span>${expanded ? "▾" : "▸"}</span>
+    </button>
+    <div class="think-roles-panel ${expanded ? "" : "hidden"}" id="thinkRolesPanel">${rolesRowsHtml}</div>
+    <div class="popover-sep"></div>
+    <div class="think-popover-foot">
+      <button type="button" class="link-btn" id="thinkResetBtn">重置全部为默认</button>
+    </div>
+  `;
+
+  menu.querySelectorAll("[data-think-level]").forEach((chip) => {
+    chip.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const lvl = chip.getAttribute("data-think-level");
+      sendReasoningSwitch({ reasoning_effort: lvl === "default" ? null : lvl });
+    });
+  });
+
+  const applyCustom = () => {
+    const val = $("thinkCustomInput")?.value.trim();
+    if (!val) {
+      showToast("请输入自定义思考强度值。", "error");
+      return;
+    }
+    sendReasoningSwitch({ reasoning_effort: val });
+  };
+  $("thinkCustomApplyBtn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    applyCustom();
+  });
+  $("thinkCustomInput")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      applyCustom();
+    }
+  });
+
+  $("thinkRolesToggle")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    appState.thinkRolesExpanded = !appState.thinkRolesExpanded;
+    renderThinkPillAndMenu();
+  });
+
+  menu.querySelectorAll("[data-think-role-select]").forEach((sel) => {
+    sel.addEventListener("click", (ev) => ev.stopPropagation());
+    sel.addEventListener("change", (ev) => {
+      ev.stopPropagation();
+      const role = sel.getAttribute("data-think-role-select");
+      if (sel.value === "__custom__") {
+        appState.thinkRoleCustomEditing[role] = true;
+        renderThinkPillAndMenu();
+        menu.querySelector(`[data-think-role-custom-input="${role}"]`)?.focus();
+        return;
+      }
+      delete appState.thinkRoleCustomEditing[role];
+      sendReasoningSwitch({
+        role_reasoning_efforts: { [role]: sel.value === "" ? "default" : sel.value },
+      });
+    });
+  });
+
+  menu.querySelectorAll("[data-think-role-custom-apply]").forEach((applyBtn) => {
+    applyBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const role = applyBtn.getAttribute("data-think-role-custom-apply");
+      const val = menu.querySelector(`[data-think-role-custom-input="${role}"]`)?.value.trim() || "";
+      if (!val) {
+        showToast("请输入该角色的自定义思考强度。", "error");
+        return;
+      }
+      delete appState.thinkRoleCustomEditing[role];
+      sendReasoningSwitch({ role_reasoning_efforts: { [role]: val } });
+    });
+  });
+
+  $("thinkResetBtn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    appState.thinkRoleCustomEditing = {};
+    sendReasoningSwitch({ reset_reasoning: true });
+  });
 }
 
 function renderPermPillAndMenu() {
@@ -1270,7 +1647,7 @@ function renderAskUserCard(ev) {
     : "";
   card.innerHTML = `
     <div class="interaction-head">
-      <span>需求确认（${escapeHtml(ev.role || "assistant")}）</span>
+      <span>需求确认（${escapeHtml(ev.role || "hydra")}）</span>
     </div>
     <div>${escapeHtml(ev.question || "")}</div>
     ${optionsHtml}
@@ -1424,7 +1801,7 @@ function handleWsEvent(ev) {
       break;
     }
     case "stream_start": {
-      const card = ensureAssistantCard(appState.session?.mode_label || "助手");
+      const card = ensureAssistantCard(appState.session?.mode_label || "hydra");
       card.streaming = true;
       break;
     }
@@ -1605,7 +1982,7 @@ function handleWsEvent(ev) {
       clearWorkingIndicator();
       stopMonitorTimer();
       if (ev.response && !appState.turnHadStreamContent) {
-        const card = ensureAssistantCard(ev.mode || "助手");
+        const card = ensureAssistantCard(ev.mode || "hydra");
         updateAssistantContent(card, ev.response);
       }
       if (ev.save_error) {
@@ -1714,6 +2091,7 @@ function updateWorkspaceBadges() {
   $("settingsDot").classList.toggle("hidden", !noRoles);
 
   renderPermPillAndMenu();
+  renderThinkPillAndMenu();
   renderCollabPillAndMenu();
 }
 
@@ -1759,6 +2137,9 @@ function renderConfig() {
                   : `测试失败：${escapeHtml(testRes.error)}`
             }</div>`
           : "";
+        const thinkChipLabel = m.reasoning_preset === "none"
+          ? "不支持思考"
+          : `思考:${m.reasoning_preset === "auto" ? `auto→${m.inferred_preset}` : m.reasoning_preset}${m.reasoning_effort ? ` (${getReasoningLabel(m.reasoning_effort)})` : ""}`;
         return `
           <div class="model-card" data-model="${escapeHtml(m.name)}">
             <div class="model-head">
@@ -1767,6 +2148,7 @@ function renderConfig() {
             </div>
             <div class="model-meta">${escapeHtml(m.provider)} · ${escapeHtml(m.model_name)}</div>
             <div class="model-meta">${escapeHtml(m.base_url)}</div>
+            <div><span class="chip">${escapeHtml(thinkChipLabel)}</span></div>
             ${m.description ? `<div class="role-desc">${escapeHtml(m.description)}</div>` : ""}
             <div class="model-actions">
               <button type="button" class="btn btn-xs" data-test-model="${escapeHtml(m.name)}">测试连通</button>
@@ -1789,6 +2171,16 @@ function renderConfig() {
     });
   }
 
+  const presetSelect = $("mReasoningPreset");
+  if (presetSelect) {
+    const prevPreset = presetSelect.value;
+    presetSelect.innerHTML = getReasoningPresets()
+      .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`)
+      .join("");
+    presetSelect.value = prevPreset || "auto";
+  }
+  syncReasoningFormUI();
+
   const rolesWrap = $("rolesFields");
   const modelOptions = [`<option value="">（未绑定）</option>`]
     .concat(models.map((m) => `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)} (${escapeHtml(m.model_name)})</option>`))
@@ -1800,17 +2192,51 @@ function renderConfig() {
         ? `<span class="chip chip-green">已就绪</span>`
         : `<span class="chip">未就绪</span>`;
       return `
-        <div class="role-item">
+        <div class="role-item" data-role-card="${escapeHtml(role)}">
           <div class="role-item-head"><strong>${escapeHtml(role)}</strong>${badge}</div>
           <div class="role-desc">${escapeHtml(ROLE_DESCRIPTIONS[role] || "")}</div>
           <select class="control control-sm" data-role-select="${escapeHtml(role)}">${modelOptions}</select>
+          <div class="role-think-wrap">
+            <span class="role-think-label">角色默认思考强度</span>
+            <select class="control control-sm" data-role-think-select="${escapeHtml(role)}"></select>
+            <div class="role-think-hint hidden" data-role-think-hint="${escapeHtml(role)}">该模型已设为不支持思考，不发送思考参数</div>
+          </div>
         </div>
       `;
     })
     .join("");
+
+  const populateRoleThinkSelect = (role, modelName, currentVal) => {
+    const thinkSel = rolesWrap.querySelector(`[data-role-think-select="${role}"]`);
+    const hintEl = rolesWrap.querySelector(`[data-role-think-hint="${role}"]`);
+    if (!thinkSel) return;
+    const model = models.find((m) => m.name === modelName);
+    const customLevels = model && Array.isArray(model.custom_levels) ? model.custom_levels : [];
+    const unsupported = model
+      ? (model.reasoning_preset === "none")
+      : false;
+    const opts = [{ value: "", label: "跟随模型/全局默认" }]
+      .concat(STANDARD_REASONING_LEVELS.map((l) => ({ value: l, label: `${getReasoningLabel(l)} (${l})` })))
+      .concat(customLevels.map((l) => ({ value: l, label: `${l}（自定义）` })));
+    if (currentVal && !opts.some((o) => o.value === currentVal)) {
+      opts.push({ value: currentVal, label: `${currentVal}（自定义）` });
+    }
+    thinkSel.innerHTML = opts
+      .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+      .join("");
+    thinkSel.value = currentVal || "";
+    if (hintEl) hintEl.classList.toggle("hidden", !unsupported);
+  };
+
   rolesWrap.querySelectorAll("[data-role-select]").forEach((sel) => {
     const role = sel.getAttribute("data-role-select");
-    sel.value = ((cfg.roles || {})[role] || {}).use_model || "";
+    const info = (cfg.roles || {})[role] || {};
+    sel.value = info.use_model || "";
+    populateRoleThinkSelect(role, sel.value, info.reasoning_effort || "");
+    sel.addEventListener("change", () => {
+      const thinkSel = rolesWrap.querySelector(`[data-role-think-select="${role}"]`);
+      populateRoleThinkSelect(role, sel.value, thinkSel ? thinkSel.value : "");
+    });
   });
 
   const s = cfg.settings || {};
@@ -1822,6 +2248,21 @@ function renderConfig() {
   $("sSingleModel").checked = Boolean(s.single_model_mode);
   $("sAutoCompact").checked = s.auto_compact !== false;
   $("sAutoApprove").checked = Boolean(s.auto_approve);
+  const globalThinkSel = $("sDefaultReasoning");
+  if (globalThinkSel) {
+    const allCustom = Array.from(new Set(models.flatMap((m) => m.custom_levels || [])));
+    const curVal = s.default_reasoning_effort || "";
+    const opts = [{ value: "", label: "不全局指定（继承模型/角色）" }]
+      .concat(STANDARD_REASONING_LEVELS.map((l) => ({ value: l, label: `${getReasoningLabel(l)} (${l})` })))
+      .concat(allCustom.map((l) => ({ value: l, label: `${l}（自定义）` })));
+    if (curVal && !opts.some((o) => o.value === curVal)) {
+      opts.push({ value: curVal, label: `${curVal}（自定义）` });
+    }
+    globalThinkSel.innerHTML = opts
+      .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+      .join("");
+    globalThinkSel.value = curVal;
+  }
 }
 
 function renderStats() {
@@ -1950,6 +2391,169 @@ function setCredMode(mode) {
 
 function syncProviderUI() {
   $("mApiVersionWrap").classList.toggle("hidden", $("mProvider").value !== "azure");
+  syncReasoningFormUI();
+}
+
+function addCustomReasoningRow(name = "", value = "") {
+  const wrap = $("mReasoningCustomRows");
+  if (!wrap) return;
+  const row = document.createElement("div");
+  row.className = "reasoning-custom-row";
+  row.innerHTML = `
+    <input type="text" class="control control-xs" data-custom-lvl-name value="${escapeHtml(name)}" placeholder="档位名如 minimal">
+    <input type="text" class="control control-xs" data-custom-lvl-val value="${escapeHtml(value)}" placeholder="值或 JSON，如 12000">
+    <button type="button" class="btn btn-xs btn-danger" data-remove-custom-lvl>删除</button>
+  `;
+  row.querySelector("[data-remove-custom-lvl]").addEventListener("click", () => {
+    row.remove();
+    syncReasoningFormUI();
+  });
+  row.querySelectorAll("input").forEach((inp) => {
+    inp.addEventListener("input", () => syncReasoningFormUI());
+  });
+  wrap.appendChild(row);
+}
+
+function renderReasoningStdRows(valuesMap = {}) {
+  const wrap = $("mReasoningStdRows");
+  if (!wrap) return;
+  wrap.innerHTML = STANDARD_REASONING_LEVELS.map((lvl) => {
+    const has = Object.prototype.hasOwnProperty.call(valuesMap, lvl);
+    const val = has ? formatReasoningValueInput(valuesMap[lvl]) : "";
+    return `
+      <div class="reasoning-row">
+        <span class="reasoning-row-key">${escapeHtml(lvl)}</span>
+        <input type="text" class="control control-xs" data-std-lvl="${escapeHtml(lvl)}" value="${escapeHtml(val)}" placeholder="留空沿用预设">
+      </div>
+    `;
+  }).join("");
+  wrap.querySelectorAll("[data-std-lvl]").forEach((inp) => {
+    inp.addEventListener("input", () => syncReasoningFormUI());
+  });
+}
+
+function collectReasoningValuesFromForm() {
+  const values = {};
+  document.querySelectorAll("#mReasoningStdRows [data-std-lvl]").forEach((inp) => {
+    const lvl = inp.getAttribute("data-std-lvl");
+    const raw = inp.value.trim();
+    if (!raw) return;
+    values[lvl] = raw.toLowerCase() === "null" ? null : parseReasoningValueClient(raw);
+  });
+  document.querySelectorAll("#mReasoningCustomRows .reasoning-custom-row").forEach((row) => {
+    const name = row.querySelector("[data-custom-lvl-name]")?.value.trim() || "";
+    const raw = row.querySelector("[data-custom-lvl-val]")?.value.trim() || "";
+    if (!name || name.toLowerCase() === "default" || !raw) return;
+    values[name] = raw.toLowerCase() === "null" ? null : parseReasoningValueClient(raw);
+  });
+  return values;
+}
+
+function syncReasoningFormUI() {
+  const presetEl = $("mReasoningPreset");
+  if (!presetEl) return;
+  const preset = presetEl.value || "auto";
+  const provider = $("mProvider")?.value || "openai";
+  const baseUrl = $("mBaseUrl")?.value || "";
+  const modelName = $("mModelName")?.value || "";
+  const inferred = inferReasoningPresetClient(provider, baseUrl, modelName);
+  const effPreset = preset === "auto" ? inferred : preset;
+  const spec = getReasoningPresetSpec(effPreset);
+
+  const hintEl = $("mReasoningAutoHint");
+  if (hintEl) {
+    hintEl.textContent = preset === "auto"
+      ? `自动识别 → ${inferred}`
+      : (preset === "none" ? "不发送思考参数" : spec.label.split("（")[0]);
+  }
+  const descEl = $("mReasoningPresetDesc");
+  if (descEl) {
+    const isDashscope = baseUrl.toLowerCase().includes("dashscope");
+    let desc = getReasoningPresetSpec(preset).description || "";
+    if (preset === "auto" && isDashscope) {
+      desc += "（检测到百炼端点：如需思考预算控制，可切换为 thinking_budget 预设）";
+    }
+    descEl.textContent = desc;
+  }
+
+  const isNone = preset === "none";
+  const toggleBtn = $("mReasoningAdvancedToggle");
+  const panel = $("mReasoningMappingPanel");
+  const toggleLabel = $("mReasoningAdvancedLabel");
+  if (preset === "custom") {
+    appState.reasoningMappingExpanded = true;
+  }
+  if (toggleBtn) toggleBtn.classList.toggle("hidden", isNone);
+  if (panel) panel.classList.toggle("hidden", isNone || !appState.reasoningMappingExpanded);
+  if (toggleLabel) {
+    toggleLabel.textContent = appState.reasoningMappingExpanded
+      ? "收起自定义字段与档位映射 ▾"
+      : "展开自定义字段与档位映射 ▸";
+  }
+
+  const fieldInput = $("mReasoningField");
+  if (fieldInput && !fieldInput.value.trim()) {
+    fieldInput.placeholder = spec.field ? `预设默认：${spec.field}` : "如 reasoning_effort 或 extra_body";
+  }
+
+  document.querySelectorAll("#mReasoningStdRows [data-std-lvl]").forEach((inp) => {
+    const lvl = inp.getAttribute("data-std-lvl");
+    const defVal = spec.values && Object.prototype.hasOwnProperty.call(spec.values, lvl)
+      ? formatReasoningValueInput(spec.values[lvl])
+      : "";
+    inp.placeholder = defVal ? `默认：${defVal}` : "留空不发送";
+  });
+
+  const valuesMap = collectReasoningValuesFromForm();
+  const customNames = Object.keys(valuesMap).filter(
+    (k) => !STANDARD_REASONING_LEVELS.includes(k.toLowerCase()) && k.toLowerCase() !== "default"
+  );
+
+  const effortSel = $("mReasoningEffort");
+  if (effortSel) {
+    const cur = effortSel.value;
+    const opts = [{ value: "", label: "跟随角色/全局默认" }]
+      .concat(STANDARD_REASONING_LEVELS.map((l) => ({ value: l, label: `${getReasoningLabel(l)} (${l})` })))
+      .concat(customNames.map((l) => ({ value: l, label: `${l}（自定义）` })));
+    if (cur && !opts.some((o) => o.value === cur)) {
+      opts.push({ value: cur, label: `${cur}（自定义）` });
+    }
+    effortSel.innerHTML = opts
+      .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+      .join("");
+    effortSel.value = cur;
+  }
+
+  const previewSel = $("mReasoningPreviewLevel");
+  if (previewSel) {
+    const prevLvl = previewSel.value || "high";
+    const lvlList = [...STANDARD_REASONING_LEVELS, ...customNames];
+    previewSel.innerHTML = lvlList
+      .map((l) => `<option value="${escapeHtml(l)}">${escapeHtml(l)}</option>`)
+      .join("");
+    previewSel.value = lvlList.includes(prevLvl) ? prevLvl : "high";
+  }
+
+  const previewEl = $("mReasoningPreview");
+  const previewBar = $("mReasoningPreviewBar");
+  if (previewBar) previewBar.classList.toggle("hidden", isNone);
+  if (previewEl && !isNone) {
+    const previewLvl = previewSel ? previewSel.value : "high";
+    const payload = buildReasoningPreviewPayload(
+      {
+        preset,
+        field: fieldInput ? fieldInput.value.trim() : "",
+        values: valuesMap,
+      },
+      previewLvl,
+      provider,
+      baseUrl,
+      modelName
+    );
+    previewEl.textContent = Object.keys(payload).length
+      ? JSON.stringify(payload, null, 2)
+      : "{}（该档位不发送思考参数）";
+  }
 }
 
 function resetModelForm() {
@@ -1961,6 +2565,12 @@ function resetModelForm() {
   $("cancelEditModelBtn").classList.add("hidden");
   $("clearKeyWrap").classList.add("hidden");
   $("mClearApiKey").checked = false;
+  if ($("mReasoningPreset")) $("mReasoningPreset").value = "auto";
+  if ($("mReasoningEffort")) $("mReasoningEffort").value = "";
+  if ($("mReasoningField")) $("mReasoningField").value = "";
+  if ($("mReasoningCustomRows")) $("mReasoningCustomRows").innerHTML = "";
+  appState.reasoningMappingExpanded = false;
+  renderReasoningStdRows({});
   setCredMode("local");
   syncProviderUI();
 }
@@ -1986,6 +2596,24 @@ function fillModelForm(name) {
   $("mApiKey").value = "";
   $("mClearApiKey").checked = false;
 
+  const rValues = model.reasoning_values && typeof model.reasoning_values === "object"
+    ? model.reasoning_values
+    : {};
+  if ($("mReasoningPreset")) $("mReasoningPreset").value = model.reasoning_preset || "auto";
+  if ($("mReasoningField")) $("mReasoningField").value = model.reasoning_field || "";
+  renderReasoningStdRows(rValues);
+  const customWrap = $("mReasoningCustomRows");
+  if (customWrap) {
+    customWrap.innerHTML = "";
+    for (const [k, v] of Object.entries(rValues)) {
+      if (!STANDARD_REASONING_LEVELS.includes(k.toLowerCase()) && k.toLowerCase() !== "default") {
+        addCustomReasoningRow(k, formatReasoningValueInput(v));
+      }
+    }
+  }
+  const hasCustomConfig = Boolean(model.reasoning_field) || Object.keys(rValues).length > 0 || model.reasoning_preset === "custom";
+  appState.reasoningMappingExpanded = hasCustomConfig;
+
   const isEnv = model.secret?.source === "env";
   setCredMode(isEnv ? "env" : "local");
   $("mApiKeyRef").value = isEnv ? model.secret.ref : "";
@@ -1993,6 +2621,7 @@ function fillModelForm(name) {
   $("modelFormTitle").textContent = `编辑模型：${model.name}`;
   $("cancelEditModelBtn").classList.remove("hidden");
   syncProviderUI();
+  if ($("mReasoningEffort")) $("mReasoningEffort").value = model.reasoning_effort || "";
   $("modelForm").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
@@ -2019,6 +2648,10 @@ async function handleModelSubmit(ev) {
     input_price_per_1m: optionalNumber("mInputPrice", parseFloat),
     output_price_per_1m: optionalNumber("mOutputPrice", parseFloat),
     cached_price_per_1m: optionalNumber("mCachedPrice", parseFloat),
+    reasoning_preset: $("mReasoningPreset")?.value || "auto",
+    reasoning_effort: $("mReasoningEffort")?.value || null,
+    reasoning_field: $("mReasoningField")?.value.trim() || null,
+    reasoning_values: collectReasoningValuesFromForm(),
   };
 
   if (editing && $("mClearApiKey").checked) {
@@ -2075,11 +2708,20 @@ async function deleteModel(name) {
 async function handleRolesSubmit(ev) {
   ev.preventDefault();
   const roles = {};
+  const role_reasoning_efforts = {};
   document.querySelectorAll("[data-role-select]").forEach((sel) => {
-    roles[sel.getAttribute("data-role-select")] = sel.value || "";
+    const role = sel.getAttribute("data-role-select");
+    roles[role] = sel.value || "";
+  });
+  document.querySelectorAll("[data-role-think-select]").forEach((sel) => {
+    const role = sel.getAttribute("data-role-think-select");
+    role_reasoning_efforts[role] = sel.value || "default";
   });
   try {
-    const res = await apiFetch("/api/roles", { method: "PUT", body: { roles } });
+    const res = await apiFetch("/api/roles", {
+      method: "PUT",
+      body: { roles, role_reasoning_efforts },
+    });
     appState.config = res.config;
     renderConfig();
     await refreshState();
@@ -2100,6 +2742,7 @@ async function handleSettingsSubmit(ev) {
     request_timeout: optionalNumber("sTimeout", parseFloat),
     auto_compact: $("sAutoCompact").checked,
     auto_approve: $("sAutoApprove").checked,
+    default_reasoning_effort: $("sDefaultReasoning")?.value || "default",
   };
   try {
     const res = await apiFetch("/api/settings", { method: "PUT", body: payload });
@@ -2470,6 +3113,19 @@ function bindEvents() {
     }
   });
 
+  $("thinkMenuBtn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const menu = $("thinkMenu");
+    if (!menu) return;
+    const willOpen = menu.classList.contains("hidden");
+    closePopovers();
+    if (willOpen) {
+      renderThinkPillAndMenu();
+      menu.classList.remove("hidden");
+      $("thinkMenuBtn").setAttribute("aria-expanded", "true");
+    }
+  });
+
   $("collabMenuBtn").addEventListener("click", (ev) => {
     ev.stopPropagation();
     const menu = $("collabMenu");
@@ -2593,6 +3249,20 @@ function bindEvents() {
   });
 
   $("mProvider").addEventListener("change", syncProviderUI);
+  $("mBaseUrl").addEventListener("input", syncReasoningFormUI);
+  $("mModelName").addEventListener("input", syncReasoningFormUI);
+  $("mReasoningPreset")?.addEventListener("change", syncReasoningFormUI);
+  $("mReasoningField")?.addEventListener("input", syncReasoningFormUI);
+  $("mReasoningPreviewLevel")?.addEventListener("change", syncReasoningFormUI);
+  $("mReasoningAdvancedToggle")?.addEventListener("click", () => {
+    appState.reasoningMappingExpanded = !appState.reasoningMappingExpanded;
+    syncReasoningFormUI();
+  });
+  $("addCustomReasoningRowBtn")?.addEventListener("click", () => {
+    addCustomReasoningRow("", "");
+    syncReasoningFormUI();
+  });
+  renderReasoningStdRows({});
   $("modelForm").addEventListener("submit", handleModelSubmit);
   $("cancelEditModelBtn").addEventListener("click", resetModelForm);
   $("rolesForm").addEventListener("submit", handleRolesSubmit);

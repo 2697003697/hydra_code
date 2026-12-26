@@ -279,13 +279,13 @@ class AutoAndParallelMaturedTests(IsolatedAsyncioTestCase):
         self.assertEqual(memory.files_created, ["shared.py"])
         self.assertEqual(opus_stream.await_count, 2)
 
-        # Structured collaboration tools are provided to workers and documented in prompt.
-        fast_user_prompt = fast_stream.await_args_list[0].kwargs["messages"][1].content
+        # Structured collaboration tools are provided to workers and documented in static SYSTEM prefix.
+        fast_sys_prompt = fast_stream.await_args_list[0].kwargs["messages"][0].content
         fast_tools = {t.name for t in fast_stream.await_args_list[0].kwargs["tools"]}
         self.assertIn("share_discovery", fast_tools)
         self.assertIn("request_help", fast_tools)
-        self.assertIn("share_discovery", fast_user_prompt)
-        self.assertIn("request_help", fast_user_prompt)
+        self.assertIn("share_discovery", fast_sys_prompt)
+        self.assertIn("request_help", fast_sys_prompt)
 
         # Objective ledger is forwarded to the integrator.
         integrator_prompt = opus_stream.await_args_list[1].kwargs["messages"][1].content

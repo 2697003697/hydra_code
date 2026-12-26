@@ -16,7 +16,14 @@ from rich.text import Text
 
 from . import stats
 from .clients import Message, Role, ToolCall, ToolDefinition
-from .config import Config
+from .config import Config, VALID_ROLES
+from .reasoning import (
+    REASONING_LEVEL_LABELS,
+    STANDARD_REASONING_LEVELS,
+    get_reasoning_level_label,
+    normalize_reasoning_effort,
+    use_reasoning_effort_override,
+)
 from .codebase import WorkHistory, expand_at_mentions, get_smart_context, load_project_instructions
 from .memory import ConversationMemory, MessageType, count_tokens
 from .orchestration import DynamicCoordinator, LeaderCollaborator, ModelRole
@@ -128,6 +135,8 @@ class ChatSession:
     session_id: str = field(default_factory=session_store.generate_session_id)
     max_turns: Optional[int] = None
     interactive: Optional[bool] = None
+    reasoning_effort: Optional[str] = None
+    role_reasoning_efforts: dict[str, str] = field(default_factory=dict)
 
     @property
     def plan_mode(self) -> bool:
@@ -163,6 +172,10 @@ class ChatSession:
         elif self.config.default_work_mode in ("auto", "leader", "parallel"):
             self.mode = self.config.default_work_mode
         stats.configure_pricing(self.config.get_all_role_pricing())
+        self.coordinator.apply_reasoning_overrides(
+            self.reasoning_effort,
+            self.role_reasoning_efforts,
+        )
         self._setup_system_prompt()
 
     @property
@@ -182,6 +195,56 @@ class ChatSession:
     @auto_approve.setter
     def auto_approve(self, enabled: bool):
         self.coordinator.tool_registry.auto_approve = enabled is True
+
+    def set_reasoning_effort(self, effort: Optional[str], *, role: Optional[str] = None) -> None:
+        """设置当前会话统一思考强度或单角色覆盖（仅会话内有效，不修改全局配置）。"""
+        norm_effort = normalize_reasoning_effort(effort, strict=True)
+        if role is None:
+            self.reasoning_effort = norm_effort
+        else:
+            role_key = role.strip().lower()
+            if role_key not in VALID_ROLES:
+                raise ValueError(f"无效角色：{role}（可选：{', '.join(VALID_ROLES)}）。")
+            if norm_effort is None:
+                self.role_reasoning_efforts.pop(role_key, None)
+            else:
+                self.role_reasoning_efforts[role_key] = norm_effort
+        self.coordinator.apply_reasoning_overrides(
+            self.reasoning_effort,
+            self.role_reasoning_efforts,
+        )
+
+    def reset_reasoning_overrides(self) -> None:
+        """清空会话级统一与角色思考强度覆盖，恢复配置默认。"""
+        self.reasoning_effort = None
+        self.role_reasoning_efforts.clear()
+        self.coordinator.apply_reasoning_overrides(None, {})
+
+    def get_reasoning_state(self) -> dict[str, object]:
+        roles_state = {
+            role: self.config.resolve_role_reasoning_state(
+                role,
+                session_effort=self.reasoning_effort,
+                session_role_efforts=self.role_reasoning_efforts,
+            )
+            for role in VALID_ROLES
+        }
+        return {
+            "global_default": normalize_reasoning_effort(self.config.default_reasoning_effort),
+            "session_effort": self.reasoning_effort,
+            "role_overrides": dict(self.role_reasoning_efforts),
+            "roles": roles_state,
+            "standard_levels": list(STANDARD_REASONING_LEVELS),
+            "level_labels": dict(REASONING_LEVEL_LABELS),
+            "custom_levels": self.config.get_all_custom_reasoning_levels(),
+        }
+
+    def get_reasoning_prompt_tag(self) -> str:
+        if self.role_reasoning_efforts:
+            return f"思考:按角色({len(self.role_reasoning_efforts)})"
+        if self.reasoning_effort:
+            return f"思考:{get_reasoning_level_label(self.reasoning_effort)}"
+        return ""
 
     @property
     def permission_mode(self) -> str:
@@ -205,6 +268,8 @@ class ChatSession:
             "working_dir": str(Path(self.working_dir).resolve()),
             "mode": self.mode,
             "leader_role": self.leader_role.value,
+            "reasoning_effort": self.reasoning_effort,
+            "role_reasoning_efforts": dict(self.role_reasoning_efforts),
             "messages": [session_store.serialize_message(m) for m in non_system],
             "work_history": session_store.serialize_work_history(self.work_history),
             "memory": session_store.serialize_memory(self.memory),
@@ -248,6 +313,24 @@ class ChatSession:
             except ValueError:
                 new_leader_role = ModelRole.OPUS
 
+            raw_reasoning = data.get("reasoning_effort")
+            if raw_reasoning is not None and not isinstance(raw_reasoning, str):
+                raise TypeError("reasoning_effort must be a string or null")
+            new_reasoning_effort = normalize_reasoning_effort(raw_reasoning)
+
+            raw_role_reasoning = data.get("role_reasoning_efforts")
+            if raw_role_reasoning is not None and not isinstance(raw_role_reasoning, dict):
+                raise TypeError("role_reasoning_efforts must be an object")
+            new_role_reasoning_efforts: dict[str, str] = {}
+            for r_key, r_val in (raw_role_reasoning or {}).items():
+                if not isinstance(r_key, str) or not isinstance(r_val, str):
+                    raise TypeError("role_reasoning_efforts entries must be strings")
+                role_norm = r_key.lower()
+                if role_norm in VALID_ROLES:
+                    eff_norm = normalize_reasoning_effort(r_val)
+                    if eff_norm is not None:
+                        new_role_reasoning_efforts[role_norm] = eff_norm
+
             raw_messages = data.get("messages")
             if raw_messages is not None and not isinstance(raw_messages, list):
                 raise TypeError("messages must be a list")
@@ -268,7 +351,13 @@ class ChatSession:
         self.memory = new_memory
         self.mode = new_mode
         self.leader_role = new_leader_role
+        self.reasoning_effort = new_reasoning_effort
+        self.role_reasoning_efforts = new_role_reasoning_efforts
         self.coordinator.reset_context(self.work_history)
+        self.coordinator.apply_reasoning_overrides(
+            self.reasoning_effort,
+            self.role_reasoning_efforts,
+        )
         self._setup_system_prompt()
         self.messages.extend(restored_messages)
         count = sum(1 for m in self.messages if m.role != Role.SYSTEM)
@@ -740,15 +829,16 @@ class ChatSession:
         if agent is not None:
             try:
                 stats.record_call(role=agent.role.value)
-                response = await agent.client.chat_stream(
-                    messages=[
-                        Message(role=Role.SYSTEM, content="你是精炼的技术会话压缩助手，只输出结构化中文摘要。"),
-                        Message(role=Role.USER, content=compact_prompt),
-                    ],
-                    tools=[],
-                    max_tokens=min(agent.max_tokens or self.config.max_tokens, 2048),
-                    temperature=0.0,
-                )
+                with use_reasoning_effort_override("off"):
+                    response = await agent.client.chat_stream(
+                        messages=[
+                            Message(role=Role.SYSTEM, content="你是精炼的技术会话压缩助手，只输出结构化中文摘要。"),
+                            Message(role=Role.USER, content=compact_prompt),
+                        ],
+                        tools=[],
+                        max_tokens=min(agent.max_tokens or self.config.max_tokens, 2048),
+                        temperature=0.0,
+                    )
                 stats.record_usage(agent.role.value, getattr(response, "usage", None))
                 if response.content and response.content.strip():
                     summary = response.content.strip()

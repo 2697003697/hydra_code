@@ -12,7 +12,13 @@ from unittest.mock import create_autospec
 from hydra_code.clients import Message, OpenAICompatibleClient, Role, ToolCall
 from hydra_code.orchestration.coordinator import ModelAgent
 from hydra_code.orchestration.leader import WORKER_REPORT_LIMIT, LeaderCollaborator
-from hydra_code.orchestration.parallel import MAX_HELP_CALLS_PER_MODULE, ParallelCollaborator
+from hydra_code.orchestration.parallel import (
+    MAX_HELP_CALLS_PER_MODULE,
+    ArchitecturePlan,
+    ModuleSpec,
+    ParallelCollaborator,
+    ParallelTask,
+)
 from hydra_code.orchestration.roles import ModelRole
 from hydra_code.orchestration.state import CollaborationState
 from hydra_code.orchestration.utils import clip_head_tail, is_within_target_files
@@ -276,10 +282,13 @@ class LeaderCommunicationTests(IsolatedAsyncioTestCase):
         self.assertIn("INTRO_OVERVIEW", d1_ret)
         self.assertIn(tail_marker, d1_ret)
 
-        # escalate_to 移交时携带前序 Worker 排查汇报
-        pro_sys = pro_stream.await_args.kwargs["messages"][0].content
-        self.assertIn("前序 Worker 排查汇报", pro_sys)
-        self.assertIn(tail_marker, pro_sys)
+        # escalate_to 移交时携带前序 Worker 排查汇报（置于 USER 消息以保护 SYSTEM 前缀缓存）
+        pro_msgs = pro_stream.await_args.kwargs["messages"]
+        self.assertEqual(pro_msgs[0].role, Role.SYSTEM)
+        self.assertEqual(pro_msgs[1].role, Role.USER)
+        pro_user = pro_msgs[1].content
+        self.assertIn("前序 Worker 排查汇报", pro_user)
+        self.assertIn(tail_marker, pro_user)
 
         # _shared_changes 记录完成摘要
         self.assertTrue(any("完成 task_1" in item for item in leader._shared_changes))
@@ -356,3 +365,45 @@ class LeaderCommunicationTests(IsolatedAsyncioTestCase):
         )
         await leader_s.execute("serial flexible")
         self.assertEqual((self.root / "other.py").read_text(encoding="utf-8"), "allowed")
+
+    async def test_parallel_worker_system_prefix_is_stable_across_modules(self):
+        fast, fast_stream = make_agent(
+            ModelRole.FAST,
+            reply("mod_a done"),
+            reply("mod_b done"),
+        )
+        collab = ParallelCollaborator(
+            {ModelRole.FAST: fast},
+            self.registry,
+            str(self.root),
+            domain="coding",
+            interactive=False,
+        )
+        mod_a = ModuleSpec("mod_a", "implement alpha", "def a()", ModelRole.FAST, target_files=["a.py"])
+        mod_b = ModuleSpec("mod_b", "implement beta", "def b()", ModelRole.FAST, target_files=["b.py"])
+        collab.architecture = ArchitecturePlan(
+            modules=[mod_a, mod_b],
+            interfaces={"mod_a": "def a()", "mod_b": "def b()"},
+            execution_order=[["mod_a"], ["mod_b"]],
+            tech_stack="Python 3.13",
+            domain="coding",
+        )
+        task_a = ParallelTask("module_0", "implement alpha", ModelRole.FAST)
+        task_b = ParallelTask("module_1", "implement beta", ModelRole.FAST)
+        collab.state = CollaborationState("build app")
+        await collab._execute_module(task_a, mod_a, "build app", "SHARED_PARALLEL_CTX")
+        collab.state.record_change("[fast] 创建 a.py")
+        collab.state.add_discovery("mod_a (fast)", "interface", "use utf-8")
+        await collab._execute_module(task_b, mod_b, "build app", "SHARED_PARALLEL_CTX")
+
+        msgs_a = fast_stream.await_args_list[0].kwargs["messages"]
+        msgs_b = fast_stream.await_args_list[1].kwargs["messages"]
+        self.assertEqual(msgs_a[0].role, Role.SYSTEM)
+        self.assertEqual(msgs_b[0].role, Role.SYSTEM)
+        self.assertEqual(msgs_a[0].content, msgs_b[0].content)
+        self.assertIn("SHARED_PARALLEL_CTX", msgs_a[0].content)
+        self.assertNotIn("mod_a", msgs_a[0].content)
+        self.assertNotIn("mod_b", msgs_a[0].content)
+        self.assertIn("mod_a", msgs_a[1].content)
+        self.assertIn("mod_b", msgs_b[1].content)
+        self.assertIn("use utf-8", msgs_b[1].content)

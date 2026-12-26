@@ -33,6 +33,15 @@ from ..config import (
     get_config_path,
     save_config,
 )
+from ..reasoning import (
+    STANDARD_REASONING_LEVELS,
+    get_reasoning_presets_meta,
+    infer_reasoning_preset,
+    normalize_reasoning_effort,
+    normalize_reasoning_preset,
+    parse_reasoning_values_map,
+    validate_reasoning_field,
+)
 from ..credentials import credential_store, is_valid_secret_ref, mask_secret
 from ..input_handler import _collect_workspace_files
 from ..orchestration import ModelRole
@@ -357,6 +366,10 @@ class ModelCreateRequest(BaseModel):
     request_timeout: Optional[float] = Field(default=None, gt=0.0)
     context_window: Optional[int] = Field(default=None, gt=0)
     api_version: Optional[str] = None
+    reasoning_preset: str = "auto"
+    reasoning_effort: Optional[str] = None
+    reasoning_field: Optional[str] = None
+    reasoning_values: Optional[dict[str, Any]] = None
 
 
 class ModelUpdateRequest(BaseModel):
@@ -375,10 +388,15 @@ class ModelUpdateRequest(BaseModel):
     request_timeout: Optional[float] = Field(default=None, gt=0.0)
     context_window: Optional[int] = Field(default=None, gt=0)
     api_version: Optional[str] = None
+    reasoning_preset: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    reasoning_field: Optional[str] = None
+    reasoning_values: Optional[dict[str, Any]] = None
 
 
 class RolesUpdateRequest(BaseModel):
     roles: dict[str, Optional[str]]
+    role_reasoning_efforts: Optional[dict[str, Optional[str]]] = None
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -390,6 +408,7 @@ class SettingsUpdateRequest(BaseModel):
     max_turns: Optional[int] = Field(default=None, ge=0)
     request_timeout: Optional[float] = Field(default=None, gt=0.0)
     auto_compact: Optional[bool] = None
+    default_reasoning_effort: Optional[str] = None
 
 
 class WorkspaceUpdateRequest(BaseModel):
@@ -406,6 +425,9 @@ class ModeUpdateRequest(BaseModel):
     permission_mode: Optional[str] = None
     plan_mode: Optional[bool] = None
     auto_approve: Optional[bool] = None
+    reasoning_effort: Optional[str] = None
+    role_reasoning_efforts: Optional[dict[str, Optional[str]]] = None
+    reset_reasoning: bool = False
 
 
 class ResumeRequest(BaseModel):
@@ -474,6 +496,8 @@ class WorkbenchState:
         stats.configure_pricing(self.config.get_all_role_pricing())
 
     def _serialize_model(self, model: ModelProfile) -> dict[str, Any]:
+        profile = self.config.get_model_reasoning_profile(model.name)
+        inferred = infer_reasoning_preset(model.provider, model.base_url, model.model_name)
         return {
             "name": model.name,
             "provider": model.provider,
@@ -488,6 +512,12 @@ class WorkbenchState:
             "request_timeout": model.request_timeout,
             "context_window": model.context_window,
             "api_version": model.api_version or "",
+            "reasoning_preset": profile.preset,
+            "reasoning_effort": profile.default_effort,
+            "reasoning_field": profile.field or "",
+            "reasoning_values": dict(profile.values),
+            "inferred_preset": inferred,
+            "custom_levels": profile.custom_level_names(),
             "secret": self.config.get_model_secret_info(model.name),
         }
 
@@ -496,6 +526,7 @@ class WorkbenchState:
         for role in VALID_ROLES:
             cfg = self.config.role_configs[role]
             _, base_url, model_name, provider, max_tokens = self.config.get_role_config(role)
+            rstate = self.config.resolve_role_reasoning_state(role)
             roles_payload[role] = {
                 "role": role,
                 "use_model": cfg.use_model or "",
@@ -506,6 +537,11 @@ class WorkbenchState:
                 "max_tokens": max_tokens,
                 "request_timeout": self.config.get_role_timeout(role),
                 "context_window": self.config.get_role_context_window(role),
+                "reasoning_effort": cfg.reasoning_effort,
+                "effective_preset": rstate["effective_preset"],
+                "supported": rstate["supported"],
+                "model_reasoning_effort": rstate["model_default"],
+                "custom_levels": rstate["custom_levels"],
                 "secret": self.config.get_role_secret_info(role),
             }
         return {
@@ -513,6 +549,8 @@ class WorkbenchState:
             "credential_backend": credential_store.get_backend_info(),
             "supported_providers": list(SUPPORTED_PROVIDERS),
             "valid_roles": list(VALID_ROLES),
+            "reasoning_presets": get_reasoning_presets_meta(),
+            "reasoning_levels": list(STANDARD_REASONING_LEVELS),
             "models": [self._serialize_model(m) for m in self.config.models.values()],
             "roles": roles_payload,
             "settings": {
@@ -524,6 +562,7 @@ class WorkbenchState:
                 "max_turns": self.config.max_turns,
                 "request_timeout": self.config.request_timeout,
                 "auto_compact": self.config.auto_compact,
+                "default_reasoning_effort": self.config.default_reasoning_effort,
             },
         }
 
@@ -540,6 +579,7 @@ class WorkbenchState:
             "permission_mode": self.session.permission_mode,
             "plan_mode": self.session.plan_mode,
             "auto_approve": self.session.auto_approve,
+            "reasoning": self.session.get_reasoning_state(),
             "available_roles": list(self.session.available_roles),
             "checkpoint_count": self.session.coordinator.tool_registry.checkpoints.checkpoint_count,
             "running": self.is_running(),
@@ -589,6 +629,10 @@ class WorkbenchState:
         permission_mode: Optional[str] = None,
         plan_mode: Optional[bool] = None,
         auto_approve: Optional[bool] = None,
+        has_reasoning_effort: bool = False,
+        reasoning_effort: Optional[str] = None,
+        role_reasoning_efforts: Optional[dict[str, Optional[str]]] = None,
+        reset_reasoning: bool = False,
     ) -> None:
         if mode is not None:
             normalized = mode.strip().lower()
@@ -601,6 +645,13 @@ class WorkbenchState:
                 self.session.leader_role = ModelRole(leader_role.strip().lower())
             except ValueError:
                 raise ValueError(f"无效的 Leader 角色：{leader_role}")
+        if reset_reasoning:
+            self.session.reset_reasoning_overrides()
+        if has_reasoning_effort:
+            self.session.set_reasoning_effort(reasoning_effort)
+        if role_reasoning_efforts:
+            for r_key, r_val in role_reasoning_efforts.items():
+                self.session.set_reasoning_effort(r_val, role=r_key)
         if permission_mode is not None:
             self.session.permission_mode = permission_mode
             if self.session.permission_mode != "plan":
@@ -757,6 +808,17 @@ def create_app(
                 raise HTTPException(status_code=400, detail="api_key_ref 格式非法，仅支持 dpapi:/keyring:/env: 引用。")
             api_key_ref = raw_ref
 
+        try:
+            reasoning_preset = normalize_reasoning_preset(body.reasoning_preset, strict=True)
+            reasoning_effort = normalize_reasoning_effort(body.reasoning_effort, strict=True)
+            reasoning_field = validate_reasoning_field(
+                body.reasoning_field,
+                required=(reasoning_preset == "custom"),
+            )
+            reasoning_values = parse_reasoning_values_map(body.reasoning_values, strict=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
         profile = ModelProfile(
             name=name,
             provider=provider,
@@ -772,6 +834,10 @@ def create_app(
             request_timeout=body.request_timeout,
             context_window=body.context_window,
             api_version=_normalize_optional_str(body.api_version),
+            reasoning_preset=reasoning_preset,
+            reasoning_effort=reasoning_effort,
+            reasoning_field=reasoning_field,
+            reasoning_values=reasoning_values,
         )
         state.config.models[name] = profile
         try:
@@ -796,42 +862,58 @@ def create_app(
         if profile is None:
             raise HTTPException(status_code=404, detail=f"未找到模型 '{name}'。")
 
-        fields_set = body.model_fields_set
-        if "provider" in fields_set and body.provider is not None:
-            provider = body.provider.strip().lower()
-            if provider not in SUPPORTED_PROVIDERS:
-                raise HTTPException(status_code=400, detail=f"不支持的 provider：{body.provider}")
-            profile.provider = provider
-        if "base_url" in fields_set and body.base_url is not None:
-            val = body.base_url.strip()
-            if not val:
-                raise HTTPException(status_code=400, detail="base_url 不能为空。")
-            profile.base_url = val
-        if "model_name" in fields_set and body.model_name is not None:
-            val = body.model_name.strip()
-            if not val:
-                raise HTTPException(status_code=400, detail="model_name 不能为空。")
-            profile.model_name = val
-        if "max_tokens" in fields_set:
-            profile.max_tokens = body.max_tokens
-        if "description" in fields_set:
-            profile.description = _normalize_optional_str(body.description)
-        if "input_price_per_1m" in fields_set:
-            profile.input_price_per_1m = body.input_price_per_1m
-        if "output_price_per_1m" in fields_set:
-            profile.output_price_per_1m = body.output_price_per_1m
-        if "cached_price_per_1m" in fields_set:
-            profile.cached_price_per_1m = body.cached_price_per_1m
-        if "currency" in fields_set and body.currency is not None:
-            profile.currency = body.currency.strip() or "USD"
-        if "request_timeout" in fields_set:
-            profile.request_timeout = body.request_timeout
-        if "context_window" in fields_set:
-            profile.context_window = body.context_window
-        if "api_version" in fields_set:
-            profile.api_version = _normalize_optional_str(body.api_version)
-
         backup = copy.deepcopy(profile)
+        fields_set = body.model_fields_set
+        try:
+            if "provider" in fields_set and body.provider is not None:
+                provider = body.provider.strip().lower()
+                if provider not in SUPPORTED_PROVIDERS:
+                    raise HTTPException(status_code=400, detail=f"不支持的 provider：{body.provider}")
+                profile.provider = provider
+            if "base_url" in fields_set and body.base_url is not None:
+                val = body.base_url.strip()
+                if not val:
+                    raise HTTPException(status_code=400, detail="base_url 不能为空。")
+                profile.base_url = val
+            if "model_name" in fields_set and body.model_name is not None:
+                val = body.model_name.strip()
+                if not val:
+                    raise HTTPException(status_code=400, detail="model_name 不能为空。")
+                profile.model_name = val
+            if "max_tokens" in fields_set:
+                profile.max_tokens = body.max_tokens
+            if "description" in fields_set:
+                profile.description = _normalize_optional_str(body.description)
+            if "input_price_per_1m" in fields_set:
+                profile.input_price_per_1m = body.input_price_per_1m
+            if "output_price_per_1m" in fields_set:
+                profile.output_price_per_1m = body.output_price_per_1m
+            if "cached_price_per_1m" in fields_set:
+                profile.cached_price_per_1m = body.cached_price_per_1m
+            if "currency" in fields_set and body.currency is not None:
+                profile.currency = body.currency.strip() or "USD"
+            if "request_timeout" in fields_set:
+                profile.request_timeout = body.request_timeout
+            if "context_window" in fields_set:
+                profile.context_window = body.context_window
+            if "api_version" in fields_set:
+                profile.api_version = _normalize_optional_str(body.api_version)
+            if "reasoning_preset" in fields_set and body.reasoning_preset is not None:
+                profile.reasoning_preset = normalize_reasoning_preset(body.reasoning_preset, strict=True)
+            if "reasoning_effort" in fields_set:
+                profile.reasoning_effort = normalize_reasoning_effort(body.reasoning_effort, strict=True)
+            if "reasoning_field" in fields_set:
+                profile.reasoning_field = validate_reasoning_field(body.reasoning_field, required=False)
+            if "reasoning_values" in fields_set:
+                profile.reasoning_values = parse_reasoning_values_map(body.reasoning_values, strict=True)
+            if profile.reasoning_preset == "custom":
+                profile.reasoning_field = validate_reasoning_field(profile.reasoning_field, required=True)
+        except ValueError as exc:
+            state.config.models[name] = backup
+            raise HTTPException(status_code=400, detail=str(exc))
+        except HTTPException:
+            state.config.models[name] = backup
+            raise
         old_ref = profile.api_key_ref
         delete_old_ref: Optional[str] = None
         if body.clear_api_key:
@@ -948,19 +1030,43 @@ def create_app(
     async def api_update_roles(request: Request, body: RolesUpdateRequest):
         _require_auth(state, request)
         prev_roles = {k: v.use_model for k, v in state.config.role_configs.items()}
-        for role_name, model_name in body.roles.items():
-            role_key = role_name.strip().lower()
-            if role_key not in VALID_ROLES:
-                raise HTTPException(status_code=400, detail=f"无效的角色名：{role_name}")
-            cleaned_model = (model_name or "").strip() if model_name is not None else ""
-            if cleaned_model and cleaned_model not in state.config.models:
-                raise HTTPException(status_code=400, detail=f"未找到模型 '{cleaned_model}'。")
-            state.config.role_configs[role_key].use_model = cleaned_model or None
+        prev_efforts = {k: v.reasoning_effort for k, v in state.config.role_configs.items()}
+        try:
+            for role_name, model_name in body.roles.items():
+                role_key = role_name.strip().lower()
+                if role_key not in VALID_ROLES:
+                    raise HTTPException(status_code=400, detail=f"无效的角色名：{role_name}")
+                cleaned_model = (model_name or "").strip() if model_name is not None else ""
+                if cleaned_model and cleaned_model not in state.config.models:
+                    raise HTTPException(status_code=400, detail=f"未找到模型 '{cleaned_model}'。")
+                state.config.role_configs[role_key].use_model = cleaned_model or None
+            if body.role_reasoning_efforts is not None:
+                for role_name, raw_effort in body.role_reasoning_efforts.items():
+                    role_key = role_name.strip().lower()
+                    if role_key not in VALID_ROLES:
+                        raise HTTPException(status_code=400, detail=f"无效的角色名：{role_name}")
+                    state.config.role_configs[role_key].reasoning_effort = normalize_reasoning_effort(
+                        raw_effort, strict=True
+                    )
+        except ValueError as exc:
+            for role_key, old_model in prev_roles.items():
+                state.config.role_configs[role_key].use_model = old_model
+            for role_key, old_effort in prev_efforts.items():
+                state.config.role_configs[role_key].reasoning_effort = old_effort
+            raise HTTPException(status_code=400, detail=str(exc))
+        except HTTPException:
+            for role_key, old_model in prev_roles.items():
+                state.config.role_configs[role_key].use_model = old_model
+            for role_key, old_effort in prev_efforts.items():
+                state.config.role_configs[role_key].reasoning_effort = old_effort
+            raise
         try:
             save_config(state.config)
         except OSError as exc:
             for role_key, old_model in prev_roles.items():
                 state.config.role_configs[role_key].use_model = old_model
+            for role_key, old_effort in prev_efforts.items():
+                state.config.role_configs[role_key].reasoning_effort = old_effort
             raise HTTPException(status_code=400, detail=_format_storage_error(exc))
         state.reload_config_and_agents()
         return {"ok": True, "config": state.serialize_config()}
@@ -991,6 +1097,15 @@ def create_app(
             state.config.request_timeout = body.request_timeout
         if "auto_compact" in fields_set and body.auto_compact is not None:
             state.config.auto_compact = bool(body.auto_compact)
+        if "default_reasoning_effort" in fields_set:
+            try:
+                state.config.default_reasoning_effort = normalize_reasoning_effort(
+                    body.default_reasoning_effort, strict=True
+                )
+            except ValueError as exc:
+                state.config = prev_cfg
+                state.session.auto_approve = prev_auto_approve
+                raise HTTPException(status_code=400, detail=str(exc))
         try:
             save_config(state.config)
         except OSError as exc:
@@ -1053,6 +1168,7 @@ def create_app(
         _require_auth(state, request)
         _ensure_idle(state)
         state.session.clear_history()
+        state.session.reset_reasoning_overrides()
         state.session.session_id = session_store.generate_session_id()
         state.session.last_error = None
         state.session.last_response = ""
@@ -1069,6 +1185,10 @@ def create_app(
                 permission_mode=body.permission_mode,
                 plan_mode=body.plan_mode,
                 auto_approve=body.auto_approve,
+                has_reasoning_effort=("reasoning_effort" in body.model_fields_set),
+                reasoning_effort=body.reasoning_effort,
+                role_reasoning_efforts=body.role_reasoning_efforts,
+                reset_reasoning=body.reset_reasoning,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1361,12 +1481,19 @@ def create_app(
 
                 elif msg_type == "mode_switch":
                     try:
+                        role_efforts = msg.get("role_reasoning_efforts")
+                        if role_efforts is not None and not isinstance(role_efforts, dict):
+                            raise ValueError("role_reasoning_efforts 必须是对象。")
                         state.apply_mode(
                             mode=msg.get("mode"),
                             leader_role=msg.get("leader_role"),
                             permission_mode=msg.get("permission_mode"),
                             plan_mode=msg.get("plan_mode"),
                             auto_approve=msg.get("auto_approve"),
+                            has_reasoning_effort=("reasoning_effort" in msg),
+                            reasoning_effort=msg.get("reasoning_effort"),
+                            role_reasoning_efforts=role_efforts,
+                            reset_reasoning=bool(msg.get("reset_reasoning", False)),
                         )
                         adapter.emit({"type": "state_update", "state": state.get_session_snapshot()})
                     except ValueError as exc:

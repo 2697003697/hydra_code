@@ -2,6 +2,18 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.2.0] - 2026-12-26
+
+### 可自定义模型思考程度（CLI + Web 全链路同步）、消息名 `hydra` 与 Worker KV Cache 优化
+
+- **统一思考强度与自定义字段映射引擎（`hydra_code/reasoning.py`、`config.py`、`openai_compatible.py`）**：内置 `default`（继承）/ `off` / `low` / `medium` / `high` / `xhigh` / `max` 档位（保留 `"auto"` 等厂商取值，不与继承哨兵冲突），支持模型级自定义档位名和会话级临时强度（字符串、数值、布尔、JSON 对象）；提供 `auto`、`reasoning_effort`、`enable_thinking`、`thinking_budget`、`thinking_object`、`none`、`custom` 7 种预设，支持点号嵌套字段路径与 `extra_body` 多键合并并禁止覆盖 `model`/`messages`/`tools`/`stream` 等核心协议字段；按 `会话角色 > 会话统一 > 角色默认 > 模型默认 > 全局默认` 解析生效强度，YAML 保存时无覆盖角色保持简写字符串，有角色覆盖则写字典。
+- **内部调用隔离与两级 400 自动降级**：`OpenAICompatibleClient` 支持原地 `set_reasoning_effort()` 动态切换；升级 400/422 降级逻辑（自动剔除冲突的 `temperature`、`xhigh`/`max` 回退 `high`、剥离不支持的思考字段且拒绝 `off` 时不永久禁用后续高档位）；通过 `use_reasoning_effort_override("off")` 在 Auto 路由分类、`/compact` 对话压缩及 Web 连通性测试中强制关闭思考；`session_store.py` 与 `ChatSession` 同步支持会话级 `reasoning_effort` / `role_reasoning_efforts` 原子持久化与结构校验。
+- **CLI 与 Web 工作台全链路同步**：
+  - CLI 新增 `--think` / `--reasoning-effort` 启动参数（支持单值、`opus=max,fast=off` 批量语法与 JSON 值，非法参数在 JSON 模式返回退出码 `2`），新增 `/think`（别名 `/reasoning`）交互命令（查看状态与参数预览、统一设定、单角色覆盖、`role=level` 批量及 `reset`），扩展 `/model think` 与 `/model role-think` 维护模型/角色永久配置，并同步 Tab 补全与提示符标签。
+  - Web 新增/编辑模型表单内嵌独立的「思考模式配置」区块（自动识别联动、预设下拉、自定义字段路径、「+ 添加自定义强度」行及实时 JSON 参数预览），设置弹窗「角色映射」与「全局参数」同步支持默认思考强度与不支持提示，输入栏底栏新增「思考程度」胶囊（一级快捷切换与自定义输入，二级「按角色分别设定 ▸」展开面板独立控制 4 个角色并支持一键重置）；Web 端 AI 消息名称（默认卡片、历史记录、流式与收尾兜底、`ask_user` 兜底）统一由 `"助手"` 改为 `"hydra"`。
+- **Worker KV Cache 前缀优化（`leader.py` / `parallel.py`）**：`LeaderCollaborator._build_worker_messages()` 与 `ParallelCollaborator` 的模块执行/修复/求助调用统一将跨任务共享的静态角色定位、工作目录、请求目标、Shell 约束与代码库上下文前置至 `SYSTEM`，动态子任务描述、模块信息、`target_files`、验收标准与共享发现后置至 `USER`，提高同角色连续调用的前缀缓存命中率。
+- **测试补齐**：新增 `tests/test_reasoning_config.py` 并扩展 `tests/test_web_server.py`、`tests/test_leader_architecture.py`、`tests/test_inter_model_communication.py`、`tests/test_p0_auto_parallel.py`，全量单元测试 **207/207 通过**。
+
 ## [2.1.1] - 2026-12-26
 
 ### 工作台流畅度、目录选择、表格渲染、协作看板与 PowerShell 5.1 约束

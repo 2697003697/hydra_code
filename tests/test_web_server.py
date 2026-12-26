@@ -687,3 +687,96 @@ class WebServerTests(unittest.TestCase):
         self.assertIn("PowerShell 5.1", sys_prompt)
         self.assertIn("$LASTEXITCODE", sys_prompt)
 
+    def test_reasoning_api_and_ws_and_hydra_message_label(self):
+        client, app = self._make_client()
+        self._login(client)
+
+        bad_resp = client.post(
+            "/api/models",
+            json={
+                "name": "bad-field",
+                "provider": "openai",
+                "base_url": "https://example.com/v1",
+                "model_name": "m1",
+                "reasoning_preset": "custom",
+                "reasoning_field": "model",
+            },
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+
+        create_resp = client.post(
+            "/api/models",
+            json={
+                "name": "think-model",
+                "provider": "openai",
+                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "model_name": "qwen3-coder",
+                "api_key_ref": "env:DEMO_KEY",
+                "reasoning_preset": "custom",
+                "reasoning_effort": "medium",
+                "reasoning_field": "extra_body",
+                "reasoning_values": {"deep_24k": {"enable_thinking": True, "thinking_budget": 24576}},
+            },
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        cfg_data = client.get("/api/config").json()
+        self.assertIn("reasoning_presets", cfg_data)
+        self.assertEqual(cfg_data["models"][0]["custom_levels"], ["deep_24k"])
+
+        roles_resp = client.put(
+            "/api/roles",
+            json={
+                "roles": {"fast": "think-model", "opus": "think-model"},
+                "role_reasoning_efforts": {"fast": "off", "opus": "deep_24k"},
+            },
+        )
+        self.assertEqual(roles_resp.status_code, 200)
+        self.assertEqual(roles_resp.json()["config"]["roles"]["opus"]["reasoning_effort"], "deep_24k")
+
+        # 兼容不带 role_reasoning_efforts 的旧请求体
+        legacy_roles = client.put("/api/roles", json={"roles": {"fast": "think-model"}})
+        self.assertEqual(legacy_roles.status_code, 200)
+        self.assertEqual(legacy_roles.json()["config"]["roles"]["opus"]["reasoning_effort"], "deep_24k")
+
+        settings_resp = client.put("/api/settings", json={"default_reasoning_effort": "xhigh"})
+        self.assertEqual(settings_resp.status_code, 200)
+        self.assertEqual(settings_resp.json()["config"]["settings"]["default_reasoning_effort"], "xhigh")
+
+        mode_resp = client.put(
+            "/api/session/mode",
+            json={
+                "reasoning_effort": "max",
+                "role_reasoning_efforts": {"fast": "low"},
+            },
+        )
+        self.assertEqual(mode_resp.status_code, 200)
+        r_state = mode_resp.json()["state"]["reasoning"]
+        self.assertEqual(r_state["session_effort"], "max")
+        self.assertEqual(r_state["role_overrides"], {"fast": "low"})
+
+        cookie_val = client.cookies.get("hydra_web_session")
+        with client.websocket_connect(
+            "/ws/session",
+            headers={
+                "host": "127.0.0.1:8765",
+                "origin": "http://127.0.0.1:8765",
+                "cookie": f"hydra_web_session={cookie_val}",
+            },
+        ) as ws:
+            _ = ws.receive_json()
+            ws.send_json({"type": "mode_switch", "reasoning_effort": "high", "role_reasoning_efforts": {"opus": "deep_24k"}})
+            upd = ws.receive_json()
+            self.assertEqual(upd["type"], "state_update")
+            self.assertEqual(upd["state"]["reasoning"]["session_effort"], "high")
+            self.assertEqual(upd["state"]["reasoning"]["role_overrides"]["opus"], "deep_24k")
+
+            ws.send_json({"type": "mode_switch", "reset_reasoning": True})
+            reset_ev = ws.receive_json()
+            self.assertIsNone(reset_ev["state"]["reasoning"]["session_effort"])
+            self.assertEqual(reset_ev["state"]["reasoning"]["role_overrides"], {})
+
+        app_js = (Path(__file__).resolve().parents[1] / "hydra_code" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn('"助手"', app_js)
+        self.assertIn('roleLabel = "hydra"', app_js)
+        self.assertIsNotNone(app)
+
