@@ -67,6 +67,20 @@ class AtMentionsTests(IsolatedAsyncioTestCase):
             self.assertIn("已按上下文预算截断", exp_big)
             self.assertIn("已截断", meta_big[0][1])
 
+            # 中文逗号、问号与感叹号后均应正常展开
+            for prompt_text in ("请检查，@app.py", "真的吗？@app.py", "完成！@app.py"):
+                exp_punct, meta_punct = expand_at_mentions(prompt_text, base, max_file_chars=200, max_total_chars=400)
+                self.assertIn('<file path="app.py">', exp_punct)
+                self.assertIn("app.py", dict(meta_punct))
+
+            # CLI HydraCompleter 同步识别中文标点后的 @ 补全并忽略邮箱
+            from hydra_code.input_handler import HydraCompleter
+            completer = HydraCompleter(base, Config())
+            for text_before in ("请检查，@app", "真的吗？@app", "完成！@app"):
+                items = [name for name, _, _ in completer.iter_suggestions(text_before)]
+                self.assertIn("app.py", items)
+            self.assertEqual(completer.iter_suggestions("user@example.com"), [])
+
             # 与 ChatSession.process_message 集成
             with patch("hydra_code.memory._get_encoder") as enc, redirect_stdout(StringIO()):
                 enc.return_value.encode.side_effect = list

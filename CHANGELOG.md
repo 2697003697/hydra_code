@@ -2,6 +2,24 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.3.2] - 2026-12-27
+
+### `@文件` 补全、Markdown 解析与 `hydra web` 状态一致性修复
+
+- **`@文件` 补全与附件预览解析修复**：
+  - Web（`hydra_code/web/static/projection.js`）、CLI（`hydra_code/input_handler.py`）与后端展开（`hydra_code/codebase/mentions.py`）统一前置中英文标点分隔符（补齐中文 `！？`），支持 `请检查，@src`、`真的吗？@app`、`完成！@a.py` 等场景，同时继续忽略邮箱、无分隔符汉字和标点中断后的文本。
+  - `projection.js` 重写附件块解析：收紧 `ATTACHED_BLOCK_RE`，新增 `parseAttachedItems()` 按结构化闭合边界定位，避免文件内容含字面 `</file>` / `</directory>` / `</attached_context>` 截断历史预览。
+  - `app.js` 在 `promptInput` 失焦、点击 `.composer-card-wrap` 外部、打开弹窗及切换会话/工作目录时统一关闭 `@` 补全弹窗。
+- **Markdown 行内转义、链接保护与表格解析加固（`hydra_code/web/static/render.js`）**：
+  - 新增 `extractCodeSpans()` 遵循 CommonMark 行内代码转义语义（代码内部反斜杠保持字面量）；行内反斜杠转义仅作用于语法字符 `\`、`` ` ``、`*`、`~`、`[`、`]`、`(`、`)`（保留 Windows 路径），粗体/删除线/斜体补齐非空白边界防止 `\*a* *b*` 跨空格误配对。
+  - `safeHref()` 不再对已转义 URL 二次调用 `escapeHtml()`，消除查询参数 `&` → `&amp;amp;`；新增 `replaceLinks()` 支持 URL 成对括号并将链接开标签占位保护，防止 `*`/`**`/`~~` 改写 `href` 同时保留链接文案内的行内格式。
+  - `splitTableCells()` 改用 `codeTickLen` 与 `isEscapedAt()` 对齐 `formatInline()`，修复代码跨度末尾反斜杠吞列（`` | `a\` | c | ``）与偶数反斜杠 `\\|` 误合并。
+- **`hydra web` 状态一致性与交互细节修复（`server.py` + `app.js` + `styles.css`）**：
+  - `WorkbenchState` 新增 `get_session_key()` 并随会话快照与 `turn_complete` 下发，`mode_switch` 附带 `reason: "mode_switch"`，`/api/compact` 成功后广播 `state_update`。
+  - 修复回合结束后切换底栏胶囊清空实时时间线、跨标签切会话/目录残留旧看板与侧栏未刷新、「压缩对话」不重绘时间线及缺少并发锁/运行态禁用、`stats_update` 反复覆写打开中的底栏弹窗、按角色自定义思考输入框缺少 Enter 提交以及 `browseWorkspaceDirectory()` 漏置 `turnCancelled`。
+  - 设置页模型管理修复测通加载态标红（新增双主题 WCAG AA 中性样式 `.model-test-result.loading`）、编辑含非预设自定义默认思考强度模型时丢值/跨模型残留（显式传递 `preferredEffort` 并避免事件监听误传 `Event`）以及删除正在编辑的模型后表单未重置。
+- **测试补齐**：扩展 `tests/test_web_frontend_behavior.mjs`、`tests/test_web_server.py` 与 `tests/test_tier1_tier2_enhancements.py`，覆盖中文标点补全、字面闭合标签、链接/转义/表格边界、加载态对比度、`session_key`/`mode_switch`/压缩广播与 CLI `HydraCompleter`；全量测试 Python **228/228** + Node **8/8** 通过。
+
 ## [2.3.1] - 2026-12-27
 
 ### 任务清单隔离、全链路运行态收口与 `hydra web` 深度加固

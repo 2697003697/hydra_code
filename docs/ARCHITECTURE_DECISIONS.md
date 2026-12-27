@@ -540,3 +540,7 @@ flowchart TD
    - 新增显式 `turnCancelled` 状态替代清空 `turnStreamedTexts` 隐式表达取消，杜绝取消规划或停止生成后 `turn_complete` 因残留 `last_response` 再次补画完整方案；`turn_footer` 改为等最终答复落位后再统一渲染。
    - 样式层分离 `--accent-text` 与 `--btn-accent-*`/`--btn-warn-hover-fg`，在浅色、暗色、徽章淡底与 hover 全组合下达到 WCAG AA（≥4.5:1）；矮视口通过 `.main-pane` 纵向滚动与媒体查询收紧看板避免输入区裁切。
    - 在保持零 Node.js 运行时依赖的前提下，引入 `tests/test_web_frontend_behavior.mjs`（标准库 `node --test`）对 `projection.js` 纯函数、`index.html` DOM 结构、15 组双主题对比度及关键前端状态守卫执行自动化回归。
+
+4. **单次还原渲染管线与元数据刷新防误绘约定**：
+   - `render.js` 在 `formatInline()` 中按 `extractCodeSpans()` → 语法字符反斜杠占位 → `replaceLinks()` 开标签占位 → 行内强调 → 单次还原（`CODE`/`ESC`/`LINK`）的固定顺序执行，使代码跨度、链接 `href` 与转义字面量互不穿刺，同时保持 Windows 路径反斜杠原样展示；`splitTableCells()` 与之共享相同的反斜杠与闭合反引号语义。
+   - `web/server.py` 通过 `WorkbenchState.get_session_key()` 为快照与 `turn_complete` 提供一致的 4 段会话指纹，并在 `mode_switch` 的 `state_update` 中显式标注 `reason: "mode_switch"`，保证权限/思考/协作等轻量元数据变更与后台 `stats_update` 不会误触发时间线重绘或打断打开中的底栏弹窗，而跨标签切会话、切目录与 `/api/compact` 则通过 `broadcast_state()` 完整同步。

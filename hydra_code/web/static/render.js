@@ -7,32 +7,145 @@ export function escapeHtml(raw) {
     .replace(/'/g, "&#39;");
 }
 
-function safeHref(url) {
-  const trimmed = String(url || "").trim();
+function safeHref(escapedUrl) {
+  const trimmed = String(escapedUrl || "").trim();
   if (/^https?:\/\//i.test(trimmed)) {
-    return escapeHtml(trimmed);
+    // 传入文本已完成 HTML 转义，仅在防御性发现原始危险字符时再次转义，避免 & 变成 &amp;amp;
+    return /["'<>]/.test(trimmed) ? escapeHtml(trimmed) : trimmed;
   }
   return "";
 }
 
+function extractCodeSpans(escaped, codeSpans) {
+  let out = "";
+  let i = 0;
+  while (i < escaped.length) {
+    if (escaped[i] === "`" && !isEscapedAt(escaped, i)) {
+      let tickLen = 1;
+      while (i + tickLen < escaped.length && escaped[i + tickLen] === "`") {
+        tickLen += 1;
+      }
+      const lineEnd = escaped.indexOf("\n", i + tickLen);
+      const searchEnd = lineEnd === -1 ? escaped.length : lineEnd;
+      let j = i + tickLen;
+      let closePos = -1;
+      while (j < searchEnd) {
+        if (escaped[j] === "`") {
+          let runLen = 1;
+          while (j + runLen < searchEnd && escaped[j + runLen] === "`") {
+            runLen += 1;
+          }
+          if (runLen === tickLen) {
+            closePos = j;
+            break;
+          }
+          j += runLen;
+          continue;
+        }
+        j += 1;
+      }
+      if (closePos !== -1) {
+        const idx = codeSpans.length;
+        codeSpans.push(`<code>${escaped.slice(i + tickLen, closePos)}</code>`);
+        out += `\u0000CODE${idx}\u0000`;
+        i = closePos + tickLen;
+        continue;
+      }
+      out += escaped.slice(i, i + tickLen);
+      i += tickLen;
+      continue;
+    }
+    out += escaped[i];
+    i += 1;
+  }
+  return out;
+}
+
+function replaceLinks(text, restoreEscaped, linkOpenTags) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "[") {
+      let closeBracket = -1;
+      for (let j = i + 1; j < text.length; j += 1) {
+        const ch = text[j];
+        if (ch === "\n") break;
+        if (ch === "[") {
+          closeBracket = -1;
+          break;
+        }
+        if (ch === "]") {
+          closeBracket = j;
+          break;
+        }
+      }
+      if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
+        let parenDepth = 0;
+        let urlEnd = -1;
+        for (let k = closeBracket + 2; k < text.length; k += 1) {
+          const ch = text[k];
+          if (/\s/.test(ch)) break;
+          if (ch === "(") {
+            parenDepth += 1;
+            continue;
+          }
+          if (ch === ")") {
+            if (parenDepth === 0) {
+              urlEnd = k;
+              break;
+            }
+            parenDepth -= 1;
+          }
+        }
+        if (urlEnd > closeBracket + 2) {
+          const label = text.slice(i + 1, closeBracket);
+          const rawUrl = text.slice(closeBracket + 2, urlEnd);
+          const href = safeHref(restoreEscaped(rawUrl));
+          if (!href) {
+            out += label;
+          } else {
+            const idx = linkOpenTags.length;
+            linkOpenTags.push(`<a href="${href}" target="_blank" rel="noopener noreferrer">`);
+            out += `\u0000LINK${idx}\u0000${label}</a>`;
+          }
+          i = urlEnd + 1;
+          continue;
+        }
+      }
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+
 function formatInline(escaped) {
   const codeSpans = [];
-  let text = escaped.replace(/`([^`\n]+)`/g, (_, code) => {
-    const idx = codeSpans.length;
-    codeSpans.push(`<code>${code}</code>`);
-    return `\u0000CODE${idx}\u0000`;
+  const escapedChars = [];
+  const linkOpenTags = [];
+  let text = extractCodeSpans(escaped, codeSpans);
+
+  const restoreEscaped = (s) =>
+    s.replace(/\u0000ESC(\d+)\u0000/g, (_, i) => escapedChars[Number(i)] || "");
+
+  // 仅转义行内语法字符，避免误伤 Windows 路径里的反斜杠与点号/下划线
+  text = text.replace(/\\([\\`*~\[\]()])/g, (_, ch) => {
+    const idx = escapedChars.length;
+    escapedChars.push(ch);
+    return `\u0000ESC${idx}\u0000`;
   });
 
-  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
-    const href = safeHref(url);
-    if (!href) return label;
-    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-  });
-  text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  text = text.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-  text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  text = replaceLinks(text, restoreEscaped, linkOpenTags);
+  text = text.replace(/\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/~~([^\s~\n](?:[^~\n]*[^\s~\n])?)~~/g, "<del>$1</del>");
+  text = text.replace(/(^|[^*])\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*/g, "$1<em>$2</em>");
 
-  return text.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSpans[Number(i)] || "");
+  return text.replace(/\u0000(CODE|ESC|LINK)(\d+)\u0000/g, (_, kind, i) => {
+    const idx = Number(i);
+    if (kind === "CODE") return codeSpans[idx] || "";
+    if (kind === "LINK") return linkOpenTags[idx] || "";
+    return escapedChars[idx] || "";
+  });
 }
 
 function isEscapedAt(text, idx) {
@@ -50,20 +163,36 @@ function splitTableCells(line) {
 
   const cells = [];
   let cur = "";
-  let inCode = false;
+  let codeTickLen = 0;
   for (let i = 0; i < s.length; i += 1) {
     const ch = s[i];
-    if (ch === "\\" && i + 1 < s.length && s[i + 1] === "|" && !inCode) {
-      cur += "|";
-      i += 1;
-      continue;
+    if (ch === "`") {
+      if (codeTickLen === 0) {
+        if (!isEscapedAt(s, i)) {
+          let runLen = 1;
+          while (i + runLen < s.length && s[i + runLen] === "`") runLen += 1;
+          codeTickLen = runLen;
+          cur += s.slice(i, i + runLen);
+          i += runLen - 1;
+          continue;
+        }
+      } else {
+        // 代码跨度内反斜杠按字面处理，闭合反引号不检查转义
+        let runLen = 1;
+        while (i + runLen < s.length && s[i + runLen] === "`") runLen += 1;
+        cur += s.slice(i, i + runLen);
+        if (runLen === codeTickLen) {
+          codeTickLen = 0;
+        }
+        i += runLen - 1;
+        continue;
+      }
     }
-    if (ch === "`" && !isEscapedAt(s, i)) {
-      inCode = !inCode;
-      cur += ch;
-      continue;
-    }
-    if (ch === "|" && !inCode) {
+    if (ch === "|" && codeTickLen === 0) {
+      if (isEscapedAt(s, i)) {
+        cur = cur.slice(0, -1) + "|";
+        continue;
+      }
       cells.push(cur.trim());
       cur = "";
       continue;

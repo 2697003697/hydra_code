@@ -1,8 +1,9 @@
 // 会话历史展示投影与纯逻辑辅助（零外部依赖，便于独立测试）
 
 const PLAN_EXEC_MARKER = "\n\n请严格按以下已批准方案执行并完成验证：\n";
-const ATTACHED_BLOCK_RE = /\n?\n?<attached_context>\s*([\s\S]*?)\s*<\/attached_context>\s*$/;
-const ATTACHED_ITEM_RE = /<(file|directory)\s+path="([^"]*)">\n?([\s\S]*?)\n?<\/\1>/g;
+const ATTACHED_BLOCK_RE = /(?:^|\n\n?)<attached_context>\s*(?=<(?:file|directory)\s+path="[^"]*">)([\s\S]*?)\s*<\/attached_context>\s*$/;
+const ATTACHED_OPEN_RE = /^<(file|directory)\s+path="([^"]*)">\n?/;
+const AT_MENTION_RE = /(?:^|[\s，。、；：（）()\[\]【】「」『』,;:!?！？])@([^\s@"'<>|`，。、；：！？]*)$/;
 const TOOL_TARGET_KEYS = [
   "file_path",
   "path",
@@ -18,24 +19,57 @@ function normalizeText(text) {
   return String(text || "").replace(/\r\n/g, "\n").trim();
 }
 
+function parseAttachedItems(inner) {
+  const attachments = [];
+  let cursor = 0;
+
+  while (cursor < inner.length) {
+    while (cursor < inner.length && /\s/.test(inner[cursor])) {
+      cursor += 1;
+    }
+    if (cursor >= inner.length) break;
+
+    const openMatch = inner.slice(cursor).match(ATTACHED_OPEN_RE);
+    if (!openMatch) break;
+
+    const kind = openMatch[1] === "directory" ? "directory" : "file";
+    const path = openMatch[2] || "";
+    const multiline = openMatch[0].endsWith("\n");
+    const contentStart = cursor + openMatch[0].length;
+    const tail = inner.slice(contentStart);
+    const closePrefix = multiline ? "(?:^|\\n)" : "\\n?";
+
+    // 优先按空行分隔的下一项或块尾闭合标签定位，避免文件内容里的字面闭合标签截断预览
+    const nextBlankRe = new RegExp(`^([\\s\\S]*?)${closePrefix}</${kind}>\\n\\n(?=<(?:file|directory)\\s+path="[^"]*">)`);
+    const endRe = new RegExp(`^([\\s\\S]*?)${closePrefix}</${kind}>\\s*$`);
+    const nextSingleRe = new RegExp(`^([\\s\\S]*?)${closePrefix}</${kind}>\\n(?=<(?:file|directory)\\s+path="[^"]*">)`);
+
+    const closeMatch = tail.match(nextBlankRe) || tail.match(endRe) || tail.match(nextSingleRe);
+    if (!closeMatch) break;
+
+    attachments.push({
+      kind,
+      path,
+      content: closeMatch[1] || "",
+    });
+    cursor = contentStart + closeMatch[0].length;
+  }
+
+  return attachments;
+}
+
 export function parseStoredUserMessage(rawContent) {
   const source = String(rawContent || "").replace(/\r\n/g, "\n");
-  const attachments = [];
+  let attachments = [];
   let remaining = source;
 
   const attachedMatch = source.match(ATTACHED_BLOCK_RE);
   if (attachedMatch) {
-    const inner = attachedMatch[1] || "";
-    ATTACHED_ITEM_RE.lastIndex = 0;
-    let itemMatch;
-    while ((itemMatch = ATTACHED_ITEM_RE.exec(inner)) !== null) {
-      attachments.push({
-        kind: itemMatch[1] === "directory" ? "directory" : "file",
-        path: itemMatch[2] || "",
-        content: itemMatch[3] || "",
-      });
+    const parsed = parseAttachedItems(attachedMatch[1] || "");
+    if (parsed.length > 0) {
+      attachments = parsed;
+      remaining = source.slice(0, attachedMatch.index).trimEnd();
     }
-    remaining = source.slice(0, attachedMatch.index).trimEnd();
   }
 
   const markerIdx = remaining.indexOf(PLAN_EXEC_MARKER);
@@ -136,9 +170,9 @@ export function matchAtMention(value, cursorPos) {
   const text = String(value || "");
   const pos = Number.isFinite(cursorPos) ? Math.max(0, Math.min(text.length, cursorPos)) : text.length;
   const textBefore = text.slice(0, pos);
-  const match = textBefore.match(/(^|\s)@([^\s@]*)$/);
+  const match = textBefore.match(AT_MENTION_RE);
   if (!match) return null;
-  const prefix = match[2];
+  const prefix = match[1];
   return {
     startPos: pos - prefix.length - 1,
     endPos: pos,

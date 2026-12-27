@@ -12,6 +12,7 @@ import {
   parseStoredUserMessage,
   resolveStoredToolCall,
 } from "../hydra_code/web/static/projection.js";
+import { renderMarkdown } from "../hydra_code/web/static/render.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATIC_DIR = path.resolve(__dirname, "../hydra_code/web/static");
@@ -80,6 +81,60 @@ test("parseStoredUserMessage splits attachments and detects plan execution promp
   assert.equal(parsedPlan.requirement, "重构登录模块");
   assert.equal(parsedPlan.planText, "## 方案\n1. 拆分 auth.py");
   assert.equal(parsedPlan.attachments.length, 0);
+
+  const withLiteralClosingTags = [
+    "请解释 <attached_context> 的格式，并查看 @notes.md 和 @dir",
+    "",
+    "<attached_context>",
+    '<file path="notes.md">',
+    "行内包含 </file> 标签",
+    "</file>",
+    "以及 </attached_context> 字面文本",
+    "</file>",
+    "",
+    '<directory path="dir">',
+    "sub/</directory>",
+    "</directory>",
+    "keep.txt",
+    "</directory>",
+    "</attached_context>",
+  ].join("\n");
+  const parsedClosing = parseStoredUserMessage(withLiteralClosingTags);
+  assert.equal(parsedClosing.kind, "user");
+  assert.equal(parsedClosing.text, "请解释 <attached_context> 的格式，并查看 @notes.md 和 @dir");
+  assert.equal(parsedClosing.attachments.length, 2);
+  assert.deepEqual(parsedClosing.attachments[0], {
+    kind: "file",
+    path: "notes.md",
+    content: "行内包含 </file> 标签\n</file>\n以及 </attached_context> 字面文本",
+  });
+  assert.deepEqual(parsedClosing.attachments[1], {
+    kind: "directory",
+    path: "dir",
+    content: "sub/</directory>\n</directory>\nkeep.txt",
+  });
+
+  const singleLiteralTag = [
+    "查看 @end.xml",
+    "",
+    "<attached_context>",
+    '<file path="end.xml">',
+    "</file>",
+    "</file>",
+    "</attached_context>",
+  ].join("\n");
+  const parsedSingle = parseStoredUserMessage(singleLiteralTag);
+  assert.equal(parsedSingle.text, "查看 @end.xml");
+  assert.deepEqual(parsedSingle.attachments, [
+    { kind: "file", path: "end.xml", content: "</file>" },
+  ]);
+
+  const proseOnly = "说明一下 <attached_context> 的结构";
+  assert.deepEqual(parseStoredUserMessage(proseOnly), {
+    kind: "user",
+    text: proseOnly,
+    attachments: [],
+  });
 });
 
 test("pairStoredToolResults prefers structured tool_success and avoids false positives on legacy logs", () => {
@@ -142,6 +197,38 @@ test("matchAtMention respects word boundaries and cursor position", () => {
     endPos: 10,
     prefix: "src/ap",
   });
+  assert.deepEqual(matchAtMention("请检查，@src", 8), {
+    startPos: 4,
+    endPos: 8,
+    prefix: "src",
+  });
+  assert.deepEqual(matchAtMention("请看（@app", 7), {
+    startPos: 3,
+    endPos: 7,
+    prefix: "app",
+  });
+  assert.deepEqual(matchAtMention("真的吗？@src", 8), {
+    startPos: 4,
+    endPos: 8,
+    prefix: "src",
+  });
+  assert.deepEqual(matchAtMention("完成！@a.py", 8), {
+    startPos: 3,
+    endPos: 8,
+    prefix: "a.py",
+  });
+  assert.deepEqual(matchAtMention("注意：@", 4), {
+    startPos: 3,
+    endPos: 4,
+    prefix: "",
+  });
+  assert.deepEqual(matchAtMention("check,@src", 10), {
+    startPos: 6,
+    endPos: 10,
+    prefix: "src",
+  });
+  assert.equal(matchAtMention("请检查，@src，然后", 11), null);
+  assert.equal(matchAtMention("请检查@src", 7), null);
   assert.equal(matchAtMention("user@example.com", 16), null);
   assert.equal(matchAtMention("看看 @src/ap 之后", 13), null);
   assert.deepEqual(matchAtMention("@note", 5), {
@@ -149,6 +236,77 @@ test("matchAtMention respects word boundaries and cursor position", () => {
     endPos: 5,
     prefix: "note",
   });
+});
+
+test("renderMarkdown honors backslash escapes without breaking code spans or Windows paths", () => {
+  assert.equal(renderMarkdown("\\*literal*"), "<p>*literal*</p>");
+  assert.equal(renderMarkdown("\\*\\*bold\\*\\*"), "<p>**bold**</p>");
+  assert.equal(renderMarkdown("\\~\\~strike\\~\\~"), "<p>~~strike~~</p>");
+  assert.equal(renderMarkdown("\\*a* *b*"), "<p>*a* <em>b</em></p>");
+  assert.equal(renderMarkdown("\\*\\*a** **b**"), "<p>**a** <strong>b</strong></p>");
+  assert.equal(renderMarkdown("\\~\\~a~~ ~~b~~"), "<p>~~a~~ <del>b</del></p>");
+  assert.equal(renderMarkdown("\\\\*italic*"), "<p>\\<em>italic</em></p>");
+  assert.equal(renderMarkdown("\\\\\\*literal*"), "<p>\\*literal*</p>");
+  assert.equal(renderMarkdown("\\`not code\\`"), "<p>`not code`</p>");
+  assert.equal(renderMarkdown("`\\*code*`"), "<p><code>\\*code*</code></p>");
+  assert.equal(renderMarkdown("`a\\`"), "<p><code>a\\</code></p>");
+  assert.equal(renderMarkdown("\\\\`code`"), "<p>\\<code>code</code></p>");
+  assert.equal(
+    renderMarkdown("\\[text](https://example.com)"),
+    "<p>[text](https://example.com)</p>"
+  );
+  assert.equal(
+    renderMarkdown(".\\.venv\\Scripts\\python.exe hydra_code\\__init__.py C:\\Users\\name\\app.py"),
+    "<p>.\\.venv\\Scripts\\python.exe hydra_code\\__init__.py C:\\Users\\name\\app.py</p>"
+  );
+  assert.equal(
+    renderMarkdown("**粗体** *斜体* ~~删除~~"),
+    "<p><strong>粗体</strong> <em>斜体</em> <del>删除</del></p>"
+  );
+  assert.match(
+    renderMarkdown("| 列A | 列B |\n|---|---|\n| \\*原样* | **加粗** |"),
+    /<table class="md-table">[\s\S]*<td>\*原样\*<\/td><td><strong>加粗<\/strong><\/td>/
+  );
+  assert.equal(
+    renderMarkdown("[q](https://example.com?a=1&b=2)"),
+    '<p><a href="https://example.com?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">q</a></p>'
+  );
+  assert.equal(
+    renderMarkdown("[a](https://example.com/x*1) and [b](https://example.com/y*2)"),
+    '<p><a href="https://example.com/x*1" target="_blank" rel="noopener noreferrer">a</a> and <a href="https://example.com/y*2" target="_blank" rel="noopener noreferrer">b</a></p>'
+  );
+  assert.equal(
+    renderMarkdown("[d](https://example.com/~~v1~~)"),
+    '<p><a href="https://example.com/~~v1~~" target="_blank" rel="noopener noreferrer">d</a></p>'
+  );
+  assert.equal(
+    renderMarkdown("[wiki](https://en.wikipedia.org/wiki/Foo_(bar))"),
+    '<p><a href="https://en.wikipedia.org/wiki/Foo_(bar)" target="_blank" rel="noopener noreferrer">wiki</a></p>'
+  );
+  assert.equal(
+    renderMarkdown("[**粗体**](https://example.com/a*b) 和 [\\*字面*](https://example.com)"),
+    '<p><a href="https://example.com/a*b" target="_blank" rel="noopener noreferrer"><strong>粗体</strong></a> 和 <a href="https://example.com" target="_blank" rel="noopener noreferrer">*字面*</a></p>'
+  );
+  assert.equal(
+    renderMarkdown("数组 [0] 见 [文档](https://example.com)"),
+    '<p>数组 [0] 见 <a href="https://example.com" target="_blank" rel="noopener noreferrer">文档</a></p>'
+  );
+  assert.equal(
+    renderMarkdown("[a \\[b\\]](https://example.com)"),
+    '<p><a href="https://example.com" target="_blank" rel="noopener noreferrer">a [b]</a></p>'
+  );
+  assert.match(
+    renderMarkdown("| 列1 | 列2 |\n|---|---|\n| `a\\` | c |"),
+    /<tbody><tr><td><code>a\\<\/code><\/td><td>c<\/td><\/tr><\/tbody>/
+  );
+  assert.match(
+    renderMarkdown("| 列1 | 列2 |\n|---|---|\n| a\\\\|b | c |"),
+    /<tbody><tr><td>a\\<\/td><td>b<\/td><\/tr><\/tbody>/
+  );
+  assert.match(
+    renderMarkdown("| 列1 | 列2 |\n|---|---|\n| a\\|b | c |"),
+    /<tbody><tr><td>a\|b<\/td><td>c<\/td><\/tr><\/tbody>/
+  );
 });
 
 test("needsFallbackFinalResponse catches non-streamed tails without duplicating streamed replies", () => {
@@ -225,7 +383,10 @@ test("styles.css meets board height budget, short-viewport safety, and light/dar
     ["dark button fg on bg", darkVars["--btn-accent-fg"], darkVars["--btn-accent-bg"]],
     ["dark button fg on hover", darkVars["--btn-accent-fg"], darkVars["--btn-accent-hover"]],
     ["dark warn hover fg on --yellow", darkVars["--btn-warn-hover-fg"], darkVars["--yellow"]],
+    ["light loading text on --panel", lightVars["--muted"], lightVars["--panel"]],
+    ["dark loading text on --panel", darkVars["--muted"], darkVars["--panel"]],
   ];
+  assert.match(css, /\.model-test-result\.loading\s*\{/);
   for (const [label, fg, bg] of cases) {
     assert.ok(fg && bg, `missing color token for ${label}`);
     const ratio = contrastRatio(fg, bg);
@@ -240,4 +401,16 @@ test("app.js guards cancelled fallback, Escape during @ debounce, cross-tab owne
   assert.match(appJs, /ownsActiveTurn/);
   const apiFetchBody = (appJs.match(/async function apiFetch[\s\S]*?return data;\s*\}/) || [""])[0];
   assert.ok(apiFetchBody.indexOf("await resp.json()") < apiFetchBody.indexOf("window.clearTimeout(timer)"));
+
+  assert.match(appJs, /ev\.reason !== "mode_switch"/);
+  assert.match(appJs, /if \(ev\.session_key\)\s*\{\s*appState\.renderedSessionKey = ev\.session_key;/);
+  assert.match(appJs, /if \(appState\.compacting \|\| appState\.running\) return;/);
+  assert.match(appJs, /applySessionState\(res\.state,\s*\{\s*renderMessages:\s*Boolean\(res\.ok\)\s*\}\)/);
+  assert.match(appJs, /updateWorkspaceBadges\(\{\s*refreshMenus:\s*false\s*\}\)/);
+  assert.match(appJs, /input\.addEventListener\("blur",\s*\(\)\s*=>\s*\{\s*hideAtPopup\(\);/);
+  assert.match(appJs, /!ev\.target\.closest\("\.composer-card-wrap"\)/);
+  assert.match(appJs, /const resultCls = isTesting \? "loading" : \(testRes\.ok \? "ok" : "fail"\);/);
+  assert.match(appJs, /if \(\$\("editingModelName"\)\.value\.trim\(\) === name\) resetModelForm\(\);/);
+  assert.match(appJs, /syncProviderUI\(model\.reasoning_effort \|\| ""\)/);
+  assert.doesNotMatch(appJs, /addEventListener\("(?:change|input)",\s*sync(?:Provider|ReasoningForm)UI\)/);
 });

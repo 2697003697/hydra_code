@@ -1151,6 +1151,12 @@ class WebServerTests(unittest.TestCase):
                 ev2_run = await c2.receive_json()
                 self.assertEqual(ev2_run["type"], "state_update")
                 self.assertTrue(ev2_run["state"]["running"])
+                self.assertTrue(ev2_run["state"].get("session_key"))
+
+                await c2.send_json({"type": "mode_switch", "permission_mode": "auto"})
+                ev2_mode = await c2.receive_json()
+                self.assertEqual(ev2_mode["type"], "state_update")
+                self.assertEqual(ev2_mode.get("reason"), "mode_switch")
 
                 await c2.send_json({"type": "cancel"})
                 ev2_idle = await c2.receive_json()
@@ -1165,7 +1171,23 @@ class WebServerTests(unittest.TestCase):
                         saw_cancelled = True
                     elif ev1["type"] == "turn_complete":
                         saw_complete = True
+                        self.assertTrue(ev1.get("session_key"))
                 self.assertTrue(saw_cancelled)
+
+                # /api/compact 成功后应向连接的标签页广播最新 state_update
+                state_obj = app.state.workbench
+                async def _fake_compact(_focus=""):
+                    state_obj.session.messages.append(Message(role=Role.USER, content="摘要内容"))
+                    return True, "已压缩"
+
+                with patch.object(state_obj.session, "compact_conversation", side_effect=_fake_compact):
+                    resp = client.post("/api/compact", json={"focus": ""})
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertTrue(resp.json()["ok"])
+                    self.assertTrue(resp.json()["state"].get("session_key"))
+                ev2_compact = await c2.receive_json()
+                self.assertEqual(ev2_compact["type"], "state_update")
+                self.assertEqual(ev2_compact["state"]["session_key"], resp.json()["state"]["session_key"])
             finally:
                 await c1.disconnect()
                 await c2.disconnect()

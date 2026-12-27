@@ -157,6 +157,7 @@ const appState = {
   turnStreamedTexts: [],
   renderedSessionKey: "",
   undoInFlight: false,
+  compacting: false,
   modalStack: [],
   wasDrawerViewport: false,
   currentAssistant: null,
@@ -465,6 +466,8 @@ function setRunning(running) {
   }
   const pillBtn = $("workspacePillBtn");
   if (pillBtn) pillBtn.disabled = appState.running || appState.browsingWorkspace;
+  const compactBtn = $("compactBtn");
+  if (compactBtn) compactBtn.disabled = appState.running || appState.compacting;
   const statsBtn = $("openStatsBtn");
   if (statsBtn) statsBtn.classList.toggle("is-live", appState.running);
   $("composerHint").textContent = appState.running
@@ -1100,10 +1103,17 @@ function renderPlanExecMessage(parsed) {
 
 function computeSessionKey(state) {
   if (!state) return "";
+  if (typeof state.session_key === "string" && state.session_key) {
+    return state.session_key;
+  }
   const msgs = Array.isArray(state.messages) ? state.messages : [];
   const last = msgs.length ? msgs[msgs.length - 1] : null;
   const lastLen = last ? String(last.content || "").length : 0;
-  return `${state.session_id || ""}:${msgs.length}:${lastLen}`;
+  let totalLen = 0;
+  for (const m of msgs) {
+    if (m && typeof m === "object") totalLen += String(m.content || "").length;
+  }
+  return `${state.session_id || ""}:${msgs.length}:${lastLen}:${totalLen}`;
 }
 
 function renderStoredMessages(messages) {
@@ -1538,7 +1548,7 @@ function sendReasoningSwitch(payload) {
   sendWs({ type: "mode_switch", ...payload });
 }
 
-function renderThinkPillAndMenu() {
+function renderThinkPillAndMenu({ forceMenu = false } = {}) {
   const btn = $("thinkMenuBtn");
   const menu = $("thinkMenu");
   const labelEl = $("thinkPillLabel");
@@ -1567,6 +1577,16 @@ function renderThinkPillAndMenu() {
   }
   labelEl.textContent = pillText;
   btn.classList.toggle("think-active", isCustomActive);
+
+  // 菜单展开且用户在输入或操作下拉框时，不因后台状态刷新重建节点
+  if (
+    !forceMenu
+    && !menu.classList.contains("hidden")
+    && menu.contains(document.activeElement)
+    && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)
+  ) {
+    return;
+  }
 
   const quickLevels = ["default", ...STANDARD_REASONING_LEVELS];
   const quickChipsHtml = quickLevels
@@ -1675,7 +1695,7 @@ function renderThinkPillAndMenu() {
   $("thinkRolesToggle")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     appState.thinkRolesExpanded = !appState.thinkRolesExpanded;
-    renderThinkPillAndMenu();
+    renderThinkPillAndMenu({ forceMenu: true });
   });
 
   menu.querySelectorAll("[data-think-role-select]").forEach((sel) => {
@@ -1685,7 +1705,7 @@ function renderThinkPillAndMenu() {
       const role = sel.getAttribute("data-think-role-select");
       if (sel.value === "__custom__") {
         appState.thinkRoleCustomEditing[role] = true;
-        renderThinkPillAndMenu();
+        renderThinkPillAndMenu({ forceMenu: true });
         menu.querySelector(`[data-think-role-custom-input="${role}"]`)?.focus();
         return;
       }
@@ -1693,6 +1713,19 @@ function renderThinkPillAndMenu() {
       sendReasoningSwitch({
         role_reasoning_efforts: { [role]: sel.value === "" ? "default" : sel.value },
       });
+    });
+  });
+
+  menu.querySelectorAll("[data-think-role-custom-input]").forEach((inp) => {
+    inp.addEventListener("click", (ev) => ev.stopPropagation());
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const role = inp.getAttribute("data-think-role-custom-input");
+        menu.querySelector(`[data-think-role-custom-apply="${role}"]`)?.click();
+      }
     });
   });
 
@@ -2043,13 +2076,39 @@ function handleWsEvent(ev) {
           shouldRender = timelineEmpty || nextKey !== appState.renderedSessionKey;
         } else if (
           ev.type === "state_update"
+          && ev.reason !== "mode_switch"
           && !appState.ownsActiveTurn
           && !appState.awaitingTurnStart
           && !ev.state.running
         ) {
           shouldRender = nextKey !== appState.renderedSessionKey;
         }
+        const prevSession = appState.session;
+        const sessionOrDirChanged = Boolean(
+          prevSession
+          && (
+            (ev.state.session_id && ev.state.session_id !== prevSession.session_id)
+            || (ev.state.working_dir && ev.state.working_dir !== prevSession.working_dir)
+          )
+        );
+        if (shouldRender && sessionOrDirChanged) {
+          closeModal("diffModal");
+          hideAtPopup();
+          appState.activeDraftSession = null;
+          appState.liveStreamChars = 0;
+          appState.turnCancelled = false;
+          appState.pendingTurnFooter = null;
+          appState.turnStreamedTexts = [];
+          clearMonitorState({ resetCollapse: true });
+          appState.todoSnapshot = null;
+          appState.todoCollapsed = false;
+          appState.runningToolPills = [];
+          renderBoardArea();
+        }
         applySessionState(ev.state, { renderMessages: shouldRender });
+        if (shouldRender && ev.type === "state_update") {
+          loadSessions();
+        }
       }
       break;
     case "turn_start": {
@@ -2078,7 +2137,7 @@ function handleWsEvent(ev) {
       if (appState.session) {
         if (ev.working_dir) appState.session.working_dir = ev.working_dir;
         if (typeof ev.git_branch === "string") appState.session.git_branch = ev.git_branch;
-        updateWorkspaceBadges();
+        updateWorkspaceBadges({ refreshMenus: false });
       }
       renderSessions();
       ensureWorkingIndicator("正在分析请求...");
@@ -2096,7 +2155,7 @@ function handleWsEvent(ev) {
         if (ev.working_dir) appState.session.working_dir = ev.working_dir;
         if (typeof ev.git_branch === "string") appState.session.git_branch = ev.git_branch;
         if (Array.isArray(ev.instruction_files)) appState.session.instruction_files = ev.instruction_files;
-        updateWorkspaceBadges();
+        updateWorkspaceBadges({ refreshMenus: false });
         const statsTab = $("tab-stats");
         if (statsTab && !statsTab.classList.contains("hidden") && !$("settingsModal").classList.contains("hidden")) {
           renderStats();
@@ -2383,6 +2442,9 @@ function handleWsEvent(ev) {
       if (ev.save_error) {
         showToast(`会话保存失败：${ev.save_error}`, "error");
       }
+      if (ev.session_key) {
+        appState.renderedSessionKey = ev.session_key;
+      }
       appState.ownsActiveTurn = false;
       appState.turnCancelled = false;
       appState.awaitingTurnStart = false;
@@ -2399,7 +2461,7 @@ function handleWsEvent(ev) {
         appState.session.memory = ev.memory || appState.session.memory;
         appState.session.checkpoint_count = ev.checkpoint_count ?? appState.session.checkpoint_count;
         appState.session.work_history = ev.work_history || appState.session.work_history;
-        updateWorkspaceBadges();
+        updateWorkspaceBadges({ refreshMenus: false });
         renderStats();
       }
       loadSessions();
@@ -2501,7 +2563,7 @@ function formatWorkspaceDisplay(fullPath) {
   return `…${sep}${parts.slice(-2).join(sep)}`;
 }
 
-function updateWorkspaceBadges() {
+function updateWorkspaceBadges({ refreshMenus = true } = {}) {
   const s = appState.session;
   if (!s) return;
   const pathEl = $("workspacePath");
@@ -2527,9 +2589,11 @@ function updateWorkspaceBadges() {
   $("setupBanner").classList.toggle("hidden", !noRoles);
   $("settingsDot").classList.toggle("hidden", !noRoles);
 
-  renderPermPillAndMenu();
-  renderThinkPillAndMenu();
-  renderCollabPillAndMenu();
+  if (refreshMenus) {
+    renderPermPillAndMenu();
+    renderThinkPillAndMenu();
+    renderCollabPillAndMenu();
+  }
 }
 
 function applySessionState(state, { renderMessages = false } = {}) {
@@ -2560,8 +2624,9 @@ function renderModelList() {
         : `<span class="chip chip-yellow">未配置密钥</span>`;
       const testRes = appState.modelTests[m.name];
       const isTesting = Boolean(testRes?.loading);
+      const resultCls = isTesting ? "loading" : (testRes.ok ? "ok" : "fail");
       const testHtml = testRes
-        ? `<div class="model-test-result ${testRes.ok ? "ok" : "fail"}">${
+        ? `<div class="model-test-result ${resultCls}">${
             isTesting
               ? "正在测试连通性..."
               : testRes.ok
@@ -2849,9 +2914,9 @@ function setCredMode(mode) {
   $("credEnvRow").classList.toggle("hidden", appState.credMode !== "env");
 }
 
-function syncProviderUI() {
+function syncProviderUI(preferredEffort = undefined) {
   $("mApiVersionWrap").classList.toggle("hidden", $("mProvider").value !== "azure");
-  syncReasoningFormUI();
+  syncReasoningFormUI(preferredEffort);
 }
 
 function addCustomReasoningRow(name = "", value = "") {
@@ -2909,7 +2974,7 @@ function collectReasoningValuesFromForm() {
   return values;
 }
 
-function syncReasoningFormUI() {
+function syncReasoningFormUI(preferredEffort = undefined) {
   const presetEl = $("mReasoningPreset");
   if (!presetEl) return;
   const preset = presetEl.value || "auto";
@@ -2971,7 +3036,7 @@ function syncReasoningFormUI() {
 
   const effortSel = $("mReasoningEffort");
   if (effortSel) {
-    const cur = effortSel.value;
+    const cur = preferredEffort !== undefined ? String(preferredEffort || "") : effortSel.value;
     const opts = [{ value: "", label: "跟随角色/全局默认" }]
       .concat(STANDARD_REASONING_LEVELS.map((l) => ({ value: l, label: `${getReasoningLabel(l)} (${l})` })))
       .concat(customNames.map((l) => ({ value: l, label: `${l}（自定义）` })));
@@ -3032,7 +3097,7 @@ function resetModelForm() {
   appState.reasoningMappingExpanded = false;
   renderReasoningStdRows({});
   setCredMode("local");
-  syncProviderUI();
+  syncProviderUI("");
 }
 
 function fillModelForm(name) {
@@ -3080,8 +3145,7 @@ function fillModelForm(name) {
   $("clearKeyWrap").classList.toggle("hidden", !model.secret?.configured);
   $("modelFormTitle").textContent = `编辑模型：${model.name}`;
   $("cancelEditModelBtn").classList.remove("hidden");
-  syncProviderUI();
-  if ($("mReasoningEffort")) $("mReasoningEffort").value = model.reasoning_effort || "";
+  syncProviderUI(model.reasoning_effort || "");
   $("modelForm").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
@@ -3166,6 +3230,7 @@ async function deleteModel(name) {
     appState.config = res.config;
     delete appState.modelTests[name];
     renderConfig();
+    if ($("editingModelName").value.trim() === name) resetModelForm();
     await refreshState();
     showToast(`已删除模型 ${name}`, "success");
   } catch (err) {
@@ -3264,6 +3329,7 @@ async function resumeSession(sessionId) {
       body: { include_all: appState.showAllSessions },
     });
     closeModal("diffModal");
+    hideAtPopup();
     appState.activeDraftSession = null;
     appState.liveStreamChars = 0;
     appState.turnCancelled = false;
@@ -3287,6 +3353,7 @@ async function newSession() {
   try {
     const res = await apiFetch("/api/session/new", { method: "POST" });
     closeModal("diffModal");
+    hideAtPopup();
     appState.activeDraftSession = null;
     appState.liveStreamChars = 0;
     appState.turnCancelled = false;
@@ -3368,16 +3435,29 @@ async function runUndo(force = false) {
 }
 
 async function runCompact() {
+  if (appState.compacting || appState.running) return;
+  appState.compacting = true;
+  const compactBtn = $("compactBtn");
+  const labelEl = compactBtn?.querySelector(".btn-label");
+  if (compactBtn) compactBtn.disabled = true;
+  if (labelEl) labelEl.textContent = "压缩中...";
   try {
     const res = await apiFetch("/api/compact", {
       method: "POST",
       body: { focus: "" },
       timeoutMs: 120000,
     });
-    applySessionState(res.state);
+    applySessionState(res.state, { renderMessages: Boolean(res.ok) });
+    if (res.ok) {
+      await loadSessions();
+    }
     showToast(res.message || "已完成压缩", res.ok ? "success" : "info");
   } catch (err) {
     showToast(err.message, "error");
+  } finally {
+    appState.compacting = false;
+    if (compactBtn) compactBtn.disabled = appState.running;
+    if (labelEl) labelEl.textContent = "压缩对话";
   }
 }
 
@@ -3410,8 +3490,10 @@ async function browseWorkspaceDirectory({ apply = true } = {}) {
     if (res.cancelled || !res.path) return;
     if (apply && res.state) {
       closeModal("diffModal");
+      hideAtPopup();
       appState.activeDraftSession = null;
       appState.liveStreamChars = 0;
+      appState.turnCancelled = false;
       appState.pendingTurnFooter = null;
       appState.turnStreamedTexts = [];
       clearMonitorState({ resetCollapse: true });
@@ -3445,6 +3527,7 @@ async function switchWorkspace(ev) {
     const res = await apiFetch("/api/workspace", { method: "PUT", body: { working_dir: dir } });
     closeModal("workspaceModal");
     closeModal("diffModal");
+    hideAtPopup();
     appState.activeDraftSession = null;
     appState.liveStreamChars = 0;
     appState.turnCancelled = false;
@@ -3518,6 +3601,7 @@ function getModalFocusable(modalEl) {
 function openModal(id, { focusSelector = "" } = {}) {
   const modal = $(id);
   if (!modal) return;
+  hideAtPopup();
   const triggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const alreadyIdx = appState.modalStack.findIndex((item) => item.id === id);
   if (alreadyIdx === -1) {
@@ -3749,7 +3833,7 @@ function bindEvents() {
     const willOpen = menu.classList.contains("hidden");
     closePopovers();
     if (willOpen) {
-      renderThinkPillAndMenu();
+      renderThinkPillAndMenu({ forceMenu: true });
       menu.classList.remove("hidden");
       $("thinkMenuBtn").setAttribute("aria-expanded", "true");
     }
@@ -3769,6 +3853,9 @@ function bindEvents() {
   document.addEventListener("click", (ev) => {
     if (!ev.target.closest(".pill-wrap")) {
       closePopovers();
+    }
+    if (!ev.target.closest(".composer-card-wrap")) {
+      hideAtPopup();
     }
   });
 
@@ -3886,6 +3973,9 @@ function bindEvents() {
       hideAtPopup();
     }
   });
+  input.addEventListener("blur", () => {
+    hideAtPopup();
+  });
   input.addEventListener("keyup", (ev) => {
     if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) {
       if (!matchAtMention(input.value, input.selectionStart || 0)) {
@@ -3945,12 +4035,12 @@ function bindEvents() {
     }
   });
 
-  $("mProvider").addEventListener("change", syncProviderUI);
-  $("mBaseUrl").addEventListener("input", syncReasoningFormUI);
-  $("mModelName").addEventListener("input", syncReasoningFormUI);
-  $("mReasoningPreset")?.addEventListener("change", syncReasoningFormUI);
-  $("mReasoningField")?.addEventListener("input", syncReasoningFormUI);
-  $("mReasoningPreviewLevel")?.addEventListener("change", syncReasoningFormUI);
+  $("mProvider").addEventListener("change", () => syncProviderUI());
+  $("mBaseUrl").addEventListener("input", () => syncReasoningFormUI());
+  $("mModelName").addEventListener("input", () => syncReasoningFormUI());
+  $("mReasoningPreset")?.addEventListener("change", () => syncReasoningFormUI());
+  $("mReasoningField")?.addEventListener("input", () => syncReasoningFormUI());
+  $("mReasoningPreviewLevel")?.addEventListener("change", () => syncReasoningFormUI());
   $("mReasoningAdvancedToggle")?.addEventListener("click", () => {
     appState.reasoningMappingExpanded = !appState.reasoningMappingExpanded;
     syncReasoningFormUI();

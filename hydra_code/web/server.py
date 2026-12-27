@@ -569,10 +569,17 @@ class WorkbenchState:
             },
         }
 
+    def get_session_key(self) -> str:
+        non_sys = [m for m in self.session.messages if m.role != Role.SYSTEM]
+        last_len = len(str(non_sys[-1].content or "")) if non_sys else 0
+        total_len = sum(len(str(m.content or "")) for m in non_sys)
+        return f"{self.session.session_id}:{len(non_sys)}:{last_len}:{total_len}"
+
     def get_session_snapshot(self) -> dict[str, Any]:
         non_sys = [m for m in self.session.messages if m.role != Role.SYSTEM]
         return {
             "session_id": self.session.session_id,
+            "session_key": self.get_session_key(),
             "working_dir": str(self.working_dir),
             "git_branch": _read_git_branch(self.working_dir),
             "instruction_files": list(self.session.loaded_instruction_files),
@@ -1260,6 +1267,7 @@ def create_app(
         ok, message = await state.session.compact_conversation(body.focus)
         if ok:
             state.session.save_to_store()
+            state.broadcast_state()
         return {"ok": ok, "message": message, "state": state.get_session_snapshot()}
 
     @app.get("/api/files")
@@ -1364,6 +1372,7 @@ def create_app(
             adapter.emit({
                 "type": "turn_complete",
                 "mode": state.session.mode_label,
+                "session_key": state.get_session_key(),
                 "response": state.session.last_response,
                 "error": state.session.last_error,
                 "save_error": state.session.last_save_error,
@@ -1515,7 +1524,11 @@ def create_app(
                             role_reasoning_efforts=role_efforts,
                             reset_reasoning=bool(msg.get("reset_reasoning", False)),
                         )
-                        adapter.emit({"type": "state_update", "state": state.get_session_snapshot()})
+                        adapter.emit({
+                            "type": "state_update",
+                            "reason": "mode_switch",
+                            "state": state.get_session_snapshot(),
+                        })
                     except ValueError as exc:
                         adapter.emit({"type": "error", "message": str(exc)})
 

@@ -2410,6 +2410,11 @@ html[data-theme="dark"] .md-table tbody tr:nth-child(even) td {
   color: var(--red);
 }
 
+.model-test-result.loading {
+  background: var(--panel);
+  color: var(--muted);
+}
+
 .card-form {
   background: var(--surface);
   border: 1px solid var(--border);

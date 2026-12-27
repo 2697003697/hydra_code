@@ -9,7 +9,7 @@ from pathlib import Path
 from .ignore import GitIgnoreMatcher, is_binary_file
 
 # 仅在行首、空白或常见中英文分隔符后触发 @ 提及，避免误伤邮箱地址（如 user@example.com）
-_MENTION_RE = re.compile(r"(?:^|(?<=[\s，。、；：（）()\[\]【】「」『』,;:!?]))@([^\s@\"'<>|`，。、；：！？]+)")
+_MENTION_RE = re.compile(r"(?:^|(?<=[\s，。、；：（）()\[\]【】「」『』,;:!?！？]))@([^\s@\"'<>|`，。、；：！？]+)")
 _TRAILING_PUNCT = ",.，。、:：;；)）]】?？!！"
 
 

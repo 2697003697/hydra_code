@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -267,14 +268,15 @@ class HydraCompleter(Completer):  # type: ignore[misc]
                         ]
             return []
 
-        # 2. @文件路径 补全
-        at_idx = text_before_cursor.rfind("@")
-        if at_idx != -1:
-            if at_idx == 0 or text_before_cursor[at_idx - 1].isspace():
-                file_prefix = text_before_cursor[at_idx + 1:]
-                if " " not in file_prefix and "\t" not in file_prefix:
-                    files = _collect_workspace_files(self.working_dir, file_prefix, limit=30)
-                    return [(rel, -len(file_prefix), "工作区文件") for rel in files]
+        # @文件路径补全，分隔符与后端展开及 Web 端保持一致
+        at_match = re.search(
+            r"(?:^|[\s，。、；：（）()\[\]【】「」『』,;:!?！？])@([^\s@\"'<>|`，。、；：！？]*)$",
+            text_before_cursor,
+        )
+        if at_match:
+            file_prefix = at_match.group(1)
+            files = _collect_workspace_files(self.working_dir, file_prefix, limit=30)
+            return [(rel, -len(file_prefix), "工作区文件") for rel in files]
 
         return []
 
