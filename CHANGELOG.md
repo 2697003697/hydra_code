@@ -2,6 +2,26 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.3.1] - 2026-12-27
+
+### 任务清单隔离、全链路运行态收口与 `hydra web` 深度加固
+
+- **任务清单隔离与全链路运行态收口**：
+  - `hydra_code/prompts.py` 将 `todo_write` 拆分为独立的 `TODO_CHECKLIST_POLICY`，仅注入单模型/Auto 简单路径主提示词；同时在 `leader.py` 与 `parallel.py` 所有工具列表中排除 `todo_write`，避免与协作看板重复冲突。
+  - `ToolRegistry`（`hydra_code/tools/base.py`）新增回合级 `begin_turn()`（自动重置任务清单）与 `finalize_todo(succeeded=...)`，在 `ChatSession.process_message()` 与 `generate_plan()` 结束或取消时自动收口未完成项；`ToolRegistry.execute()` 在捕获 `asyncio.CancelledError` 时补发工具取消结果事件。
+  - `ParallelCollaborator`（`hydra_code/orchestration/parallel.py`）改为实时推送任务清单更新，在默认架构/回退路径初始化清单、整合补救成功时同步完成状态、取消时将进行中项标记失败。
+  - `hydra_code/ui.py` 与 `hydra_code/web/ui_adapter.py` 为 Leader/Parallel 监控看板新增 `finalize_abnormal()`，`live_monitor()` 在异常或取消时自动收口任务与阶段标题；`StreamRenderer` 修复纯思考流完成或中断时未折叠的问题；Web 前端同步收口跨卡片运行中工具胶囊、挂起交互卡（审批/提问/环路/规划）及空思考块。
+- **`hydra web` 展示投影、交互与可访问性深度加固（含后端协同）**：
+  - 新增零构建原生 ES 模块 `hydra_code/web/static/projection.js`，将历史会话渲染与存储结构解耦：拆离 `<attached_context>` 附件标签、折叠展示内部“已批准方案执行”提示；`session_store.py` 同步清理侧边栏预览摘要。`Message` 新增本地持久化但不进入 `to_dict()` 的结构化 `tool_success` 字段，彻底消除历史工具假绿勾与误判正文/日志为失败的问题。
+  - `ui.py`、`web/ui_adapter.py` 与 `tools/base.py` 端到端透传工具 `call_id` 至 WebSocket `tool_start`/`tool_result` 事件，前端按 `call_id`（FIFO 兜底）精准匹配并永久保留工具目标路径，不再被完成态覆盖。
+  - 协作看板与任务清单支持折叠（`#toggleTodoBtn`）、`monitor_end` 后自动收起为摘要条，并增加 `.board-area` 高度预算与矮视口/手机横屏防裁切兜底（`.main-pane` 纵向滚动 + 媒体查询收紧）。
+  - 修复 `/plan` 重复渲染方案、取消规划后侧边栏残留不可点击幽灵草稿，并新增显式 `turnCancelled` 状态防止取消规划或停止生成后 `turn_complete` 再次补画完整方案。
+  - 集中修复 `@文件` 补全 5 项交互缺陷：中文输入法 `isComposing` 吞键、防抖/请求期按 Escape 彻底取消防重开、`AbortController` + 请求序号防旧响应覆盖、光标移走自动关闭及方向键弹窗内滚动不跳页。
+  - 修复 Diff/Undo 并发连点、为“强制回滚”增加应用内二次确认条、回滚后即时刷新 Diff 与按钮禁用态（切换会话/工作目录同步关闭或清空）；修复设置页“测试连通”全量重绘丢失未保存编辑，改为局部更新 `renderModelList()` 并加提交锁。
+  - 补齐双主题 WCAG AA（≥4.5:1）对比度（分离 `--accent-text` 与 `--btn-accent-*`/`--btn-warn-hover-fg`，覆盖浅色/暗色/徽章/hover 共 15 组）；统一弹窗焦点管理（`openModal`/`closeModal`）、补齐 dialog/tab/toast ARIA 与交互卡 Enter 提交；补齐 `index.html` 输入卡闭合标签并支持跨断点自动收起侧栏抽屉。
+  - 修复发送被拒/双标签卡死与草稿丢失；`server.py` 新增多标签 `broadcast_state()` 广播与全局 `state.active_task` 取消，前端区分 `ownsActiveTurn` 并在被动标签自动同步空闲态；延后 `turn_footer` 落位在最终答复之后并用 `needsFallbackFinalResponse` 精确兜底；权限/协作胶囊改为等待服务端确认；解耦 `bootstrap()` 初始化与 WebSocket 连接、去重首屏渲染、暴露 WS 处理异常日志，并将 `apiFetch` 超时覆盖完整响应体读取。
+- **测试补齐**：新增 `tests/test_web_frontend_behavior.mjs`（Node 原生 `node --test`，覆盖展示投影、DOM 结构、15 组双主题 WCAG AA 对比度与关键交互守卫），并扩展 `tests/test_developer_harness.py`、`tests/test_ui_adapter.py`、`tests/test_basic_capabilities.py` 与 `tests/test_web_server.py`；全量测试 Python **228/228** + Node **7/7** 通过。
+
 ## [2.3.0] - 2026-12-26
 
 ### 面向开发场景的统一提示词内核与确定性 Harness 协同升级

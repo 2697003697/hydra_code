@@ -58,6 +58,8 @@ def serialize_message(msg: Message) -> dict[str, Any]:
             for tc in (msg.tool_calls or [])
         ],
     }
+    if msg.tool_success is not None:
+        data["tool_success"] = bool(msg.tool_success)
     if msg.usage is not None:
         data["usage"] = {
             "prompt_tokens": msg.usage.prompt_tokens,
@@ -145,6 +147,7 @@ def deserialize_message(data: dict[str, Any]) -> Message:
     content = data.get("content")
     reasoning = data.get("reasoning_content")
     tool_call_id = data.get("tool_call_id")
+    raw_tool_success = data.get("tool_success")
     return Message(
         role=role,
         content=content if isinstance(content, str) else None,
@@ -152,6 +155,7 @@ def deserialize_message(data: dict[str, Any]) -> Message:
         tool_calls=tool_calls,
         tool_call_id=tool_call_id if isinstance(tool_call_id, str) else None,
         usage=usage,
+        tool_success=raw_tool_success if isinstance(raw_tool_success, bool) else None,
     )
 
 
@@ -356,6 +360,9 @@ def _validate_messages(messages: Any) -> bool:
         for key in ("content", "reasoning_content", "tool_call_id"):
             if not _is_valid_opt_str(item.get(key)):
                 return False
+        tool_success = item.get("tool_success")
+        if tool_success is not None and not isinstance(tool_success, bool):
+            return False
         tool_calls = item.get("tool_calls")
         if tool_calls is not None and not _is_valid_tool_calls(tool_calls):
             return False
@@ -462,6 +469,20 @@ def _load_and_validate_session_file(path: Path) -> Optional[dict[str, Any]]:
     return data
 
 
+_PLAN_EXEC_MARKER = "\n\n请严格按以下已批准方案执行并完成验证：\n"
+_ATTACHED_CONTEXT_RE = re.compile(r"\s*<attached_context>[\s\S]*?(?:</attached_context>|$)")
+
+
+def _clean_session_preview(text: str, limit: int = 50) -> str:
+    """剥离附件展开块与已批准方案正文，避免会话摘要混入内部上下文。"""
+    cleaned = str(text or "")
+    if _PLAN_EXEC_MARKER in cleaned:
+        cleaned = cleaned.split(_PLAN_EXEC_MARKER, 1)[0]
+    cleaned = _ATTACHED_CONTEXT_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:limit]
+
+
 def list_sessions_with_report(
     working_dir: Optional[str] = None,
     limit: int = 20,
@@ -501,7 +522,7 @@ def list_sessions_with_report(
             "mode": data.get("mode") or "",
             "working_dir": stored_dir,
             "message_count": len(msgs),
-            "preview": first_user.replace("\n", " ")[:50],
+            "preview": _clean_session_preview(first_user),
             "path": str(path),
         })
     return items, corrupted

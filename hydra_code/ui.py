@@ -248,6 +248,12 @@ class ParallelMonitor:
     def update_task(self, name: str, status: str):
         self.tasks[name] = _clip_line(status, max_chars=48)
 
+    def finalize_abnormal(self, *, cancelled: bool = False, reason: str = "") -> None:
+        final_status = "已取消" if cancelled else "失败：执行中断"
+        for name, status in list(self.tasks.items()):
+            if not any(k in status for k in ("已完成", "Completed", "Done", "失败", "Failed", "已取消")):
+                self.tasks[name] = final_status
+
     def __rich__(self) -> RenderableType:
         task_table = Table(box=None, show_header=True, header_style="dim", padding=(0, 1))
         task_table.add_column("", width=2, no_wrap=True)
@@ -344,6 +350,14 @@ class LeaderMonitor:
             self.tasks[task_id]["status"] = status
             if detail is not None:
                 self.tasks[task_id]["detail"] = _clip_line(detail, max_chars=32) if detail else ""
+
+    def finalize_abnormal(self, *, cancelled: bool = False, reason: str = "") -> None:
+        detail = "已取消" if cancelled else "异常中断"
+        for info in self.tasks.values():
+            if info["status"] in ("running", "pending", "assigned"):
+                info["status"] = "failed"
+                info["detail"] = detail
+        self.phase = _clip_line("已取消" if cancelled else (reason or "执行异常"), max_chars=96)
 
     def __rich__(self) -> RenderableType:
         elapsed = int(time.time() - self.start_time) if self.start_time else 0
@@ -494,7 +508,7 @@ class StreamRenderer:
             return wait_row
 
         if self.thinking_total_chars > 0:
-            if self.content_buffer or self.tool_status:
+            if self.content_buffer or self.tool_status or self.finished:
                 thinking_panel = Panel(
                     Text(f"已思考 {self.thinking_total_chars} 字", style="dim"),
                     title=Text("思考过程（已完成）", style="dim"),
@@ -770,6 +784,14 @@ class HydraUI:
         self._monitor.start(refresh=True)
         try:
             yield
+        except asyncio.CancelledError:
+            if hasattr(monitor, "finalize_abnormal"):
+                monitor.finalize_abnormal(cancelled=True)
+            raise
+        except BaseException as exc:
+            if hasattr(monitor, "finalize_abnormal"):
+                monitor.finalize_abnormal(cancelled=False, reason=f"执行异常：{exc}")
+            raise
         finally:
             self._monitor.stop()
             self._monitor = None
@@ -1041,7 +1063,14 @@ class HydraUI:
             allow_session=True,
         )
 
-    def print_tool_start(self, tool_name: str, args: dict, role: str = ""):
+    def print_tool_start(
+        self,
+        tool_name: str,
+        args: dict,
+        role: str = "",
+        *,
+        call_id: str = "",
+    ):
         prefix = f"[{role}] " if role else ""
         if self.is_monitor_active:
             # 监控面板活跃时仅记录精简状态，不回显命令正文或文件内容
@@ -1052,7 +1081,15 @@ class HydraUI:
         ) if key in args), "")
         console.print(Text(f"  > {prefix}{tool_name} {_clip_line(str(target), max_chars=80)}", style="cyan"))
 
-    def print_tool_result(self, tool_name: str, success: bool, output: str = "", role: str = ""):
+    def print_tool_result(
+        self,
+        tool_name: str,
+        success: bool,
+        output: str = "",
+        role: str = "",
+        *,
+        call_id: str = "",
+    ):
         prefix = f"[{role}] " if role else ""
         icon = "✓" if success else "✗"
         if self.is_monitor_active:

@@ -249,6 +249,8 @@
                 </button>
               </div>
             </div>
+          </div>
+          </div>
           <div class="composer-footnote" id="composerHint">Enter 发送 · Shift+Enter 换行 · @ 引用文件 · Ctrl+B 收起侧栏 · Ctrl+, 设置</div>
         </div>
       </footer>
@@ -267,10 +269,10 @@
       </div>
       <div class="settings-layout">
         <nav class="settings-nav" role="tablist" aria-label="设置分类">
-          <button type="button" class="settings-tab active" data-tab="models" role="tab">模型与凭据</button>
-          <button type="button" class="settings-tab" data-tab="roles" role="tab">角色映射</button>
-          <button type="button" class="settings-tab" data-tab="globals" role="tab">全局参数</button>
-          <button type="button" class="settings-tab" data-tab="stats" role="tab">统计与变更</button>
+          <button type="button" class="settings-tab active" data-tab="models" role="tab" aria-selected="true">模型与凭据</button>
+          <button type="button" class="settings-tab" data-tab="roles" role="tab" aria-selected="false">角色映射</button>
+          <button type="button" class="settings-tab" data-tab="globals" role="tab" aria-selected="false">全局参数</button>
+          <button type="button" class="settings-tab" data-tab="stats" role="tab" aria-selected="false">统计与变更</button>
         </nav>
 
         <div class="settings-content">
@@ -527,7 +529,7 @@
     </div>
   </div>
 
-  <div id="diffModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div id="diffModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="最近检查点 Diff 与回滚">
     <div class="modal modal-lg">
       <div class="modal-head">
         <span class="modal-title">最近检查点 Diff 与回滚</span>
@@ -540,6 +542,13 @@
       <div class="modal-body">
         <div id="diffContent"></div>
         <div id="undoLogs" class="undo-logs hidden"></div>
+        <div id="undoForceConfirmBar" class="undo-force-confirm hidden" role="alert">
+          <span>强制回滚会直接覆盖工作区中后续手工修改，确认继续？</span>
+          <div class="undo-force-actions">
+            <button type="button" class="btn btn-xs btn-danger" id="confirmUndoForceBtn">确认强制回滚</button>
+            <button type="button" class="btn btn-xs" id="cancelUndoForceBtn">取消</button>
+          </div>
+        </div>
       </div>
       <div class="modal-foot">
         <button type="button" class="btn btn-sm" id="undoForceBtn">强制回滚 (--force)</button>
@@ -549,7 +558,7 @@
     </div>
   </div>
 
-  <div id="workspaceModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div id="workspaceModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="切换工作目录">
     <div class="modal">
       <div class="modal-head">
         <span class="modal-title">切换工作目录</span>
@@ -578,7 +587,7 @@
     </div>
   </div>
 
-  <div id="toastContainer" class="toast-container"></div>
+  <div id="toastContainer" class="toast-container" role="status" aria-live="polite" aria-atomic="true"></div>
   <script type="module" src="/static/app.js"></script>
 </body>
 </html>

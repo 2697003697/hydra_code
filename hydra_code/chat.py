@@ -366,18 +366,17 @@ class ChatSession:
             stats.reset_stats()
             self.coordinator.tool_registry.begin_turn(user_input[:60])
             await self._process_plan(expanded_input)
-            return
-
-        if self.mode in ("auto", "parallel"):
+        elif self.mode in ("auto", "parallel"):
             await self._process_dynamic_collaboration(expanded_input)
-            return
-
-        stats.reset_stats()
-        self.coordinator.tool_registry.begin_turn(user_input[:60])
-        if self.mode == "leader":
-            await self._process_leader(expanded_input)
         else:
-            await self._process_single_model()
+            stats.reset_stats()
+            self.coordinator.tool_registry.begin_turn(user_input[:60])
+            if self.mode == "leader":
+                await self._process_leader(expanded_input)
+            else:
+                await self._process_single_model()
+
+        self.coordinator.tool_registry.finalize_todo(succeeded=(self.last_error is None))
 
     async def _process_dynamic_collaboration(self, user_input: str):
         title = "Parallel 并行协作" if self.mode == "parallel" else "Auto 动态协作"
@@ -536,12 +535,14 @@ class ChatSession:
         registry = self.coordinator.tool_registry
         prev_plan_mode = registry.plan_mode
         registry.plan_mode = True
+        registry.reset_todo()
         interactive = self._is_interactive()
         max_limit = resolve_max_turns(self._raw_max_turns(), interactive=interactive)
         loop_detector = LoopDetector()
         pending_nudge: Optional[str] = None
         last_plan_text = ""
         step = 0
+        interrupted = False
 
         try:
             while max_limit is None or step < max_limit:
@@ -652,8 +653,12 @@ class ChatSession:
                         pending_nudge = build_loop_warning_message(reason, allow_ask_user=True)
                     elif action == "halt":
                         break
+        except BaseException:
+            interrupted = True
+            raise
         finally:
             registry.plan_mode = prev_plan_mode
+            registry.finalize_todo(succeeded=(not interrupted and self.last_error is None))
 
         final_plan = last_plan_text or "规划轮次已结束，请补充更具体的要求或直接切换执行。"
         self.last_response = final_plan

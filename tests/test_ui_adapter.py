@@ -66,13 +66,16 @@ class UIAdapterTests(unittest.IsolatedAsyncioTestCase):
                 leader_mon.update_round(1, 10)
                 leader_mon.add_task("t1", "写代码", "sonnet", "running")
                 leader_mon.update_task("t1", "completed", detail="通过")
-                ui.print_tool_start("write_file", {"file_path": "secret.py"}, role="sonnet")
-                ui.print_tool_result("write_file", True, "", role="sonnet")
+                ui.print_tool_start("write_file", {"file_path": "secret.py"}, role="sonnet", call_id="tc-mon-1")
+                ui.print_tool_result("write_file", True, "", role="sonnet", call_id="tc-mon-1")
                 todo_tool = TodoWriteTool(TodoList(title="步骤"))
                 await todo_tool.execute(
                     {"items": [{"content": "完成适配", "status": "completed"}]},
                     ".",
                 )
+
+            ui.print_tool_start("read_file", {"file_path": "a.py"}, role="fast", call_id="tc-norm-1")
+            ui.print_tool_result("read_file", True, "ok", role="fast", call_id="tc-norm-1")
 
             parallel_mon = ui.create_parallel_monitor("并发批次")
             with ui.live_monitor(parallel_mon):
@@ -90,8 +93,14 @@ class UIAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool_preps[0]["args_chars"], 300)
         self.assertEqual(tool_preps[1]["args_chars"], 610)
 
-        monitor_tool_start = next(e for e in events if e["type"] == "tool_start")
+        monitor_tool_start = next(e for e in events if e["type"] == "tool_start" and e["call_id"] == "tc-mon-1")
         self.assertEqual(monitor_tool_start["target"], "")
+        monitor_tool_end = next(e for e in events if e["type"] == "tool_result" and e["call_id"] == "tc-mon-1")
+        self.assertTrue(monitor_tool_end["success"])
+        norm_tool_start = next(e for e in events if e["type"] == "tool_start" and e["call_id"] == "tc-norm-1")
+        self.assertEqual(norm_tool_start["target"], "a.py")
+        norm_tool_end = next(e for e in events if e["type"] == "tool_result" and e["call_id"] == "tc-norm-1")
+        self.assertTrue(norm_tool_end["success"])
 
         todo_event = next(e for e in events if e["type"] == "todo_update")
         self.assertEqual(todo_event["completed"], 1)
@@ -201,3 +210,40 @@ class UIAdapterTests(unittest.IsolatedAsyncioTestCase):
             await approver
             self.assertTrue(result.success)
             self.assertEqual(target.read_text(encoding="utf-8"), "new line\n")
+
+    async def test_live_monitor_finalizes_abnormal_and_cancelled_states(self):
+        adapter = WebUIAdapter()
+
+        leader_mon = adapter.create_leader_monitor("opus", 5)
+        leader_mon.add_task("t1", "探索目录", "pro", "running", detail="思考中")
+        leader_mon.add_task("t2", "已完成任务", "fast", "completed")
+        leader_mon.set_phase("第 1 轮：Leader 思考中...")
+        with self.assertRaises(asyncio.CancelledError):
+            with adapter.live_monitor(leader_mon):
+                raise asyncio.CancelledError()
+
+        events = []
+        while not adapter.queue.empty():
+            events.append(adapter.queue.get_nowait())
+        end_ev = next(e for e in reversed(events) if e["type"] == "monitor_end")
+        self.assertFalse(end_ev["monitor"]["active"])
+        self.assertEqual(end_ev["monitor"]["phase"], "已取消")
+        tasks_by_id = {t["id"]: t for t in end_ev["monitor"]["tasks"]}
+        self.assertEqual(tasks_by_id["t1"]["status"], "failed")
+        self.assertEqual(tasks_by_id["t1"]["detail"], "已取消")
+        self.assertEqual(tasks_by_id["t2"]["status"], "completed")
+
+        parallel_mon = adapter.create_parallel_monitor("并行执行")
+        parallel_mon.update_task("m1", "步骤 2/15")
+        parallel_mon.update_task("m2", "已完成")
+        with self.assertRaises(RuntimeError):
+            with adapter.live_monitor(parallel_mon):
+                raise RuntimeError("boom")
+
+        events.clear()
+        while not adapter.queue.empty():
+            events.append(adapter.queue.get_nowait())
+        p_end_ev = next(e for e in reversed(events) if e["type"] == "monitor_end")
+        p_tasks = {t["name"]: t["status"] for t in p_end_ev["monitor"]["tasks"]}
+        self.assertEqual(p_tasks["m1"], "失败：执行中断")
+        self.assertEqual(p_tasks["m2"], "已完成")

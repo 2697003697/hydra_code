@@ -145,9 +145,11 @@ class ParallelCollaborator:
             return next(iter(self.agents.values()))
         return None
 
-    def _update_todo_item(self, module_name: str, status: TaskStatus):
-        """更新任务列表中的模块状态。"""
-        self.todo_list.update_task(module_name, TodoStatus(status.value))
+    def _update_todo_item(self, module_name: str, status: TaskStatus, *, emit: bool = True):
+        """更新任务列表中的模块状态并同步推送。"""
+        updated = self.todo_list.update_task(module_name, TodoStatus(status.value))
+        if updated and emit:
+            ui.print_todo_list(self.todo_list)
 
     def _available_role(self, preferred: ModelRole) -> ModelRole:
         """首选角色可用时直接返回，否则按优先级替补为可用角色。"""
@@ -448,16 +450,26 @@ class ParallelCollaborator:
         ]
         ui.print_module_status(modules_info)
         
-        ui.print_phase("并行实现", "各模型并行实现模块")
-        await self._parallel_execution(user_request, context)
-        
-        integrator = self._pick_agent((ModelRole.OPUS, ModelRole.SONNET, ModelRole.PRO, ModelRole.FAST))
-        integrator_label = integrator.role.value if integrator else "整合模型"
-        ui.print_phase("整合验证", f"{integrator_label} 整合所有模块")
-        result = await self._integrate_modules(user_request, context)
-        
+        try:
+            ui.print_phase("并行实现", "各模型并行实现模块")
+            await self._parallel_execution(user_request, context)
+
+            integrator = self._pick_agent((ModelRole.OPUS, ModelRole.SONNET, ModelRole.PRO, ModelRole.FAST))
+            integrator_label = integrator.role.value if integrator else "整合模型"
+            ui.print_phase("整合验证", f"{integrator_label} 整合所有模块")
+            result = await self._integrate_modules(user_request, context)
+        except asyncio.CancelledError:
+            changed = False
+            for item in self.todo_list.items:
+                if item.status == TodoStatus.IN_PROGRESS:
+                    item.status = TodoStatus.FAILED
+                    changed = True
+            if changed:
+                ui.print_todo_list(self.todo_list)
+            raise
+
         ui.print_todo_list(self.todo_list)
-        
+
         return result
     
     async def _design_architecture(
@@ -651,6 +663,7 @@ class ParallelCollaborator:
             )
             self.todo_list.clear()
             self.todo_list.add_task(content="core: 核心实现", id="core")
+            ui.print_todo_list(self.todo_list)
             return fallback
     
     def _create_default_architecture(self, user_request: str) -> ArchitecturePlan:
@@ -677,6 +690,14 @@ class ParallelCollaborator:
                 role=self._available_role(ModelRole.OPUS),
             ),
         ]
+
+        self.todo_list.clear()
+        for module in modules:
+            self.todo_list.add_task(
+                content=f"{module.name}: {module.description}",
+                id=module.name,
+            )
+        ui.print_todo_list(self.todo_list)
         
         return ArchitecturePlan(
             modules=modules,
@@ -936,7 +957,9 @@ class ParallelCollaborator:
                     Message(role=Role.USER, content=prompt)
                 ]
             
-            tools = self.tool_registry.get_all_definitions() + self._build_worker_collab_tools(task.role)
+            tools = [
+                t for t in self.tool_registry.get_all_definitions() if t.name != "todo_write"
+            ] + self._build_worker_collab_tools(task.role)
             max_iterations = self._stage_max_iterations(self.DEFAULT_MODULE_STEPS)
             tool_calls_count = 0
             had_successful_tool = False
@@ -1180,7 +1203,9 @@ class ParallelCollaborator:
         
         messages.append(Message(role=Role.USER, content=fix_prompt))
         
-        tools = self.tool_registry.get_all_definitions()
+        tools = [
+            t for t in self.tool_registry.get_all_definitions() if t.name != "todo_write"
+        ]
         
         repair_record = RunRecord()
         loop_detector = LoopDetector()
@@ -1319,7 +1344,8 @@ class ParallelCollaborator:
             Message(role=Role.USER, content=prompt),
         ]
         readonly_defs = [
-            d for d in self.tool_registry.get_all_definitions() if d.name in READ_ONLY_TOOLS
+            d for d in self.tool_registry.get_all_definitions()
+            if d.name in READ_ONLY_TOOLS and d.name != "todo_write"
         ]
 
         last_reply = ""
@@ -1471,7 +1497,9 @@ Worker 汇报:
             Message(role=Role.USER, content=prompt)
         ]
         
-        tools = self.tool_registry.get_all_definitions()
+        tools = [
+            t for t in self.tool_registry.get_all_definitions() if t.name != "todo_write"
+        ]
         
         last_reply = ""
         integration_failed = ""
@@ -1560,6 +1588,8 @@ Worker 汇报:
                         all_salvaged = False
                         break
                 if all_salvaged:
+                    task.status = TaskStatus.COMPLETED
+                    self._update_todo_item(mod.name, TaskStatus.COMPLETED, emit=False)
                     continue
             unfinished.append(mod.name if mod else task.id)
 

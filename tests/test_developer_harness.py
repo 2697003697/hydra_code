@@ -15,7 +15,17 @@ from hydra_code.clients.base import Message, Role, ToolCall
 from hydra_code.codebase.context import detect_workspace_toolchain, get_smart_context
 from hydra_code.config import Config, parse_config, save_config
 from hydra_code.orchestration.coordinator import DynamicCoordinator
+from hydra_code.orchestration.leader import LeaderCollaborator, SubTask
+from hydra_code.orchestration.parallel import (
+    ArchitecturePlan,
+    ModuleSpec,
+    ParallelCollaborator,
+    ParallelTask,
+    TaskStatus as ParallelTaskStatus,
+)
 from hydra_code.orchestration.roles import ModelRole
+from hydra_code.orchestration.state import CollaborationState
+from hydra_code.todo import TaskStatus as TodoStatus
 from hydra_code.prompts import (
     build_leader_system_prompt,
     build_main_system_prompt,
@@ -75,6 +85,7 @@ class PromptKernelTests(unittest.TestCase):
             context="W_CTX",
         )
         self.assertIn("acceptance_criteria", worker_p)
+        self.assertNotIn("todo_write", worker_p)
         self.assertLess(worker_p.index("核心工程纪律"), worker_p.index("W_CTX"))
 
         p_worker = build_parallel_worker_system_prompt(
@@ -86,6 +97,7 @@ class PromptKernelTests(unittest.TestCase):
         )
         self.assertIn("核心工程纪律", p_worker)
         self.assertIn("share_discovery", p_worker)
+        self.assertNotIn("todo_write", p_worker)
 
 
 class ToolchainDetectionTests(unittest.TestCase):
@@ -334,3 +346,414 @@ class VerifyAfterEditTests(IsolatedAsyncioTestCase):
                 r_upd = client.put("/api/settings", json={"verify_after_edit": False})
                 self.assertEqual(r_upd.status_code, 200)
                 self.assertFalse(r_upd.json()["config"]["settings"]["verify_after_edit"])
+
+
+class TodoIsolationAndLifecycleTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.registry = ToolRegistry(auto_approve=True, interactive=False)
+        for tool in get_default_tools():
+            self.registry.register(tool)
+
+    async def test_leader_and_parallel_exclude_todo_write(self):
+        opus, _ = make_agent(ModelRole.OPUS, reply("ok"))
+        pro, _ = make_agent(ModelRole.PRO, reply("ok"))
+        leader = LeaderCollaborator(
+            agents={ModelRole.OPUS: opus, ModelRole.PRO: pro},
+            tool_registry=self.registry,
+            working_dir=str(self.root),
+            leader_role=ModelRole.OPUS,
+            interactive=False,
+        )
+        self.assertNotIn("todo_write", [t.name for t in leader._build_leader_tools()])
+        leader._taken_over = True
+        self.assertNotIn("todo_write", [t.name for t in leader._build_leader_tools()])
+        leader._taken_over = False
+        self.registry.plan_mode = True
+        self.assertNotIn("todo_write", [t.name for t in leader._build_leader_tools()])
+        self.registry.plan_mode = False
+
+        solo_leader = LeaderCollaborator(
+            agents={ModelRole.OPUS: opus},
+            tool_registry=self.registry,
+            working_dir=str(self.root),
+            leader_role=ModelRole.OPUS,
+            interactive=False,
+        )
+        self.assertNotIn("todo_write", [t.name for t in solo_leader._build_leader_tools()])
+
+        leader.tasks["t1"] = SubTask(id="t1", description="check", assigned_to=ModelRole.PRO)
+        worker_tools_seen: list[list[str]] = []
+
+        async def fake_leader_call(agent, messages, tools, monitor=None, task_id=None, is_worker=False):
+            worker_tools_seen.append([t.name for t in tools])
+            return reply("done")
+
+        with patch.object(leader, "_call_agent", new=fake_leader_call), redirect_stdout(StringIO()):
+            await leader._execute_worker_task("t1")
+        self.assertEqual(len(worker_tools_seen), 1)
+        self.assertNotIn("todo_write", worker_tools_seen[0])
+
+        mod = ModuleSpec(name="m1", description="desc", interface="iface", role=ModelRole.PRO, target_files=["m1.py"])
+        p_task = ParallelTask(id="module_0", description="desc", role=ModelRole.PRO)
+        parallel = ParallelCollaborator(
+            agents={ModelRole.OPUS: opus, ModelRole.PRO: pro},
+            tool_registry=self.registry,
+            working_dir=str(self.root),
+            interactive=False,
+        )
+        parallel.state = CollaborationState("req")
+        parallel.architecture = ArchitecturePlan(modules=[mod], interfaces={}, execution_order=[["m1"]])
+        parallel.tasks = {"m1": p_task}
+
+        parallel_tools_seen: list[list[str]] = []
+        replies = iter([
+            reply("module done"),
+            reply("repair done"),
+            reply("helper advice"),
+            reply("integration report"),
+        ])
+
+        async def fake_parallel_call(agent, messages, tools, **_kwargs):
+            parallel_tools_seen.append([t.name for t in tools])
+            return next(replies), None
+
+        with patch.object(parallel, "_call_agent_with_tools", new=fake_parallel_call), redirect_stdout(StringIO()):
+            await parallel._execute_module(p_task, mod, "req", "ctx")
+            await parallel._repair_module(p_task, mod, "req", "ctx")
+            await parallel._handle_help_tool(
+                p_task,
+                mod,
+                {"target_role": "opus", "question": "how?"},
+                "ctx",
+                p_task.record,
+            )
+            p_task.status = ParallelTaskStatus.COMPLETED
+            await parallel._integrate_modules("req", "ctx")
+
+        self.assertEqual(len(parallel_tools_seen), 4)
+        for tool_names in parallel_tools_seen:
+            self.assertNotIn("todo_write", tool_names)
+
+    async def test_finalize_todo_and_begin_turn_reset(self):
+        todo_tool = self.registry.get("todo_write")
+        self.assertIsNotNone(todo_tool)
+
+        with patch.object(ui, "print_todo_list") as emit_todo:
+            self.assertFalse(self.registry.finalize_todo(succeeded=True))
+            emit_todo.assert_not_called()
+
+            res = await self.registry.execute(
+                ToolCall(
+                    "td1",
+                    "todo_write",
+                    {
+                        "items": [
+                            {"id": "1", "content": "done", "status": "completed"},
+                            {"id": "2", "content": "active", "status": "in_progress"},
+                            {"id": "3", "content": "todo", "status": "pending"},
+                            {"id": "4", "content": "bad", "status": "failed"},
+                            {"id": "5", "content": "skip", "status": "skipped"},
+                        ]
+                    },
+                ),
+                str(self.root),
+                "fast",
+            )
+            self.assertTrue(res.success)
+            emit_todo.reset_mock()
+
+            self.assertTrue(self.registry.finalize_todo(succeeded=True))
+            statuses = [item.status for item in todo_tool.todo_list.items]
+            self.assertEqual(
+                statuses,
+                [
+                    TodoStatus.COMPLETED,
+                    TodoStatus.COMPLETED,
+                    TodoStatus.COMPLETED,
+                    TodoStatus.FAILED,
+                    TodoStatus.SKIPPED,
+                ],
+            )
+            emit_todo.assert_called_once_with(todo_tool.todo_list)
+
+            emit_todo.reset_mock()
+            self.assertFalse(self.registry.finalize_todo(succeeded=True))
+            emit_todo.assert_not_called()
+
+            await self.registry.execute(
+                ToolCall(
+                    "td2",
+                    "todo_write",
+                    {
+                        "items": [
+                            {"id": "1", "content": "done", "status": "completed"},
+                            {"id": "2", "content": "active", "status": "in_progress"},
+                            {"id": "3", "content": "todo", "status": "pending"},
+                            {"id": "4", "content": "skip", "status": "skipped"},
+                        ]
+                    },
+                ),
+                str(self.root),
+                "fast",
+            )
+            emit_todo.reset_mock()
+
+            self.assertTrue(self.registry.finalize_todo(succeeded=False))
+            statuses_fail = [item.status for item in todo_tool.todo_list.items]
+            self.assertEqual(
+                statuses_fail,
+                [
+                    TodoStatus.COMPLETED,
+                    TodoStatus.FAILED,
+                    TodoStatus.PENDING,
+                    TodoStatus.SKIPPED,
+                ],
+            )
+            emit_todo.assert_called_once_with(todo_tool.todo_list)
+
+            self.registry.begin_turn("next")
+            self.assertEqual(todo_tool.todo_list.items, [])
+
+
+class StateFinalizationRegressionTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.registry = ToolRegistry(auto_approve=True, interactive=False)
+        for tool in get_default_tools():
+            self.registry.register(tool)
+
+    async def test_parallel_todo_live_updates_fallback_salvage_and_cancel(self):
+        import asyncio
+
+        opus, _ = make_agent(ModelRole.OPUS, reply("ok"))
+        pro, _ = make_agent(ModelRole.PRO, reply("ok"))
+        parallel = ParallelCollaborator(
+            agents={ModelRole.OPUS: opus, ModelRole.PRO: pro},
+            tool_registry=self.registry,
+            working_dir=str(self.root),
+            interactive=False,
+        )
+        parallel.state = CollaborationState("req")
+        mod = ModuleSpec(name="m1", description="desc", interface="iface", role=ModelRole.PRO, target_files=["m1.py"])
+        p_task = ParallelTask(id="module_0", description="desc", role=ModelRole.PRO, status=ParallelTaskStatus.FAILED)
+        parallel.architecture = ArchitecturePlan(modules=[mod], interfaces={}, execution_order=[["m1"]])
+        parallel.tasks = {"module_0": p_task}
+        parallel.todo_list.add_task(content="m1: desc", id="m1")
+
+        # _update_todo_item 实时推送
+        with patch.object(ui, "print_todo_list") as emit_todo:
+            parallel._update_todo_item("m1", ParallelTaskStatus.IN_PROGRESS)
+            emit_todo.assert_called_once_with(parallel.todo_list)
+            self.assertEqual(parallel.todo_list.get_task("m1").status, TodoStatus.IN_PROGRESS)
+
+        # 默认架构与解析失败降级架构都会推送 todo_list
+        with patch.object(ui, "print_todo_list") as emit_todo, redirect_stdout(StringIO()):
+            default_plan = parallel._create_default_architecture("req")
+            self.assertEqual(len(default_plan.modules), 3)
+            self.assertEqual(len(parallel.todo_list.items), 3)
+            emit_todo.assert_called_once()
+
+        with (
+            patch.object(parallel, "_call_agent", new=AsyncMock(return_value=("not-json", None))),
+            patch.object(ui, "print_todo_list") as emit_todo,
+            redirect_stdout(StringIO()),
+        ):
+            fallback_plan = await parallel._design_architecture("req", "")
+            self.assertEqual([m.name for m in fallback_plan.modules], ["core"])
+            emit_todo.assert_called_once()
+
+        # 整合阶段补齐失败模块全部 target_files 时同步将任务与 todo_list 置为 COMPLETED
+        parallel.architecture = ArchitecturePlan(modules=[mod], interfaces={}, execution_order=[["m1"]])
+        parallel.tasks = {"module_0": ParallelTask(id="module_0", description="desc", role=ModelRole.PRO, status=ParallelTaskStatus.FAILED)}
+        parallel.todo_list.clear()
+        parallel.todo_list.add_task(content="m1: desc", id="m1", status=TodoStatus.FAILED)
+
+        async def fake_repair(task, module, user_request, context):
+            return None
+
+        salvage_calls = iter([
+            reply(None, ToolCall("w1", "write_file", {"file_path": "m1.py", "content": "x = 1\n"})),
+            reply("已补齐 m1.py。"),
+        ])
+
+        async def fake_int_call(agent, messages, tools, **_kwargs):
+            return next(salvage_calls), None
+
+        with (
+            patch.object(parallel, "_repair_module", new=fake_repair),
+            patch.object(parallel, "_call_agent_with_tools", new=fake_int_call),
+            redirect_stdout(StringIO()),
+        ):
+            await parallel._integrate_modules("req", "")
+        self.assertEqual(parallel.tasks["module_0"].status, ParallelTaskStatus.COMPLETED)
+        self.assertEqual(parallel.todo_list.get_task("m1").status, TodoStatus.COMPLETED)
+        self.assertIsNone(parallel.last_error)
+
+        # execute() 收到 CancelledError 时将 IN_PROGRESS 清单项转为 FAILED 并推送
+        async def fake_exec_cancel(user_request, context):
+            parallel.todo_list.clear()
+            parallel.todo_list.add_task(content="m1: desc", id="m1", status=TodoStatus.IN_PROGRESS)
+            raise asyncio.CancelledError()
+
+        with (
+            patch.object(parallel, "_design_architecture", new=AsyncMock(return_value=parallel.architecture)),
+            patch.object(parallel, "_parallel_execution", new=fake_exec_cancel),
+            patch.object(ui, "print_todo_list") as emit_todo,
+            redirect_stdout(StringIO()),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await parallel.execute("req", "")
+        self.assertEqual(parallel.todo_list.get_task("m1").status, TodoStatus.FAILED)
+        emit_todo.assert_called_once_with(parallel.todo_list)
+
+    async def test_leader_edge_states_update_monitor_and_clear_detail(self):
+        opus, _ = make_agent(ModelRole.OPUS, reply("ok"))
+        pro, _ = make_agent(ModelRole.PRO, reply("ok"))
+        leader = LeaderCollaborator(
+            agents={ModelRole.OPUS: opus, ModelRole.PRO: pro},
+            tool_registry=self.registry,
+            working_dir=str(self.root),
+            leader_role=ModelRole.OPUS,
+            interactive=False,
+        )
+        monitor = ui.create_leader_monitor("opus", 5)
+
+        # _handle_delegate 异常时标记任务 failed 并更新 detail
+        with patch.object(leader, "_execute_worker_task", new=AsyncMock(side_effect=RuntimeError("boom"))):
+            res = await leader._handle_delegate(
+                {"worker_role": "pro", "task_description": "do work"},
+                1,
+                monitor,
+            )
+        self.assertIn("Error in delegation: boom", res)
+        self.assertEqual(leader.tasks["task_1"].status, "failed")
+        self.assertEqual(monitor.tasks["task_1"]["status"], "failed")
+        self.assertEqual(monitor.tasks["task_1"]["detail"], "委派异常")
+
+        # 并行委派异常时清空旧 detail（如“思考中”）
+        async def fail_after_detail(task_id, mon=None, **_kwargs):
+            mon.update_task(task_id, "running", detail="思考中")
+            raise RuntimeError("worker crash")
+
+        with patch.object(leader, "_execute_worker_task", new=fail_after_detail):
+            _, tool_msgs, _ = await leader._process_leader_tool_calls(
+                [
+                    ToolCall("d1", "delegate_task", {"worker_role": "pro", "task_description": "a", "target_files": ["a.py"]}),
+                    ToolCall("d2", "delegate_task", {"worker_role": "pro", "task_description": "b", "target_files": ["b.py"]}),
+                ],
+                opus,
+                2,
+                monitor,
+            )
+        self.assertEqual(len(tool_msgs), 2)
+        self.assertEqual(monitor.tasks["task_2"]["detail"], "执行异常")
+        self.assertEqual(monitor.tasks["task_3"]["detail"], "执行异常")
+
+        # Leader 调用异常与连续无动作停止都更新 phase
+        captured_monitors = []
+        orig_create = ui.create_leader_monitor
+
+        def spy_create(*args, **kwargs):
+            m = orig_create(*args, **kwargs)
+            captured_monitors.append(m)
+            return m
+
+        with (
+            patch.object(ui, "create_leader_monitor", side_effect=spy_create),
+            patch.object(leader, "_call_agent", new=AsyncMock(side_effect=RuntimeError("api down"))),
+            redirect_stdout(StringIO()),
+        ):
+            await leader.execute("req", "")
+        self.assertEqual(captured_monitors[-1].phase, "Leader 调用失败")
+
+        with (
+            patch.object(ui, "create_leader_monitor", side_effect=spy_create),
+            patch.object(leader, "_call_agent", new=AsyncMock(return_value=reply(""))),
+            redirect_stdout(StringIO()),
+        ):
+            await leader.execute("req", "")
+        self.assertEqual(captured_monitors[-1].phase, "已停止（未产出结果）")
+
+        with (
+            patch.object(ui, "create_leader_monitor", side_effect=spy_create),
+            patch.object(leader, "_call_agent", new=AsyncMock(return_value=reply("嗯，我看看"))),
+            redirect_stdout(StringIO()),
+        ):
+            await leader.execute("req", "")
+        self.assertEqual(captured_monitors[-1].phase, "已结束")
+
+    async def test_tool_cancel_emits_result_and_generate_plan_finalizes_todo(self):
+        import asyncio
+        from hydra_code.tools.base import Tool, ToolResult
+
+        class _CancelTool(Tool):
+            name = "slow_cancel_tool"
+            description = "cancelable test tool"
+
+            def get_definition(self):
+                from hydra_code.clients.base import ToolDefinition
+                return ToolDefinition(name=self.name, description=self.description, parameters={"type": "object", "properties": {}})
+
+            async def execute(self, arguments, working_dir):
+                raise asyncio.CancelledError()
+
+        self.registry.register(_CancelTool())
+        with patch.object(ui, "print_tool_result") as emit_res:
+            with self.assertRaises(asyncio.CancelledError):
+                await self.registry.execute(ToolCall("c1", "slow_cancel_tool", {}), str(self.root), "fast")
+        emit_res.assert_called_once_with(
+            "slow_cancel_tool",
+            False,
+            "已取消执行。",
+            role="fast",
+            call_id="c1",
+        )
+
+        # generate_plan 正常完成时将遗留 todo 收口为 completed；取消时将 in_progress 收口为 failed
+        cfg = Config(auto_approve=True, single_model_mode=True, default_work_mode="fast")
+        session = ChatSession(cfg, str(self.root), interactive=False)
+        fast, _ = make_agent(
+            ModelRole.FAST,
+            reply(
+                None,
+                ToolCall(
+                    "td1",
+                    "todo_write",
+                    {
+                        "items": [
+                            {"id": "1", "content": "调研", "status": "completed"},
+                            {"id": "2", "content": "拟方案", "status": "in_progress"},
+                        ]
+                    },
+                ),
+            ),
+            reply("## 执行方案\n1. 步骤一"),
+        )
+        session.coordinator.agents = {ModelRole.FAST: fast}
+        todo_tool = session.coordinator.tool_registry.get("todo_write")
+        with redirect_stdout(StringIO()):
+            await session.generate_plan("做个规划")
+        self.assertEqual([i.status for i in todo_tool.todo_list.items], [TodoStatus.COMPLETED, TodoStatus.COMPLETED])
+
+        fast_cancel, _ = make_agent(
+            ModelRole.FAST,
+            reply(
+                None,
+                ToolCall(
+                    "td2",
+                    "todo_write",
+                    {"items": [{"id": "1", "content": "调研", "status": "in_progress"}]},
+                ),
+            ),
+            asyncio.CancelledError(),
+        )
+        session.coordinator.agents = {ModelRole.FAST: fast_cancel}
+        with redirect_stdout(StringIO()):
+            with self.assertRaises(asyncio.CancelledError):
+                await session.generate_plan("再次规划")
+        self.assertEqual([i.status for i in todo_tool.todo_list.items], [TodoStatus.FAILED])

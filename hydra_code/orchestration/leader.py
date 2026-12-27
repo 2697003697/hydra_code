@@ -335,7 +335,9 @@ class LeaderCollaborator:
         if wrap_up_only:
             return [finish_tool]
 
-        all_tools = self.tool_registry.get_all_definitions()
+        all_tools = [
+            t for t in self.tool_registry.get_all_definitions() if t.name != "todo_write"
+        ]
         if not self.workers or self._taken_over:
             tools = list(all_tools)
         else:
@@ -633,6 +635,7 @@ class LeaderCollaborator:
                 try:
                     response = await self._call_agent(leader_agent, prepared_messages, tools, monitor)
                 except Exception as e:
+                    monitor.set_phase("Leader 调用失败")
                     monitor.add_log(f"Leader 出错：{e}")
                     err = f"Leader ({self.leader_role.value}) 调用失败: {e}"
                     self.last_error = err
@@ -669,8 +672,10 @@ class LeaderCollaborator:
                             for t in self.tasks.values()
                         )
                         if not last_text and not has_completed_task and not self._shared_changes:
+                            monitor.set_phase("已停止（未产出结果）")
                             self.last_error = "Leader 未给出结果。"
                             return self.last_error
+                        monitor.set_phase("已结束")
                         return last_text or "已完成已委派任务。"
                     monitor.add_log("Leader 仅回复文本，提示继续执行...")
                     if not messages or messages[-1].role != Role.USER:
@@ -815,7 +820,7 @@ class LeaderCollaborator:
                 for (d, task), outcome in zip(prepared, outcomes):
                     if isinstance(outcome, BaseException):
                         task.status = "failed"
-                        monitor.update_task(task.id, "failed")
+                        monitor.update_task(task.id, "failed", detail="执行异常")
                         monitor.add_log(f"{task.id}（{task.assigned_to.value}）执行失败：{outcome}")
                         content = f"Task {task.id} assigned to {task.assigned_to.value}.\nError in delegation: {outcome}"
                     else:
@@ -985,6 +990,7 @@ class LeaderCollaborator:
             valid = ", ".join(r.value for r in self.workers)
             return f"Error: Invalid worker role {args.get('worker_role')}. Valid roles: {valid}"
 
+        task: Optional[SubTask] = None
         try:
             delegation = _PendingDelegation(
                 tool_call=ToolCall("", "delegate_task", args),
@@ -1002,6 +1008,10 @@ class LeaderCollaborator:
             monitor.add_log(f"{task.id}（{worker_role.value}）{'已完成' if ok else '失败'}")
             return f"Task {task.id} assigned to {worker_role.value}.\n{worker_result}"
         except Exception as e:
+            if task is not None:
+                task.status = "failed"
+                monitor.update_task(task.id, "failed", detail="委派异常")
+                monitor.add_log(f"{task.id}（{worker_role.value}）委派异常：{e}")
             return f"Error in delegation: {e}"
 
     async def _handle_review(self, args: dict, step: int, monitor: Any) -> str:
@@ -1350,7 +1360,9 @@ class LeaderCollaborator:
             )
             task.messages = messages
 
-        tools = self.tool_registry.get_all_definitions()
+        tools = [
+            t for t in self.tool_registry.get_all_definitions() if t.name != "todo_write"
+        ]
         allowed_writes = task.target_files if (enforce_target_files and task.target_files) else None
         last_content = ""
         had_successful_tool = False

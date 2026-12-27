@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..clients.base import Message, Role, ToolCall, ToolDefinition
+from ..todo import TaskStatus
 from ..ui import ui
 from .checkpoints import CheckpointManager
 
@@ -427,7 +428,12 @@ class ToolResult:
                     f"\n\n... [内容已截断，原始长度 {total_chars} 字符 / {total_lines} 行] ...\n\n"
                 )
             content = content[:TOOL_PREVIEW_HEAD_CHARS] + marker + content[-TOOL_PREVIEW_TAIL_CHARS:]
-        return Message(role=Role.TOOL, content=content, tool_call_id=call_id)
+        return Message(
+            role=Role.TOOL,
+            content=content,
+            tool_call_id=call_id,
+            tool_success=self.success,
+        )
 
 
 class Tool(ABC):
@@ -601,6 +607,7 @@ class ToolRegistry:
 
     def begin_turn(self, label: str = "") -> None:
         self._denied.clear()
+        self.reset_todo()
         self.checkpoints.begin_turn(label)
 
     def reset_todo(self) -> None:
@@ -608,6 +615,28 @@ class ToolRegistry:
         todo_list = getattr(tool, "todo_list", None)
         if todo_list is not None and hasattr(todo_list, "clear"):
             todo_list.clear()
+
+    def finalize_todo(self, *, succeeded: bool = True) -> bool:
+        """回合结束时收口遗留的进行中或待办项，避免清单停留在半完成状态。"""
+        tool = self._tools.get("todo_write")
+        todo_list = getattr(tool, "todo_list", None)
+        items = getattr(todo_list, "items", None)
+        if not items:
+            return False
+
+        changed = False
+        for item in items:
+            if succeeded:
+                if item.status in (TaskStatus.IN_PROGRESS, TaskStatus.PENDING):
+                    item.status = TaskStatus.COMPLETED
+                    changed = True
+            elif item.status == TaskStatus.IN_PROGRESS:
+                item.status = TaskStatus.FAILED
+                changed = True
+
+        if changed:
+            ui.print_todo_list(todo_list)
+        return changed
 
     def _can_run_concurrently(self, call: ToolCall, working_dir: str) -> bool:
         if call.parse_error or not isinstance(call.arguments, dict):
@@ -752,7 +781,7 @@ class ToolRegistry:
                 f"{call.parse_error}。工具未执行。"
                 "请缩短单次输出（如把大文件拆成多个小文件或分步编辑）后重试。"
             )
-            ui.print_tool_result(call.name, False, error, role=role)
+            ui.print_tool_result(call.name, False, error, role=role, call_id=call.id)
             return ToolResult(False, "", error)
         if not isinstance(call.arguments, dict):
             return ToolResult(False, "", "Tool arguments must be an object.")
@@ -761,7 +790,7 @@ class ToolRegistry:
                 f"当前处于只读规划模式 (/plan)，禁止执行 '{call.name}'。"
                 "请仅使用只读工具调研并输出方案。"
             )
-            ui.print_tool_result(call.name, False, error, role=role)
+            ui.print_tool_result(call.name, False, error, role=role, call_id=call.id)
             return ToolResult(False, "", error)
 
         risk_level, _ = assess_tool_risk(call.name, call.arguments, working_dir)
@@ -773,13 +802,13 @@ class ToolRegistry:
                 f"非交互模式禁止执行未获授权的工具 '{call.name}'（风险级别：{risk_level}）。"
                 "工具未执行；如需在无人值守模式下允许，请显式传入 -y/--yes。"
             )
-            ui.print_tool_result(call.name, False, error, role=role)
+            ui.print_tool_result(call.name, False, error, role=role, call_id=call.id)
             return ToolResult(False, "", error)
 
         # 在弹出交互确认框前拦住未读盲改与过期快照，避免用户批准后才失败
         precondition_error = await asyncio.to_thread(self._check_write_preconditions, call, working_dir)
         if precondition_error:
-            ui.print_tool_result(call.name, False, precondition_error, role=role)
+            ui.print_tool_result(call.name, False, precondition_error, role=role, call_id=call.id)
             await asyncio.sleep(0)
             return ToolResult(False, "", precondition_error)
 
@@ -799,17 +828,20 @@ class ToolRegistry:
                     else:
                         self._denied.add(key)
                 if key in self._denied:
-                    ui.print_tool_result(call.name, False, f"已取消 {role} 的工具调用，未执行。", role=role)
+                    ui.print_tool_result(call.name, False, f"已取消 {role} 的工具调用，未执行。", role=role, call_id=call.id)
                     return ToolResult(False, "", "Tool execution denied by user. Do not retry this action.")
 
         captured_paths = await asyncio.to_thread(
             self.checkpoints.capture_before, call.name, call.arguments, working_dir
         )
-        ui.print_tool_start(call.name, call.arguments, role=role)
+        ui.print_tool_start(call.name, call.arguments, role=role, call_id=call.id)
         # 主动让出一次事件循环，使 WebSocket 发送协程立即把 tool_start 推向前端
         await asyncio.sleep(0)
         try:
             result = await tool.execute(call.arguments, working_dir)
+        except asyncio.CancelledError:
+            ui.print_tool_result(call.name, False, "已取消执行。", role=role, call_id=call.id)
+            raise
         except Exception as exc:
             result = ToolResult(False, "", str(exc) or type(exc).__name__)
         if result.success:
@@ -817,6 +849,12 @@ class ToolRegistry:
                 await asyncio.to_thread(self.checkpoints.mark_mutated, captured_paths)
             await asyncio.to_thread(self._update_snapshot_after_tool, call, working_dir)
         await asyncio.to_thread(self._spill_large_output, call.id, result)
-        ui.print_tool_result(call.name, result.success, result.error or result.output, role=role)
+        ui.print_tool_result(
+            call.name,
+            result.success,
+            result.error or result.output,
+            role=role,
+            call_id=call.id,
+        )
         await asyncio.sleep(0)
         return result

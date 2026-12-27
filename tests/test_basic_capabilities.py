@@ -657,6 +657,53 @@ class UIStyleAndWorkerStatusTests(IsolatedAsyncioTestCase):
         Console(file=buf, width=100, force_terminal=False).print(sr)
         self.assertEqual(buf.getvalue().strip(), "")
 
+    def test_stream_renderer_thinking_only_finishes_and_cli_monitor_cancels(self):
+        import asyncio
+        import unicodedata
+        from rich.console import Console
+        from hydra_code.ui import StreamRenderer, ui
+
+        box_chars = set("┌┐└┘├┤┬┴┼─│╭╮╰╯")
+        sr = StreamRenderer()
+        sr.update_thinking("只输出了思考过程，随后中断。")
+        buf = StringIO()
+        Console(file=buf, width=100, force_terminal=False).print(sr)
+        self.assertIn("思考中", buf.getvalue())
+
+        sr.mark_finished()
+        buf = StringIO()
+        Console(file=buf, width=100, force_terminal=False).print(sr)
+        finished_out = buf.getvalue()
+        self.assertIn("已完成", finished_out)
+        self.assertNotIn("思考中", finished_out)
+        for line in finished_out.splitlines():
+            bad = [
+                ch for ch in line
+                if ch not in box_chars
+                and ord(ch) >= 128
+                and unicodedata.east_asian_width(ch) == "A"
+            ]
+            self.assertEqual(bad, [], f"思考完成渲染包含歧义宽度字符 {bad}: {line!r}")
+
+        lm = ui.create_leader_monitor("opus", 5)
+        lm.add_task("t1", "执行中任务", "pro", "running", detail="思考中")
+        lm.set_phase("第 1 轮：Leader 思考中...")
+        with redirect_stdout(StringIO()):
+            with self.assertRaises(asyncio.CancelledError):
+                with ui.live_monitor(lm, refresh_per_second=4):
+                    raise asyncio.CancelledError()
+        self.assertEqual(lm.tasks["t1"]["status"], "failed")
+        self.assertEqual(lm.tasks["t1"]["detail"], "已取消")
+        self.assertEqual(lm.phase, "已取消")
+
+        pm = ui.create_parallel_monitor("并行执行")
+        pm.update_task("m1", "思考中")
+        with redirect_stdout(StringIO()):
+            with self.assertRaises(asyncio.CancelledError):
+                with ui.live_monitor(pm, refresh_per_second=4):
+                    raise asyncio.CancelledError()
+        self.assertEqual(pm.tasks["m1"], "已取消")
+
     def test_stream_renderer_markdown_cache_tool_chars_and_no_ambiguous_chars(self):
         import unicodedata
         from rich.console import Console

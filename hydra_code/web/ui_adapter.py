@@ -195,6 +195,14 @@ class _WebLeaderMonitor:
             self.tasks[task_id]["detail"] = str(detail)
         self._push()
 
+    def finalize_abnormal(self, *, cancelled: bool = False, reason: str = "") -> None:
+        detail = "已取消" if cancelled else "异常中断"
+        for info in self.tasks.values():
+            if info["status"] in ("running", "pending", "assigned"):
+                info["status"] = "failed"
+                info["detail"] = detail
+        self.phase = "已取消" if cancelled else (str(reason).strip() or "执行异常")
+
 
 class _WebParallelMonitor:
     """镜像 ParallelMonitor 接口，仅上报模块状态与日志。"""
@@ -228,6 +236,12 @@ class _WebParallelMonitor:
     def update_task(self, name: str, status: str) -> None:
         self.tasks[str(name)] = str(status)
         self._push()
+
+    def finalize_abnormal(self, *, cancelled: bool = False, reason: str = "") -> None:
+        final_status = "已取消" if cancelled else "失败：执行中断"
+        for name, status in list(self.tasks.items()):
+            if not any(k in status for k in ("已完成", "Completed", "Done", "失败", "Failed", "已取消")):
+                self.tasks[name] = final_status
 
 
 class WebUIAdapter:
@@ -323,6 +337,14 @@ class WebUIAdapter:
         self.emit({"type": "monitor_start", "monitor": snapshot})
         try:
             yield
+        except asyncio.CancelledError:
+            if hasattr(monitor, "finalize_abnormal"):
+                monitor.finalize_abnormal(cancelled=True)
+            raise
+        except BaseException as exc:
+            if hasattr(monitor, "finalize_abnormal"):
+                monitor.finalize_abnormal(cancelled=False, reason=f"执行异常：{exc}")
+            raise
         finally:
             if hasattr(monitor, "active"):
                 monitor.active = False
@@ -381,11 +403,24 @@ class WebUIAdapter:
     def clear_thinking(self) -> None:
         self.emit({"type": "clear_thinking"})
 
-    def print_tool_start(self, tool_name: str, args: dict, role: str = "") -> None:
+    def print_tool_start(
+        self,
+        tool_name: str,
+        args: dict,
+        role: str = "",
+        *,
+        call_id: str = "",
+    ) -> None:
         prefix = f"[{role}] " if role else ""
         if self.is_monitor_active:
             self.log_monitor(f"{prefix}执行 {tool_name}")
-            self.emit({"type": "tool_start", "role": role, "tool_name": tool_name, "target": ""})
+            self.emit({
+                "type": "tool_start",
+                "call_id": str(call_id or ""),
+                "role": role,
+                "tool_name": tool_name,
+                "target": "",
+            })
             return
         target = next(
             (args[key] for key in (
@@ -395,6 +430,7 @@ class WebUIAdapter:
         )
         self.emit({
             "type": "tool_start",
+            "call_id": str(call_id or ""),
             "role": role,
             "tool_name": tool_name,
             "target": str(target),
@@ -414,6 +450,8 @@ class WebUIAdapter:
         success: bool,
         output: str = "",
         role: str = "",
+        *,
+        call_id: str = "",
     ) -> None:
         prefix = f"[{role}] " if role else ""
         if self.is_monitor_active:
@@ -421,6 +459,7 @@ class WebUIAdapter:
             self.log_monitor(f"{prefix}{icon} {tool_name}")
             self.emit({
                 "type": "tool_result",
+                "call_id": str(call_id or ""),
                 "role": role,
                 "tool_name": tool_name,
                 "success": bool(success),
@@ -433,6 +472,7 @@ class WebUIAdapter:
             summary = next((line.strip() for line in output.splitlines() if line.strip()), "")
         self.emit({
             "type": "tool_result",
+            "call_id": str(call_id or ""),
             "role": role,
             "tool_name": tool_name,
             "success": bool(success),

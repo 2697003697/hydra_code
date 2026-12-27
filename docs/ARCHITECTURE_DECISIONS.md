@@ -518,3 +518,25 @@ flowchart TD
 
 5. **毕设量化消融实验建议**：
    - 依托 Hydra 现有的 `--output-format json`，固定同一模型与 10–20 道开发/修 Bug 任务，对比优化前后（或逐项开关 `enforce_read_before_write`、工具链画像、`verify_after_edit`）的四项核心指标：一次通过率、工具报错率（尤其是 `edit_file` 失配与 Shell 语法错）、平均交互轮数及缓存命中率（`cached_tokens / prompt_tokens`）。
+
+---
+
+## 30. 全链路状态收口与本地工作台展示投影架构
+
+围绕实际使用中暴露的“任务清单卡滞”“历史工具假绿勾”“取消后重复补画”以及多标签与无障碍边界问题，本次升级确立了从编排层到零构建前端的状态收口与投影边界：
+
+1. **`todo_write` 隔离与多模式/中断状态收口**：
+   - 将 `todo_write` 从 Leader 与 Parallel 的全部工具列表中移除，并将提示词拆为独立的 `TODO_CHECKLIST_POLICY` 仅注入单模型/Auto 简单路径，消除模型清单与协作看板双轨并行导致的状态滞留。
+   - `ToolRegistry` 以回合为边界提供 `begin_turn()`（自动重置清单）与 `finalize_todo(succeeded=...)`，保证 `process_message()` 与 `generate_plan()` 结束/取消时自动收口未完成项；`ToolRegistry.execute()` 在捕获 `asyncio.CancelledError` 时补发取消结果事件。
+   - `LeaderMonitor` / `ParallelMonitor`（及对应 Web 适配器）新增 `finalize_abnormal()`，`live_monitor()` 在异常或取消退出时统一收口任务状态与阶段标题；`StreamRenderer` 修复纯思考流结束/中断时不收起的问题，前端同步收口跨卡片运行中工具胶囊、挂起交互卡与空思考块。
+
+2. **结构化 `Message.tool_success` 与纯前端展示投影层（`projection.js`）**：
+   - 在 `Message` 上新增 `tool_success: Optional[bool] = None`，由 `ToolResult.to_message()` 写入并随会话文件校验/落盘，但明确排除出 `to_dict()`，避免向第三方 OpenAI 兼容接口发送非标准字段。
+   - 新增零构建原生 ES 模块 `hydra_code/web/static/projection.js`，将“存储格式”与“界面展示”解耦：分离 `<attached_context>` 附件卡片、折叠内部“已批准方案执行”系统提示，优先依据 `tool_success` 判定工具成败（缺失的历史日志退回中性态，仅明确拒绝/取消文本标红）；`session_store.py` 的 `_clean_session_preview()` 同步保持侧边栏预览干净。
+   - `ui.py`、`web/ui_adapter.py` 与 `tools/base.py` 端到端透传工具 `call_id` 至 WebSocket `tool_start`/`tool_result` 事件，前端按 `call_id`（FIFO 兜底）精准匹配并永久保留工具目标路径，不再以完成态覆盖原标签。
+
+3. **多标签状态一致性、防重复兜底与可访问性验证**：
+   - `web/server.py` 通过 `broadcast_state()` 在回合与规划起止（清理 `state.active_task` 后）向全部连接广播运行态，并将 `cancel` 改为取消全局 `state.active_task`/`state.active_adapter`；前端区分 `ownsActiveTurn`，被动观察标签可在任务结束后自动对账恢复空闲。
+   - 新增显式 `turnCancelled` 状态替代清空 `turnStreamedTexts` 隐式表达取消，杜绝取消规划或停止生成后 `turn_complete` 因残留 `last_response` 再次补画完整方案；`turn_footer` 改为等最终答复落位后再统一渲染。
+   - 样式层分离 `--accent-text` 与 `--btn-accent-*`/`--btn-warn-hover-fg`，在浅色、暗色、徽章淡底与 hover 全组合下达到 WCAG AA（≥4.5:1）；矮视口通过 `.main-pane` 纵向滚动与媒体查询收紧看板避免输入区裁切。
+   - 在保持零 Node.js 运行时依赖的前提下，引入 `tests/test_web_frontend_behavior.mjs`（标准库 `node --test`）对 `projection.js` 纯函数、`index.html` DOM 结构、15 组双主题对比度及关键前端状态守卫执行自动化回归。

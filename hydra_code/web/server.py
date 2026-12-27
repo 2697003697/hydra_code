@@ -483,12 +483,13 @@ class WorkbenchState:
     def is_running(self) -> bool:
         return self.active_task is not None and not self.active_task.done()
 
-    def broadcast_state(self) -> None:
+    def broadcast_state(self, *, exclude: Optional[WebUIAdapter] = None) -> None:
         if not self._ws_adapters:
             return
         snapshot = self.get_session_snapshot()
         for adapter in list(self._ws_adapters):
-            adapter.emit({"type": "state_update", "state": snapshot})
+            if adapter is not exclude:
+                adapter.emit({"type": "state_update", "state": snapshot})
 
     def reload_config_and_agents(self) -> None:
         self.session.config = self.config
@@ -1384,6 +1385,7 @@ def create_app(
                     "mode": state.session.mode,
                     "preview": content[:60],
                 })
+                state.broadcast_state(exclude=adapter)
                 try:
                     with use_ui(adapter, suppress_console=True), stats.listen_stats_updates(_emit_live_metrics):
                         await state.session.process_message(content)
@@ -1396,7 +1398,10 @@ def create_app(
                     adapter.emit({"type": "error", "message": str(exc)})
                 finally:
                     state.active_adapter = None
+                    if state.active_task is asyncio.current_task():
+                        state.active_task = None
                     _emit_turn_complete()
+                    state.broadcast_state(exclude=adapter)
 
         async def _run_plan(requirement: str) -> None:
             async with state.turn_lock:
@@ -1409,6 +1414,7 @@ def create_app(
                     "mode": state.session.mode,
                     "preview": f"[规划] {requirement}"[:60],
                 })
+                state.broadcast_state(exclude=adapter)
                 try:
                     with use_ui(adapter, suppress_console=True), stats.listen_stats_updates(_emit_live_metrics):
                         stats.reset_stats()
@@ -1447,7 +1453,10 @@ def create_app(
                     adapter.emit({"type": "error", "message": str(exc)})
                 finally:
                     state.active_adapter = None
+                    if state.active_task is asyncio.current_task():
+                        state.active_task = None
                     _emit_turn_complete()
+                    state.broadcast_state(exclude=adapter)
 
         try:
             while True:
@@ -1482,6 +1491,13 @@ def create_app(
                     adapter.cancel_pending()
                     if conn_task is not None and not conn_task.done():
                         conn_task.cancel()
+                    elif state.is_running():
+                        if state.active_adapter is not None:
+                            state.active_adapter.cancel_pending()
+                        if state.active_task is not None and not state.active_task.done():
+                            state.active_task.cancel()
+                    else:
+                        adapter.emit({"type": "state_update", "state": state.get_session_snapshot()})
 
                 elif msg_type == "mode_switch":
                     try:

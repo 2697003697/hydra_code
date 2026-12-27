@@ -565,6 +565,7 @@ class WebServerTests(unittest.TestCase):
         for path, expected_mime in (
             ("/static/styles.css", "text/css"),
             ("/static/render.js", "javascript"),
+            ("/static/projection.js", "javascript"),
             ("/static/app.js", "javascript"),
         ):
             resp = client.get(path)
@@ -779,4 +780,417 @@ class WebServerTests(unittest.TestCase):
         self.assertNotIn('"助手"', app_js)
         self.assertIn('roleLabel = "hydra"', app_js)
         self.assertIsNotNone(app)
+
+    def test_websocket_single_model_finalizes_todo_before_turn_complete(self):
+        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+            cfg = Config(
+                single_model_mode=True,
+                default_work_mode="fast",
+                auto_approve=True,
+                models={
+                    "mock-fast": ModelProfile(
+                        name="mock-fast",
+                        provider="openai",
+                        api_key_ref="env:HYDRA_WEB_TEST_KEY",
+                        base_url="https://example.com/v1",
+                        model_name="mock-model",
+                    )
+                },
+                role_configs={"fast": RoleConfig(role="fast", use_model="mock-fast")},
+            )
+            save_config(cfg)
+            fake_client = _FakeStreamClient([
+                Message(
+                    role=Role.ASSISTANT,
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-todo",
+                            name="todo_write",
+                            arguments={
+                                "title": "任务清单",
+                                "items": [
+                                    {"id": "1", "content": "读取文件", "status": "completed"},
+                                    {"id": "2", "content": "核对结果", "status": "in_progress"},
+                                    {"id": "3", "content": "总结输出", "status": "pending"},
+                                ],
+                            },
+                        )
+                    ],
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5),
+                ),
+                Message(
+                    role=Role.ASSISTANT,
+                    content="已全部核验完成。",
+                    usage=TokenUsage(prompt_tokens=12, completion_tokens=6),
+                ),
+            ])
+            with patch("hydra_code.orchestration.coordinator.create_client", return_value=fake_client):
+                client, _ = self._make_client(cfg, auto_approve=True)
+                self._login(client)
+
+                todo_events: list[dict] = []
+                cookie_val = client.cookies.get("hydra_web_session")
+                with client.websocket_connect(
+                    "/ws/session",
+                    headers={
+                        "host": "127.0.0.1:8765",
+                        "origin": "http://127.0.0.1:8765",
+                        "cookie": f"hydra_web_session={cookie_val}",
+                    },
+                ) as ws:
+                    _ = ws.receive_json()
+                    ws.send_json({"type": "user_message", "content": "执行检查"})
+                    while True:
+                        ev = ws.receive_json()
+                        if ev["type"] == "todo_update":
+                            todo_events.append(ev)
+                        elif ev["type"] == "turn_complete":
+                            break
+
+                self.assertGreaterEqual(len(todo_events), 2)
+                last_todo = todo_events[-1]
+                self.assertEqual(last_todo["completed"], 3)
+                self.assertEqual(last_todo["total"], 3)
+                self.assertTrue(all(item["status"] == "completed" for item in last_todo["items"]))
+
+    def test_websocket_plan_finalizes_todo_before_plan_ready_and_js_cleanup_hooks(self):
+        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+            cfg = Config(
+                single_model_mode=True,
+                default_work_mode="fast",
+                auto_approve=True,
+                models={
+                    "mock-fast": ModelProfile(
+                        name="mock-fast",
+                        provider="openai",
+                        api_key_ref="env:HYDRA_WEB_TEST_KEY",
+                        base_url="https://example.com/v1",
+                        model_name="mock-model",
+                    )
+                },
+                role_configs={"fast": RoleConfig(role="fast", use_model="mock-fast")},
+            )
+            save_config(cfg)
+            fake_client = _FakeStreamClient([
+                Message(
+                    role=Role.ASSISTANT,
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-plan-todo",
+                            name="todo_write",
+                            arguments={
+                                "title": "规划清单",
+                                "items": [
+                                    {"id": "1", "content": "调研代码", "status": "completed"},
+                                    {"id": "2", "content": "整理方案", "status": "in_progress"},
+                                ],
+                            },
+                        )
+                    ],
+                ),
+                Message(role=Role.ASSISTANT, content="## 执行方案\n1. 修改模块"),
+            ])
+            with patch("hydra_code.orchestration.coordinator.create_client", return_value=fake_client):
+                client, _ = self._make_client(cfg, auto_approve=True)
+                self._login(client)
+                todo_events: list[dict] = []
+                saw_plan_ready = False
+                cookie_val = client.cookies.get("hydra_web_session")
+                with client.websocket_connect(
+                    "/ws/session",
+                    headers={
+                        "host": "127.0.0.1:8765",
+                        "origin": "http://127.0.0.1:8765",
+                        "cookie": f"hydra_web_session={cookie_val}",
+                    },
+                ) as ws:
+                    _ = ws.receive_json()
+                    ws.send_json({"type": "plan_request", "content": "规划任务"})
+                    while True:
+                        ev = ws.receive_json()
+                        if ev["type"] == "todo_update" and not saw_plan_ready:
+                            todo_events.append(ev)
+                        elif ev["type"] == "plan_ready":
+                            saw_plan_ready = True
+                        elif ev["type"] == "plan_confirm_request":
+                            ws.send_json({
+                                "type": "plan_response",
+                                "request_id": ev["request_id"],
+                                "action": "cancel",
+                                "text": "",
+                            })
+                        elif ev["type"] == "turn_complete":
+                            break
+
+                self.assertTrue(saw_plan_ready)
+                self.assertGreaterEqual(len(todo_events), 2)
+                last_todo = todo_events[-1]
+                self.assertEqual(last_todo["completed"], 2)
+                self.assertEqual(last_todo["total"], 2)
+
+        app_js = (Path(__file__).resolve().parents[1] / "hydra_code" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+        for token in (
+            "runningToolPills",
+            "finalizeRunningToolPills",
+            "expirePendingInteractionCards",
+            "markTodoInProgressFailed",
+        ):
+            self.assertIn(token, app_js)
+        self.assertNotIn('ev.type === "cancelled" &&', app_js)
+
+    def test_session_preview_strips_attached_context_and_plan_prompt(self):
+        session_store.save_session(
+            "s-attach",
+            {
+                "working_dir": str(self.work_dir),
+                "mode": "auto",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "帮我分析 @secret.py\n\n"
+                            "<attached_context>\n"
+                            '<file path="secret.py">\nTOP_SECRET = 1\n</file>\n'
+                            "</attached_context>"
+                        ),
+                    }
+                ],
+            },
+        )
+        session_store.save_session(
+            "s-plan",
+            {
+                "working_dir": str(self.work_dir),
+                "mode": "auto",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "实现导出功能\n\n"
+                            "请严格按以下已批准方案执行并完成验证：\n"
+                            "## 方案\n1. 修改 export.py"
+                        ),
+                    }
+                ],
+            },
+        )
+        items, corrupted = session_store.list_sessions_with_report(working_dir=str(self.work_dir))
+        self.assertEqual(corrupted, [])
+        by_id = {item["session_id"]: item for item in items}
+        self.assertEqual(by_id["s-attach"]["preview"], "帮我分析 @secret.py")
+        self.assertNotIn("attached_context", by_id["s-attach"]["preview"])
+        self.assertEqual(by_id["s-plan"]["preview"], "实现导出功能")
+        self.assertNotIn("已批准方案", by_id["s-plan"]["preview"])
+
+    def test_websocket_concurrent_tools_emit_distinct_call_ids(self):
+        (self.work_dir / "alpha.txt").write_text("alpha", encoding="utf-8")
+        (self.work_dir / "beta.txt").write_text("beta", encoding="utf-8")
+        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+            cfg = Config(
+                single_model_mode=True,
+                default_work_mode="fast",
+                auto_approve=True,
+                models={
+                    "mock-fast": ModelProfile(
+                        name="mock-fast",
+                        provider="openai",
+                        api_key_ref="env:HYDRA_WEB_TEST_KEY",
+                        base_url="https://example.com/v1",
+                        model_name="mock-model",
+                    )
+                },
+                role_configs={"fast": RoleConfig(role="fast", use_model="mock-fast")},
+            )
+            save_config(cfg)
+            fake_client = _FakeStreamClient([
+                Message(
+                    role=Role.ASSISTANT,
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="call-alpha", name="read_file", arguments={"file_path": "alpha.txt"}),
+                        ToolCall(id="call-beta", name="read_file", arguments={"file_path": "beta.txt"}),
+                    ],
+                ),
+                Message(role=Role.ASSISTANT, content="读取完成。"),
+            ])
+            with patch("hydra_code.orchestration.coordinator.create_client", return_value=fake_client):
+                client, _ = self._make_client(cfg, auto_approve=True)
+                self._login(client)
+                starts: list[dict] = []
+                results: list[dict] = []
+                cookie_val = client.cookies.get("hydra_web_session")
+                with client.websocket_connect(
+                    "/ws/session",
+                    headers={
+                        "host": "127.0.0.1:8765",
+                        "origin": "http://127.0.0.1:8765",
+                        "cookie": f"hydra_web_session={cookie_val}",
+                    },
+                ) as ws:
+                    _ = ws.receive_json()
+                    ws.send_json({"type": "user_message", "content": "同时读取两个文件"})
+                    while True:
+                        ev = ws.receive_json()
+                        if ev["type"] == "tool_start":
+                            starts.append(ev)
+                        elif ev["type"] == "tool_result":
+                            results.append(ev)
+                        elif ev["type"] == "turn_complete":
+                            break
+
+                self.assertEqual({e["call_id"] for e in starts}, {"call-alpha", "call-beta"})
+                self.assertEqual({e["call_id"] for e in results}, {"call-alpha", "call-beta"})
+                self.assertEqual({e["target"] for e in starts}, {"alpha.txt", "beta.txt"})
+
+    def test_tool_success_persists_without_leaking_to_api_payload(self):
+        from hydra_code.tools.base import ToolResult
+
+        ok_msg = ToolResult(success=True, output="Error: simulated line inside log").to_message("id-ok")
+        fail_msg = ToolResult(success=False, output="", error="boom").to_message("id-fail")
+        self.assertIs(ok_msg.tool_success, True)
+        self.assertIs(fail_msg.tool_success, False)
+        self.assertNotIn("tool_success", ok_msg.to_dict())
+        self.assertNotIn("tool_success", fail_msg.to_dict())
+
+        ok_ser = session_store.serialize_message(ok_msg)
+        fail_ser = session_store.serialize_message(fail_msg)
+        self.assertIs(ok_ser["tool_success"], True)
+        self.assertIs(fail_ser["tool_success"], False)
+
+        session_store.save_session(
+            "s-tool-status",
+            {
+                "working_dir": str(self.work_dir),
+                "mode": "fast",
+                "messages": [ok_ser, fail_ser],
+            },
+        )
+        loaded = session_store.load_session("s-tool-status", working_dir=str(self.work_dir))
+        self.assertIsNotNone(loaded)
+        self.assertIs(session_store.deserialize_message(loaded["messages"][0]).tool_success, True)
+        self.assertIs(session_store.deserialize_message(loaded["messages"][1]).tool_success, False)
+
+        # 非布尔 tool_success 应被判定为损坏会话
+        bad_path = session_store.get_sessions_dir() / "s-bad-tool-flag.json"
+        bad_path.write_text(
+            json.dumps({
+                "session_id": "s-bad-tool-flag",
+                "working_dir": str(self.work_dir),
+                "messages": [{"role": "tool", "tool_call_id": "x", "content": "ok", "tool_success": "yes"}],
+            }),
+            encoding="utf-8",
+        )
+        _, corrupted = session_store.list_sessions_with_report(working_dir=str(self.work_dir))
+        self.assertIn("s-bad-tool-flag.json", corrupted)
+
+    def test_cross_tab_broadcasts_running_state_and_cancels_globally(self):
+        import asyncio
+
+        class _SlowCancelClient:
+            async def chat_stream(self, **_kwargs):
+                await asyncio.sleep(10)
+                return Message(role=Role.ASSISTANT, content="done")
+
+            async def aclose(self):
+                return None
+
+        async def _run_dual_ws(app, cookie_val: str):
+            class _Conn:
+                def __init__(self):
+                    self.inbox: asyncio.Queue[dict] = asyncio.Queue()
+                    self.outbox: asyncio.Queue[dict] = asyncio.Queue()
+
+                async def receive(self) -> dict:
+                    return await self.inbox.get()
+
+                async def send(self, msg: dict) -> None:
+                    await self.outbox.put(msg)
+
+                async def send_json(self, data: dict) -> None:
+                    await self.inbox.put({"type": "websocket.receive", "text": json.dumps(data)})
+
+                async def receive_json(self) -> dict:
+                    while True:
+                        msg = await asyncio.wait_for(self.outbox.get(), timeout=5)
+                        if msg["type"] == "websocket.send":
+                            return json.loads(msg["text"])
+                        if msg["type"] == "websocket.close":
+                            raise AssertionError(f"unexpected ws close: {msg}")
+
+                async def disconnect(self) -> None:
+                    await self.inbox.put({"type": "websocket.disconnect", "code": 1000})
+
+            def _scope():
+                return {
+                    "type": "websocket",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "scheme": "ws",
+                    "path": "/ws/session",
+                    "raw_path": b"/ws/session",
+                    "query_string": b"",
+                    "headers": [
+                        (b"host", b"127.0.0.1:8765"),
+                        (b"origin", b"http://127.0.0.1:8765"),
+                        (b"cookie", f"hydra_web_session={cookie_val}".encode("utf-8")),
+                    ],
+                }
+
+            c1, c2 = _Conn(), _Conn()
+            await c1.inbox.put({"type": "websocket.connect"})
+            await c2.inbox.put({"type": "websocket.connect"})
+            t1 = asyncio.create_task(app(_scope(), c1.receive, c1.send))
+            t2 = asyncio.create_task(app(_scope(), c2.receive, c2.send))
+            try:
+                self.assertEqual((await c1.receive_json())["type"], "connected")
+                self.assertEqual((await c2.receive_json())["type"], "connected")
+
+                await c1.send_json({"type": "user_message", "content": "长任务"})
+                ev2_run = await c2.receive_json()
+                self.assertEqual(ev2_run["type"], "state_update")
+                self.assertTrue(ev2_run["state"]["running"])
+
+                await c2.send_json({"type": "cancel"})
+                ev2_idle = await c2.receive_json()
+                self.assertEqual(ev2_idle["type"], "state_update")
+                self.assertFalse(ev2_idle["state"]["running"])
+
+                saw_cancelled = False
+                saw_complete = False
+                while not saw_complete:
+                    ev1 = await c1.receive_json()
+                    if ev1["type"] == "cancelled":
+                        saw_cancelled = True
+                    elif ev1["type"] == "turn_complete":
+                        saw_complete = True
+                self.assertTrue(saw_cancelled)
+            finally:
+                await c1.disconnect()
+                await c2.disconnect()
+                await asyncio.gather(t1, t2, return_exceptions=True)
+
+        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+            cfg = Config(
+                single_model_mode=True,
+                default_work_mode="fast",
+                auto_approve=True,
+                models={
+                    "mock-fast": ModelProfile(
+                        name="mock-fast",
+                        provider="openai",
+                        api_key_ref="env:HYDRA_WEB_TEST_KEY",
+                        base_url="https://example.com/v1",
+                        model_name="mock-model",
+                    )
+                },
+                role_configs={"fast": RoleConfig(role="fast", use_model="mock-fast")},
+            )
+            save_config(cfg)
+            with patch("hydra_code.orchestration.coordinator.create_client", return_value=_SlowCancelClient()):
+                client, app = self._make_client(cfg, auto_approve=True)
+                self._login(client)
+                cookie_val = client.cookies.get("hydra_web_session")
+                asyncio.run(_run_dual_ws(app, cookie_val))
 

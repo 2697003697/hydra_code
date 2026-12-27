@@ -44,6 +44,7 @@ class Message:
     tool_calls: list[ToolCall] = field(default_factory=list)
     tool_call_id: Optional[str] = None
     usage: Optional[TokenUsage] = None
+    tool_success: Optional[bool] = None  # 仅用于本地会话持久化与前端投影，不发往上游模型
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"role": self.role.value}
