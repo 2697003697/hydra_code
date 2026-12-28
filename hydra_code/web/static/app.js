@@ -8,6 +8,7 @@ import {
 } from "./render.js";
 import {
   matchAtMention,
+  modelCredentialFields,
   needsFallbackFinalResponse,
   pairStoredToolResults,
   parseStoredUserMessage,
@@ -145,11 +146,14 @@ const appState = {
   ws: null,
   wsRetries: 0,
   wsStopped: false,
+  wsStateVersion: 0,
+  forceNextThinkMenuRefresh: false,
   reconnectTimer: null,
   authFailed: false,
   running: false,
   ownsActiveTurn: false,
   turnCancelled: false,
+  turnEmittedError: false,
   awaitingTurnStart: false,
   pendingSubmit: null,
   stopping: false,
@@ -1545,6 +1549,7 @@ function buildReasoningPreviewPayload(profile, level, provider, baseUrl, modelNa
 }
 
 function sendReasoningSwitch(payload) {
+  appState.forceNextThinkMenuRefresh = true;
   sendWs({ type: "mode_switch", ...payload });
 }
 
@@ -1579,8 +1584,10 @@ function renderThinkPillAndMenu({ forceMenu = false } = {}) {
   btn.classList.toggle("think-active", isCustomActive);
 
   // 菜单展开且用户在输入或操作下拉框时，不因后台状态刷新重建节点
+  const shouldForce = forceMenu || appState.forceNextThinkMenuRefresh;
+  appState.forceNextThinkMenuRefresh = false;
   if (
-    !forceMenu
+    !shouldForce
     && !menu.classList.contains("hidden")
     && menu.contains(document.activeElement)
     && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)
@@ -1685,6 +1692,7 @@ function renderThinkPillAndMenu({ forceMenu = false } = {}) {
     applyCustom();
   });
   $("thinkCustomInput")?.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Enter") {
       ev.preventDefault();
       ev.stopPropagation();
@@ -2069,6 +2077,7 @@ function handleWsEvent(ev) {
     case "connected":
     case "state_update":
       if (ev.state) {
+        appState.wsStateVersion += 1;
         let shouldRender = false;
         const nextKey = computeSessionKey(ev.state);
         const timelineEmpty = !$("timeline").children.length;
@@ -2097,6 +2106,7 @@ function handleWsEvent(ev) {
           appState.activeDraftSession = null;
           appState.liveStreamChars = 0;
           appState.turnCancelled = false;
+          appState.turnEmittedError = false;
           appState.pendingTurnFooter = null;
           appState.turnStreamedTexts = [];
           clearMonitorState({ resetCollapse: true });
@@ -2114,6 +2124,7 @@ function handleWsEvent(ev) {
     case "turn_start": {
       appState.ownsActiveTurn = true;
       appState.turnCancelled = false;
+      appState.turnEmittedError = false;
       appState.awaitingTurnStart = false;
       appState.pendingSubmit = null;
       appState.stopping = false;
@@ -2167,6 +2178,7 @@ function handleWsEvent(ev) {
       flushAssistantCard(true);
       appState.currentAssistant = null;
       appState.turnHadStreamContent = false;
+      appState.turnEmittedError = false;
       appState.pendingTurnFooter = null;
       appState.turnStreamedTexts = [];
       appState.activeToolsRunning = 0;
@@ -2406,8 +2418,12 @@ function handleWsEvent(ev) {
         appState.activeDraftSession = null;
         appState.ownsActiveTurn = false;
         appState.turnCancelled = false;
+        const passivelyRunning = Boolean(appState.session?.running) || /已有任务正在执行/.test(ev.message || "");
+        if (passivelyRunning && appState.session) {
+          appState.session.running = true;
+        }
         clearWorkingIndicator();
-        setRunning(false);
+        setRunning(passivelyRunning);
         ensureEmptyStateIfNeeded();
         renderSessions();
         showToast(ev.message || "消息发送被拒绝，请稍后重试。", "error");
@@ -2418,6 +2434,7 @@ function handleWsEvent(ev) {
       errEl.className = "notice-error";
       errEl.textContent = ev.message || "发生未知错误";
       appendTimelineNode(errEl);
+      appState.turnEmittedError = true;
       break;
     }
     case "turn_complete": {
@@ -2435,6 +2452,12 @@ function handleWsEvent(ev) {
         updateAssistantContent(card, ev.response);
         recordStreamedText(ev.response);
       }
+      if (ev.error && !appState.turnEmittedError && !appState.turnCancelled) {
+        const errEl = document.createElement("div");
+        errEl.className = "notice-error";
+        errEl.textContent = ev.error;
+        appendTimelineNode(errEl);
+      }
       if (appState.pendingTurnFooter) {
         appendTimelineNode(renderFooterNode(appState.pendingTurnFooter));
         appState.pendingTurnFooter = null;
@@ -2447,6 +2470,7 @@ function handleWsEvent(ev) {
       }
       appState.ownsActiveTurn = false;
       appState.turnCancelled = false;
+      appState.turnEmittedError = false;
       appState.awaitingTurnStart = false;
       appState.pendingSubmit = null;
       appState.currentAssistant = null;
@@ -3178,15 +3202,13 @@ async function handleModelSubmit(ev) {
     reasoning_values: collectReasoningValuesFromForm(),
   };
 
-  if (editing && $("mClearApiKey").checked) {
-    payload.clear_api_key = true;
-  } else if (appState.credMode === "local") {
-    const rawKey = $("mApiKey").value.trim();
-    if (rawKey) payload.api_key = rawKey;
-  } else {
-    const rawRef = $("mApiKeyRef").value.trim();
-    if (rawRef || editing) payload.api_key_ref = rawRef;
-  }
+  Object.assign(payload, modelCredentialFields({
+    model: editing ? appState.config?.models?.find((m) => m.name === editing) : null,
+    mode: appState.credMode,
+    clear: $("mClearApiKey").checked,
+    key: $("mApiKey").value,
+    ref: $("mApiKeyRef").value,
+  }));
 
   const submitBtn = $("saveModelBtn");
   if (submitBtn?.disabled) return;
@@ -3280,9 +3302,13 @@ async function handleSettingsSubmit(ev) {
     request_timeout: optionalNumber("sTimeout", parseFloat),
     auto_compact: $("sAutoCompact").checked,
     verify_after_edit: $("sVerifyAfterEdit") ? $("sVerifyAfterEdit").checked : true,
-    auto_approve: $("sAutoApprove").checked,
     default_reasoning_effort: $("sDefaultReasoning")?.value || "default",
   };
+  const nextAutoApprove = $("sAutoApprove").checked;
+  const prevAutoApprove = Boolean(appState.config?.settings?.auto_approve);
+  if (nextAutoApprove !== prevAutoApprove) {
+    payload.auto_approve = nextAutoApprove;
+  }
   const submitBtn = ev.target.querySelector('button[type="submit"]');
   if (submitBtn?.disabled) return;
   if (submitBtn) submitBtn.disabled = true;
@@ -3573,6 +3599,7 @@ function submitPrompt() {
   const userCardEl = renderUserMessage(isPlan ? `[规划] ${text}` : text);
   appState.ownsActiveTurn = true;
   appState.turnCancelled = false;
+  appState.turnEmittedError = false;
   appState.awaitingTurnStart = true;
   appState.pendingSubmit = { text, userCardEl };
   input.value = "";
@@ -4075,6 +4102,7 @@ async function bootstrap() {
   autoGrowPrompt();
   connectWebSocket();
   loadSessions();
+  const wsVerBefore = appState.wsStateVersion;
   const [configRes, stateRes] = await Promise.allSettled([
     apiFetch("/api/config"),
     apiFetch("/api/state"),
@@ -4086,11 +4114,13 @@ async function bootstrap() {
     showToast(`配置加载失败：${configRes.reason?.message || "未知错误"}`, "error");
   }
   if (stateRes.status === "fulfilled") {
-    const nextState = stateRes.value;
-    const nextKey = computeSessionKey(nextState);
-    const shouldRender = !appState.running && !appState.awaitingTurnStart
-      && (!$("timeline").children.length || nextKey !== appState.renderedSessionKey);
-    applySessionState(nextState, { renderMessages: shouldRender });
+    if (appState.wsStateVersion === wsVerBefore) {
+      const nextState = stateRes.value;
+      const nextKey = computeSessionKey(nextState);
+      const shouldRender = !appState.running && !appState.awaitingTurnStart
+        && (!$("timeline").children.length || nextKey !== appState.renderedSessionKey);
+      applySessionState(nextState, { renderMessages: shouldRender });
+    }
   } else {
     showToast(`会话状态加载失败：${stateRes.reason?.message || "未知错误"}`, "error");
   }

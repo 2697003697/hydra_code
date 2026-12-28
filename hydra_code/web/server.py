@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import hmac
+import json
 import secrets
 import shutil
 import socket
@@ -208,6 +209,7 @@ def _check_host_and_origin(
     *,
     method: str,
     is_websocket: bool = False,
+    scheme: str = "http",
 ) -> Optional[str]:
     host_info = _parse_host_header(headers.get("host", ""))
     if host_info is None or host_info[0] not in LOOPBACK_HOSTS:
@@ -219,15 +221,15 @@ def _check_host_and_origin(
 
     if is_websocket or method.upper() not in _SAFE_METHODS:
         host_name, host_port = host_info
+        effective_port = host_port if host_port is not None else (
+            443 if str(scheme or "").lower() in ("https", "wss") else 80
+        )
         origin_raw = headers.get("origin")
         if origin_raw is not None:
             origin_info = _parse_origin_like(origin_raw)
             if origin_info is None or origin_info[0] not in LOOPBACK_HOSTS:
                 return "非法的 Origin 请求头，已拒绝访问。"
-            if host_port is not None:
-                if origin_info != (host_name, host_port):
-                    return "Origin 与目标 Host 不匹配，已拒绝访问。"
-            elif origin_info[0] != host_name:
+            if origin_info != (host_name, effective_port):
                 return "Origin 与目标 Host 不匹配，已拒绝访问。"
         else:
             referer_raw = headers.get("referer")
@@ -235,9 +237,7 @@ def _check_host_and_origin(
                 ref_info = _parse_origin_like(referer_raw)
                 if ref_info is None or ref_info[0] not in LOOPBACK_HOSTS:
                     return "非法的 Referer 请求头，已拒绝访问。"
-                if host_port is not None and ref_info != (host_name, host_port):
-                    return "Referer 与目标 Host 不匹配，已拒绝访问。"
-                if host_port is None and ref_info[0] != host_name:
+                if ref_info != (host_name, effective_port):
                     return "Referer 与目标 Host 不匹配，已拒绝访问。"
     return None
 
@@ -490,19 +490,19 @@ class WorkbenchState:
                 adapter.emit({"type": "state_update", "state": snapshot})
 
     def commit_config(self, candidate: Config, *, created_ref: Optional[str] = None) -> None:
-        """先保存独立副本，再让工作台、会话和协调器同时使用新配置。"""
+        """候选客户端构建或落盘失败时保留完整的旧工作台。"""
+        coordinator = self.session.coordinator
         try:
-            save_config(candidate)
-        except OSError as exc:
+            with coordinator.stage_agents(candidate):
+                save_config(candidate)
+                self.config = self.session.config = coordinator.config = candidate
+        except Exception as exc:
             if created_ref and not self.is_secret_ref_shared(created_ref):
-                with suppress(OSError):
+                with suppress(OSError, RuntimeError):
                     credential_store.delete_secret(created_ref)
-            raise HTTPException(status_code=400, detail=_format_storage_error(exc)) from exc
-        self.config = candidate
-        self.session.config = candidate
-        self.session.coordinator.config = candidate
-        self.session.coordinator.reload_agents()
-        stats.configure_pricing(candidate.get_all_role_pricing())
+            detail = _format_storage_error(exc) if isinstance(exc, OSError) else "模型配置无法加载，请检查服务地址及模型参数。"
+            raise HTTPException(status_code=400, detail=detail) from exc
+        self.session.usage.configure_pricing(candidate.get_all_role_pricing())
 
     def _serialize_model(self, model: ModelProfile) -> dict[str, Any]:
         profile = self.config.get_model_reasoning_profile(model.name)
@@ -602,8 +602,8 @@ class WorkbenchState:
             "running": self.is_running(),
             "last_error": self.session.last_error,
             "messages": [session_store.serialize_message(m) for m in non_sys],
-            "stats": stats.get_session_stats().to_dict(),
-            "turn_stats": stats.get_stats().to_dict(),
+            "stats": self.session.usage.session_dict(),
+            "turn_stats": self.session.usage.turn_dict(),
             "memory": self.session.memory.get_stats(),
             "work_history": _serialize_work_history(self.session.work_history),
         }
@@ -643,7 +643,6 @@ class WorkbenchState:
             raise ValueError(f"目录不存在或不可访问：{candidate}")
         old_session = self.session
         self.working_dir = candidate
-        stats.reset_session_stats()
         self.session = self._build_session()
         self.last_non_plan_permission_mode = self.session.permission_mode
         await old_session.aclose()
@@ -726,6 +725,17 @@ def _normalize_optional_str(value: Optional[str]) -> Optional[str]:
     return stripped or None
 
 
+def _validate_model_url(value: str) -> str:
+    url = value.strip()
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme in ("http", "https") and parsed.hostname and parsed.port != 0:
+            return url
+    except ValueError:
+        pass
+    raise HTTPException(status_code=400, detail="base_url 必须是包含有效主机和端口的 HTTP(S) 地址。")
+
+
 def _format_storage_error(exc: OSError) -> str:
     if isinstance(exc, PermissionError):
         return (
@@ -767,7 +777,12 @@ def create_app(
 
     @app.middleware("http")
     async def _security_middleware(request: Request, call_next):
-        error = _check_host_and_origin(request.headers, method=request.method, is_websocket=False)
+        error = _check_host_and_origin(
+            request.headers,
+            method=request.method,
+            is_websocket=False,
+            scheme=request.url.scheme,
+        )
         if error:
             return JSONResponse(status_code=403, content={"detail": error})
         response = await call_next(request)
@@ -811,15 +826,16 @@ def create_app(
     @app.post("/api/models")
     async def api_create_model(request: Request, body: ModelCreateRequest):
         _require_auth(state, request)
+        _ensure_idle(state)
         name = body.name.strip()
-        if not name or any(ch in name for ch in _MODEL_NAME_BAD_CHARS):
+        if not name or name in (".", "..") or any(ch in name for ch in _MODEL_NAME_BAD_CHARS):
             raise HTTPException(status_code=400, detail="模型名称无效。")
         if name in state.config.models:
             raise HTTPException(status_code=409, detail=f"模型 '{name}' 已存在。")
         provider = body.provider.strip().lower()
         if provider not in SUPPORTED_PROVIDERS:
             raise HTTPException(status_code=400, detail=f"不支持的 provider：{body.provider}")
-        base_url = body.base_url.strip()
+        base_url = _validate_model_url(body.base_url)
         model_name = body.model_name.strip()
         if not base_url or not model_name:
             raise HTTPException(status_code=400, detail="base_url 与 model_name 不能为空。")
@@ -863,6 +879,7 @@ def create_app(
         )
         candidate.models[name] = profile
         state.commit_config(candidate, created_ref=created_ref)
+        state.broadcast_state()
         return {
             "ok": True,
             "model": state._serialize_model(profile),
@@ -872,6 +889,7 @@ def create_app(
     @app.put("/api/models/{name}")
     async def api_update_model(request: Request, name: str, body: ModelUpdateRequest):
         _require_auth(state, request)
+        _ensure_idle(state)
         candidate = copy.deepcopy(state.config)
         profile = candidate.models.get(name)
         if profile is None:
@@ -885,10 +903,7 @@ def create_app(
                     raise HTTPException(status_code=400, detail=f"不支持的 provider：{body.provider}")
                 profile.provider = provider
             if "base_url" in fields_set and body.base_url is not None:
-                val = body.base_url.strip()
-                if not val:
-                    raise HTTPException(status_code=400, detail="base_url 不能为空。")
-                profile.base_url = val
+                profile.base_url = _validate_model_url(body.base_url)
             if "model_name" in fields_set and body.model_name is not None:
                 val = body.model_name.strip()
                 if not val:
@@ -941,9 +956,10 @@ def create_app(
                 profile.api_key_ref = raw_ref
 
         state.commit_config(candidate, created_ref=created_ref)
-        if (body.clear_api_key or created_ref) and old_ref and not state.is_secret_ref_shared(old_ref):
-            with suppress(OSError):
+        if old_ref and old_ref != profile.api_key_ref and not state.is_secret_ref_shared(old_ref):
+            with suppress(OSError, RuntimeError):
                 credential_store.delete_secret(old_ref)
+        state.broadcast_state()
         return {
             "ok": True,
             "model": state._serialize_model(profile),
@@ -953,6 +969,7 @@ def create_app(
     @app.delete("/api/models/{name}")
     async def api_delete_model(request: Request, name: str):
         _require_auth(state, request)
+        _ensure_idle(state)
         candidate = copy.deepcopy(state.config)
         profile = candidate.models.pop(name, None)
         if profile is None:
@@ -962,8 +979,9 @@ def create_app(
                 role.use_model = None
         state.commit_config(candidate)
         if profile.api_key_ref and not state.is_secret_ref_shared(profile.api_key_ref):
-            with suppress(OSError):
+            with suppress(OSError, RuntimeError):
                 credential_store.delete_secret(profile.api_key_ref)
+        state.broadcast_state()
         return {"ok": True, "config": state.serialize_config()}
 
     @app.post("/api/models/{name}/test")
@@ -1019,6 +1037,7 @@ def create_app(
     @app.put("/api/roles")
     async def api_update_roles(request: Request, body: RolesUpdateRequest):
         _require_auth(state, request)
+        _ensure_idle(state)
         candidate = copy.deepcopy(state.config)
         try:
             for role_name, model_name in body.roles.items():
@@ -1026,9 +1045,7 @@ def create_app(
                 if role_key not in VALID_ROLES:
                     raise HTTPException(status_code=400, detail=f"无效的角色名：{role_name}")
                 cleaned_model = (model_name or "").strip() if model_name is not None else ""
-                if cleaned_model and cleaned_model not in candidate.models:
-                    raise HTTPException(status_code=400, detail=f"未找到模型 '{cleaned_model}'。")
-                candidate.role_configs[role_key].use_model = cleaned_model or None
+                candidate.bind_role_model(role_key, cleaned_model or None)
             if body.role_reasoning_efforts is not None:
                 for role_name, raw_effort in body.role_reasoning_efforts.items():
                     role_key = role_name.strip().lower()
@@ -1040,11 +1057,13 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         state.commit_config(candidate)
+        state.broadcast_state()
         return {"ok": True, "config": state.serialize_config()}
 
     @app.put("/api/settings")
     async def api_update_settings(request: Request, body: SettingsUpdateRequest):
         _require_auth(state, request)
+        _ensure_idle(state)
         candidate = copy.deepcopy(state.config)
         fields_set = body.model_fields_set
         if "default_work_mode" in fields_set and body.default_work_mode is not None:
@@ -1115,10 +1134,17 @@ def create_app(
         if status == "unsupported":
             return {"ok": False, "cancelled": False, "supported": False, "path": "", "error": value}
         if body.apply:
-            try:
-                await state.switch_workspace(value)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
+            if state.is_running() or state.turn_lock.locked():
+                raise HTTPException(
+                    status_code=409,
+                    detail="当前有任务正在执行，无法切换工作目录，请等待完成或先取消。",
+                )
+            async with state.turn_lock:
+                _ensure_idle(state)
+                try:
+                    await state.switch_workspace(value)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
             state.broadcast_state()
             return {
                 "ok": True,
@@ -1209,6 +1235,7 @@ def create_app(
         _ensure_idle(state)
         checkpoints = state.session.coordinator.tool_registry.checkpoints
         ok, logs = checkpoints.undo(steps=body.steps, force=body.force)
+        state.broadcast_state()
         return {
             "ok": ok,
             "logs": logs,
@@ -1219,10 +1246,19 @@ def create_app(
     async def api_compact(request: Request, body: CompactRequest):
         _require_auth(state, request)
         _ensure_idle(state)
-        ok, message = await state.session.compact_conversation(body.focus)
-        if ok:
-            state.session.save_to_store()
-            state.broadcast_state()
+        if state.turn_lock.locked():
+            raise HTTPException(status_code=409, detail="当前已有任务正在执行，请等待完成或先取消。")
+        async with state.turn_lock:
+            _ensure_idle(state)
+            state.active_task = asyncio.current_task()
+            try:
+                ok, message = await state.session.compact_conversation(body.focus)
+                if ok:
+                    state.session.save_to_store()
+            finally:
+                if state.active_task is asyncio.current_task():
+                    state.active_task = None
+                state.broadcast_state()
         return {"ok": ok, "message": message, "state": state.get_session_snapshot()}
 
     @app.get("/api/files")
@@ -1239,14 +1275,19 @@ def create_app(
     async def api_stats(request: Request):
         _require_auth(state, request)
         return {
-            "turn": stats.get_stats().to_dict(),
-            "session": stats.get_session_stats().to_dict(),
+            "turn": state.session.usage.turn_dict(),
+            "session": state.session.usage.session_dict(),
             "memory": state.session.memory.get_stats(),
         }
 
     @app.websocket("/ws/session")
     async def ws_session(websocket: WebSocket):
-        sec_error = _check_host_and_origin(websocket.headers, method="GET", is_websocket=True)
+        sec_error = _check_host_and_origin(
+            websocket.headers,
+            method="GET",
+            is_websocket=True,
+            scheme=websocket.url.scheme,
+        )
         if sec_error:
             await websocket.close(code=4403, reason=sec_error)
             return
@@ -1260,8 +1301,8 @@ def create_app(
         def _emit_live_metrics(include_workspace: bool = False) -> None:
             payload: dict[str, Any] = {
                 "type": "stats_update",
-                "stats": stats.get_session_stats().to_dict(),
-                "turn_stats": stats.get_stats().to_dict(),
+                "stats": state.session.usage.session_dict(),
+                "turn_stats": state.session.usage.turn_dict(),
                 "checkpoint_count": state.session.coordinator.tool_registry.checkpoints.checkpoint_count,
                 "work_history": _serialize_work_history(state.session.work_history),
             }
@@ -1318,7 +1359,23 @@ def create_app(
                             continue
                     merged.append(item)
                 for outgoing in merged:
-                    await websocket.send_json(outgoing)
+                    try:
+                        await websocket.send_json(outgoing)
+                    except (TypeError, ValueError):
+                        try:
+                            await websocket.send_text(
+                                json.dumps(outgoing, ensure_ascii=False, default=str)
+                            )
+                        except (WebSocketDisconnect, RuntimeError, OSError):
+                            state._ws_adapters.discard(adapter)
+                            adapter.close()
+                            return
+                        except (TypeError, ValueError):
+                            continue
+                    except (WebSocketDisconnect, RuntimeError, OSError):
+                        state._ws_adapters.discard(adapter)
+                        adapter.close()
+                        return
 
         sender_task = asyncio.create_task(_sender())
         adapter.emit({"type": "connected", "state": state.get_session_snapshot()})
@@ -1331,56 +1388,66 @@ def create_app(
                 "response": state.session.last_response,
                 "error": state.session.last_error,
                 "save_error": state.session.last_save_error,
-                "stats": stats.get_session_stats().to_dict(),
-                "turn_stats": stats.get_stats().to_dict(),
+                "stats": state.session.usage.session_dict(),
+                "turn_stats": state.session.usage.turn_dict(),
                 "memory": state.session.memory.get_stats(),
                 "checkpoint_count": state.session.coordinator.tool_registry.checkpoints.checkpoint_count,
                 "work_history": _serialize_work_history(state.session.work_history),
             })
 
         async def _run_turn(content: str) -> None:
-            async with state.turn_lock:
-                state.active_adapter = adapter
-                adapter.emit({
-                    "type": "turn_start",
-                    "session_id": state.session.session_id,
-                    "working_dir": str(state.working_dir),
-                    "git_branch": _read_git_branch(state.working_dir),
-                    "mode": state.session.mode,
-                    "preview": content[:60],
-                })
-                state.broadcast_state(exclude=adapter)
-                try:
-                    with use_ui(adapter, suppress_console=True), stats.listen_stats_updates(_emit_live_metrics):
+            try:
+                async with state.turn_lock:
+                    state.active_adapter = adapter
+                    adapter.emit({
+                        "type": "turn_start",
+                        "session_id": state.session.session_id,
+                        "working_dir": str(state.working_dir),
+                        "git_branch": _read_git_branch(state.working_dir),
+                        "mode": state.session.mode,
+                        "preview": content[:60],
+                    })
+                    state.broadcast_state(exclude=adapter)
+                    with (
+                        state.session.usage.activate(),
+                        use_ui(adapter, suppress_console=True),
+                        stats.listen_stats_updates(_emit_live_metrics),
+                    ):
                         await state.session.process_message(content)
                         state.session.save_to_store()
-                except asyncio.CancelledError:
-                    adapter.emit({"type": "cancelled", "message": "已取消当前生成。"})
-                    raise
-                except Exception as exc:
-                    state.session.last_error = str(exc)
-                    adapter.emit({"type": "error", "message": str(exc)})
-                finally:
-                    state.active_adapter = None
-                    if state.active_task is asyncio.current_task():
-                        state.active_task = None
-                    _emit_turn_complete()
-                    state.broadcast_state(exclude=adapter)
+                        if state.session.last_error:
+                            adapter.emit({"type": "error", "message": state.session.last_error})
+            except asyncio.CancelledError:
+                adapter.emit({"type": "cancelled", "message": "已取消当前生成。"})
+                raise
+            except Exception as exc:
+                state.session.last_error = str(exc)
+                adapter.emit({"type": "error", "message": str(exc)})
+            finally:
+                state.active_adapter = None
+                if state.active_task is asyncio.current_task():
+                    state.active_task = None
+                _emit_turn_complete()
+                state.broadcast_state(exclude=adapter)
 
         async def _run_plan(requirement: str) -> None:
-            async with state.turn_lock:
-                state.active_adapter = adapter
-                adapter.emit({
-                    "type": "turn_start",
-                    "session_id": state.session.session_id,
-                    "working_dir": str(state.working_dir),
-                    "git_branch": _read_git_branch(state.working_dir),
-                    "mode": state.session.mode,
-                    "preview": f"[规划] {requirement}"[:60],
-                })
-                state.broadcast_state(exclude=adapter)
-                try:
-                    with use_ui(adapter, suppress_console=True), stats.listen_stats_updates(_emit_live_metrics):
+            try:
+                async with state.turn_lock:
+                    state.active_adapter = adapter
+                    adapter.emit({
+                        "type": "turn_start",
+                        "session_id": state.session.session_id,
+                        "working_dir": str(state.working_dir),
+                        "git_branch": _read_git_branch(state.working_dir),
+                        "mode": state.session.mode,
+                        "preview": f"[规划] {requirement}"[:60],
+                    })
+                    state.broadcast_state(exclude=adapter)
+                    with (
+                        state.session.usage.activate(),
+                        use_ui(adapter, suppress_console=True),
+                        stats.listen_stats_updates(_emit_live_metrics),
+                    ):
                         stats.reset_stats()
                         state.session.last_response = ""
                         state.session.last_save_error = None
@@ -1411,24 +1478,26 @@ def create_app(
                                 )
                                 await state.session.process_message(exec_prompt)
                                 state.session.save_to_store()
+                                if state.session.last_error:
+                                    adapter.emit({"type": "error", "message": state.session.last_error})
                                 break
                             if choice == "revise":
                                 prev_plan = plan_text
                                 continue
                             adapter.emit({"type": "plan_cancelled", "message": "已取消执行该方案。"})
                             break
-                except asyncio.CancelledError:
-                    adapter.emit({"type": "cancelled", "message": "已取消当前规划。"})
-                    raise
-                except Exception as exc:
-                    state.session.last_error = str(exc)
-                    adapter.emit({"type": "error", "message": str(exc)})
-                finally:
-                    state.active_adapter = None
-                    if state.active_task is asyncio.current_task():
-                        state.active_task = None
-                    _emit_turn_complete()
-                    state.broadcast_state(exclude=adapter)
+            except asyncio.CancelledError:
+                adapter.emit({"type": "cancelled", "message": "已取消当前规划。"})
+                raise
+            except Exception as exc:
+                state.session.last_error = str(exc)
+                adapter.emit({"type": "error", "message": str(exc)})
+            finally:
+                state.active_adapter = None
+                if state.active_task is asyncio.current_task():
+                    state.active_task = None
+                _emit_turn_complete()
+                state.broadcast_state(exclude=adapter)
 
         try:
             while True:
@@ -1442,10 +1511,11 @@ def create_app(
                     if not content:
                         adapter.emit({"type": "error", "message": "消息内容不能为空。"})
                         continue
-                    if state.is_running():
+                    if state.is_running() or state.turn_lock.locked():
                         adapter.emit({"type": "error", "message": "当前已有任务正在执行，请等待完成或先取消。"})
                         continue
-                    conn_task = asyncio.create_task(_run_turn(content))
+                    runner = _run_plan(content) if state.session.plan_mode else _run_turn(content)
+                    conn_task = asyncio.create_task(runner)
                     state.active_task = conn_task
 
                 elif msg_type == "plan_request":
@@ -1453,7 +1523,7 @@ def create_app(
                     if not requirement:
                         adapter.emit({"type": "error", "message": "规划需求不能为空。"})
                         continue
-                    if state.is_running():
+                    if state.is_running() or state.turn_lock.locked():
                         adapter.emit({"type": "error", "message": "当前已有任务正在执行，请等待完成或先取消。"})
                         continue
                     conn_task = asyncio.create_task(_run_plan(requirement))
@@ -1522,7 +1592,7 @@ def create_app(
             if state.active_task is conn_task:
                 state.active_task = None
             sender_task.cancel()
-            with suppress(asyncio.CancelledError):
+            with suppress(asyncio.CancelledError, WebSocketDisconnect, RuntimeError, OSError):
                 await sender_task
 
     if STATIC_DIR.is_dir():

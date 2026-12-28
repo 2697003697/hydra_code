@@ -51,11 +51,36 @@ _WRITE_OR_MOVE_CMDS = frozenset({
     "out-file", "set-content", "sc", "add-content", "ac",
 })
 _SHELL_INTERPRETERS = frozenset({"powershell", "pwsh", "cmd", "bash", "sh", "zsh", "dash"})
+_INTERPRETER_EXACT_ONLY_EXES = frozenset({"node", "deno", "bun", "ruby", "perl", "php", "lua"})
 _PYTHON_EXES = frozenset({"python", "python3", "py"})
 _SAFE_PYTHON_MODULES = frozenset({
     "unittest", "pytest", "py_compile", "compileall", "mypy", "pyright",
     "flake8", "ruff", "pylint",
 })
+_SAFE_PREFIX_PYTHON_MODULES = _SAFE_PYTHON_MODULES | frozenset({"black", "isort", "json.tool"})
+_SENSITIVE_GIT_FILENAMES = frozenset({
+    ".env", ".hydra-code", ".netrc", ".npmrc", ".pypirc",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json",
+})
+_SENSITIVE_GIT_SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist")
+_SENSITIVE_GIT_EXTS = frozenset({".pem", ".key", ".p12", ".pfx"})
+
+
+def _git_arg_targets_sensitive_file(tok: str) -> bool:
+    candidates = [tok]
+    if ":" in tok:
+        candidates.append(tok.split(":", 1)[1])
+    for cand in candidates:
+        name = cand.replace("\\", "/").rsplit("/", 1)[-1].rstrip(". ").lower()
+        if not name:
+            continue
+        if name in _SENSITIVE_GIT_FILENAMES:
+            return True
+        if name.startswith(".env.") and not name.endswith(_SENSITIVE_GIT_SAFE_SUFFIXES):
+            return True
+        if any(name.endswith(ext) for ext in _SENSITIVE_GIT_EXTS):
+            return True
+    return False
 _SAFE_NPM_SCRIPTS = frozenset({
     "test", "tests", "lint", "check", "typecheck", "type-check",
     "build", "compile", "format:check", "verify",
@@ -88,7 +113,18 @@ _VAR_EXPANSION_RE = re.compile(
     r"\$(?:\{[a-zA-Z_][a-zA-Z0-9_:]*\}|[a-zA-Z_][a-zA-Z0-9_:]*)|%[a-zA-Z_][a-zA-Z0-9_]*%"
 )
 _WIN_ABS_PATH_RE = re.compile(r"^[a-zA-Z]:[\\/]")
-_PS_ENV_ASSIGN_RE = re.compile(r"^\$env:[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*[^\s;&|`><$()]+$", re.IGNORECASE)
+_PS_ENV_ASSIGN_RE = re.compile(r"^\$env:([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*[^\s;&|`><$()]+$", re.IGNORECASE)
+_POSIX_ENV_ASSIGN_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*=")
+_SAFE_PS_ENV_VARS = frozenset({
+    "pythondontwritebytecode", "pythonutf8", "pythonioencoding",
+    "no_color", "force_color", "ci", "tz", "lc_all", "lang", "term",
+})
+_WIN_DRIVE_REL_RE = re.compile(r"^[a-zA-Z]:(?![\\/])")
+_PS_OPT_SHORT_WITH_ARG = frozenset({"-ep", "-w", "-v", "-wd"})
+_PS_OPT_LONG_WITH_ARG = (
+    "-executionpolicy", "-windowstyle", "-inputformat", "-outputformat",
+    "-version", "-configurationname", "-workingdirectory",
+)
 _OUTSIDE_ENV_PREFIXES = (
     "~", "$home", "${home}", "$env:userprofile", "$env:home", "$env:systemroot",
     "$env:appdata", "$env:localappdata", "$env:programfiles",
@@ -131,8 +167,8 @@ def tokenize_segment(seg: str) -> list[str]:
         return text.split()
 
 
-def _extract_subcommands(text: str) -> list[str]:
-    """提取命令字符串中未处于单引号内的 $(...) 与反引号子命令。"""
+def _extract_subcommands(text: str, *, honor_single_quotes: bool = True) -> list[str]:
+    """提取命令字符串中未处于有效单引号内的 $(...) 与反引号子命令。"""
     subs: list[str] = []
     n = len(text)
     i = 0
@@ -140,7 +176,7 @@ def _extract_subcommands(text: str) -> list[str]:
     in_double = False
     while i < n:
         ch = text[i]
-        if ch == "'" and not in_double:
+        if honor_single_quotes and ch == "'" and not in_double:
             in_single = not in_single
             i += 1
             continue
@@ -157,7 +193,7 @@ def _extract_subcommands(text: str) -> list[str]:
             sub_double = False
             while j < n and depth > 0:
                 c = text[j]
-                if c == "'" and not sub_double:
+                if honor_single_quotes and c == "'" and not sub_double:
                     sub_single = not sub_single
                 elif c == '"' and not sub_single:
                     sub_double = not sub_double
@@ -173,11 +209,12 @@ def _extract_subcommands(text: str) -> list[str]:
                     subs.append(inner)
                 i = j
                 continue
-        if not in_single and not in_double and ch == "`":
+        # POSIX shell 中双引号内同样会展开反引号子命令
+        if not in_single and ch == "`":
             end = text.find("`", i + 1)
             if end > i + 1:
                 inner = text[i + 1 : end].strip()
-                if inner and " " in inner:
+                if inner:
                     subs.append(inner)
                 i = end + 1
                 continue
@@ -185,62 +222,59 @@ def _extract_subcommands(text: str) -> list[str]:
     return subs
 
 
-def _extract_brace_blocks(seg: str) -> list[str]:
-    """提取 PowerShell 脚本块（如 ForEach-Object { ... }）内部语句。"""
-    blocks: list[str] = []
-    n = len(seg)
-    i = 0
+def _find_matched_brace_spans(text: str, *, honor_single_quotes: bool = True) -> dict[int, int]:
+    """仅记录引号外配对闭合的 { ... } 范围，防止未闭合 { 屏蔽后续分段检查。"""
+    spans: dict[int, int] = {}
+    stack: list[int] = []
     in_single = False
     in_double = False
-    while i < n:
-        ch = seg[i]
-        if ch == "'" and not in_double:
+    for i, ch in enumerate(text):
+        if honor_single_quotes and ch == "'" and not in_double:
             in_single = not in_single
         elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif not in_single and not in_double and ch == "{":
-            depth = 1
-            start = i + 1
-            j = start
-            b_single = False
-            b_double = False
-            while j < n and depth > 0:
-                c = seg[j]
-                if c == "'" and not b_double:
-                    b_single = not b_single
-                elif c == '"' and not b_single:
-                    b_double = not b_double
-                elif not b_single and not b_double:
-                    if c == "{":
-                        depth += 1
-                    elif c == "}":
-                        depth -= 1
-                j += 1
-            if depth == 0:
-                inner = seg[start : j - 1].strip()
-                if inner:
-                    blocks.append(inner)
-                i = j
-                continue
+            if not (i > 0 and text[i - 1] == "\\" and sys.platform != "win32"):
+                in_double = not in_double
+        elif not in_single and not in_double:
+            if ch == "{":
+                stack.append(i)
+            elif ch == "}" and stack:
+                spans[stack.pop()] = i
+    return spans
+
+
+def _extract_brace_blocks(seg: str, *, honor_single_quotes: bool = True) -> list[str]:
+    """提取 PowerShell 脚本块（如 ForEach-Object { ... }）内部语句。"""
+    spans = _find_matched_brace_spans(seg, honor_single_quotes=honor_single_quotes)
+    blocks: list[str] = []
+    i = 0
+    n = len(seg)
+    while i < n:
+        if i in spans:
+            end = spans[i]
+            inner = seg[i + 1 : end].strip()
+            if inner:
+                blocks.append(inner)
+            i = end + 1
+            continue
         i += 1
     return blocks
 
 
-def split_command_segments(cmd: str) -> list[str]:
+def split_command_segments(cmd: str, *, honor_single_quotes: bool = True) -> list[str]:
     """引号感知地按复合运算符（;、&&、||、|、&、换行）切分命令行片段。"""
     text = (cmd or "").strip()
     if not text:
         return []
+    matched_braces = _find_matched_brace_spans(text, honor_single_quotes=honor_single_quotes)
     segments: list[str] = []
     cur: list[str] = []
     in_single = False
     in_double = False
-    brace_depth = 0
     n = len(text)
     i = 0
     while i < n:
         ch = text[i]
-        if ch == "'" and not in_double:
+        if honor_single_quotes and ch == "'" and not in_double:
             in_single = not in_single
             cur.append(ch)
             i += 1
@@ -252,39 +286,33 @@ def split_command_segments(cmd: str) -> list[str]:
             i += 1
             continue
         if not in_single and not in_double:
-            if ch == "{":
-                brace_depth += 1
+            if i in matched_braces:
+                end = matched_braces[i]
+                cur.append(text[i : end + 1])
+                i = end + 1
+                continue
+            # 保留 2>&1 / 1>&2 / >& file，不误切成后台符 &
+            if ch == "&" and i > 0 and text[i - 1] == ">":
                 cur.append(ch)
                 i += 1
                 continue
-            if ch == "}" and brace_depth > 0:
-                brace_depth -= 1
-                cur.append(ch)
+            if ch in (";", "\n", "\r"):
+                part = "".join(cur).strip()
+                if part:
+                    segments.append(part)
+                cur = []
                 i += 1
                 continue
-            if brace_depth == 0:
-                # 保留 2>&1 / 1>&2 类描述符重定向，不误切成后台符 &
-                if ch == "&" and i > 0 and text[i - 1] == ">":
-                    cur.append(ch)
+            if ch in ("&", "|"):
+                part = "".join(cur).strip()
+                if part:
+                    segments.append(part)
+                cur = []
+                if i + 1 < n and text[i + 1] == ch:
+                    i += 2
+                else:
                     i += 1
-                    continue
-                if ch in (";", "\n", "\r"):
-                    part = "".join(cur).strip()
-                    if part:
-                        segments.append(part)
-                    cur = []
-                    i += 1
-                    continue
-                if ch in ("&", "|"):
-                    part = "".join(cur).strip()
-                    if part:
-                        segments.append(part)
-                    cur = []
-                    if i + 1 < n and text[i + 1] == ch:
-                        i += 2
-                    else:
-                        i += 1
-                    continue
+                continue
         cur.append(ch)
         i += 1
     tail = "".join(cur).strip()
@@ -294,22 +322,51 @@ def split_command_segments(cmd: str) -> list[str]:
 
 
 def _strip_command_wrappers(tokens: list[str]) -> tuple[list[str], bool]:
-    """剥离外层包装命令（sudo/env/timeout 等）以便准确识别真实危险命令。"""
+    """剥离外层包装命令（env/sudo/timeout 等）及 POSIX 行内环境变量赋值。"""
     idx = 0
     wrapped = False
     n = len(tokens)
     while idx < n:
+        if _POSIX_ENV_ASSIGN_RE.match(_unquote_token(tokens[idx])):
+            wrapped = True
+            idx += 1
+            continue
         exe = _normalize_exe_name(tokens[idx])
+        if exe == "runas":
+            break
+        if exe == "su" and any(
+            _unquote_token(t) in ("-c", "--command") or _unquote_token(t).startswith("--command=")
+            for t in tokens[idx + 1 :]
+        ):
+            wrapped = True
+            break
         if exe not in _WRAPPER_EXES:
             break
         wrapped = True
         idx += 1
         if exe == "env":
-            while idx < n and (tokens[idx].startswith("-") or ("=" in tokens[idx] and not tokens[idx].startswith("="))):
-                if tokens[idx] in ("-u", "--unset", "-C", "--chdir") and idx + 1 < n:
-                    idx += 2
-                else:
+            while idx < n:
+                tok = _unquote_token(tokens[idx])
+                if tok == "--":
                     idx += 1
+                    break
+                if tok in ("-S", "--split-string") and idx + 1 < n:
+                    split_toks = tokenize_segment(_unquote_token(tokens[idx + 1]))
+                    tokens = tokens[:idx] + split_toks + tokens[idx + 2 :]
+                    n = len(tokens)
+                    continue
+                if tok.startswith("--split-string="):
+                    split_toks = tokenize_segment(_unquote_token(tok.split("=", 1)[1]))
+                    tokens = tokens[:idx] + split_toks + tokens[idx + 1 :]
+                    n = len(tokens)
+                    continue
+                if tok.startswith("-") or _POSIX_ENV_ASSIGN_RE.match(tok):
+                    if tok in ("-u", "--unset", "-C", "--chdir") and idx + 1 < n:
+                        idx += 2
+                    else:
+                        idx += 1
+                else:
+                    break
         elif exe in ("sudo", "doas"):
             while idx < n and tokens[idx].startswith("-"):
                 opt = tokens[idx]
@@ -330,7 +387,7 @@ def _strip_command_wrappers(tokens: list[str]) -> tuple[list[str], bool]:
                 idx += 2
             elif idx < n and tokens[idx].startswith("-"):
                 idx += 1
-        elif exe == "command":
+        elif exe in ("command", "time"):
             while idx < n and tokens[idx].startswith("-"):
                 idx += 1
     return tokens[idx:], wrapped
@@ -366,8 +423,15 @@ def _extract_git_subcommand(tokens: list[str]) -> tuple[Optional[str], list[str]
     return None, [], saw_global
 
 
-def _is_ps_encoded_flag(tok: str) -> bool:
+def _normalize_ps_flag(tok: str) -> str:
     low = _unquote_token(tok).lower()
+    if low.startswith("/"):
+        return "-" + low[1:]
+    return low
+
+
+def _is_ps_encoded_flag(tok: str) -> bool:
+    low = _normalize_ps_flag(tok)
     if not low.startswith("-"):
         return False
     if low in ("-e", "-ec"):
@@ -376,82 +440,130 @@ def _is_ps_encoded_flag(tok: str) -> bool:
 
 
 def _is_ps_command_flag(tok: str) -> bool:
-    low = _unquote_token(tok).lower()
+    low = _normalize_ps_flag(tok)
     if not low.startswith("-"):
         return False
     return len(low) >= 2 and "-command".startswith(low)
 
 
-def _extract_nested_shell_payload(tokens: list[str]) -> tuple[Optional[str], bool]:
-    """提取 cmd /c、powershell -Command、bash -c、xargs 内层脚本；第二个返回值表示检测到不透明编码命令。"""
+def _is_ps_opt_with_arg(low: str) -> bool:
+    if low in _PS_OPT_SHORT_WITH_ARG:
+        return True
+    return len(low) >= 3 and any(opt.startswith(low) for opt in _PS_OPT_LONG_WITH_ARG)
+
+
+def _join_quoted_tail(tokens: list[str]) -> str:
     if not tokens:
-        return None, False
+        return ""
+    if len(tokens) == 1:
+        return _unquote_token(tokens[0])
+    first = tokens[0].strip()
+    if first.startswith("'") and not first.endswith("'"):
+        parts: list[str] = []
+        for tok in tokens:
+            parts.append(tok)
+            if tok.strip().endswith("'"):
+                break
+        return _unquote_token(" ".join(parts))
+    return " ".join(tokens)
+
+
+def _extract_nested_shell_payload(tokens: list[str]) -> tuple[Optional[str], bool, bool]:
+    """提取 cmd /c|/r、powershell -Command、bash -c、su -c、runas、xargs 内层脚本。
+
+    返回 `(内层载荷, 是否检测到不透明编码命令, 内层是否按单引号解析)`。
+    """
+    if not tokens:
+        return None, False, True
     exe = _normalize_exe_name(tokens[0])
     rest = tokens[1:]
 
     if exe == "cmd":
         for i, tok in enumerate(rest):
-            if _unquote_token(tok).lower() in ("/c", "/k"):
+            low = _unquote_token(tok).lower()
+            if low in ("/c", "/k", "/r"):
                 tail = rest[i + 1 :]
                 if not tail:
-                    return None, False
+                    return None, False, False
                 if len(tail) == 1:
-                    return _unquote_token(tail[0]), False
-                return " ".join(tail), False
-        return None, False
+                    return _unquote_token(tail[0]), False, False
+                return " ".join(tail), False, False
+            if len(low) > 2 and low[:2] in ("/c", "/k", "/r"):
+                raw_tok = _unquote_token(tok)
+                head = raw_tok[2:]
+                tail = rest[i + 1 :]
+                payload = " ".join([head, *tail]).strip() if tail else head.strip()
+                return (payload or None), False, False
+        return None, False, False
+
+    if exe == "runas":
+        idx = 0
+        while idx < len(rest) and _unquote_token(rest[idx]).startswith("/"):
+            idx += 1
+        tail = rest[idx:]
+        if not tail:
+            return None, False, False
+        return " ".join(_unquote_token(t) for t in tail), False, False
 
     if exe in ("powershell", "pwsh"):
         idx = 0
-        opts_with_arg = {
-            "-executionpolicy", "-ep", "-windowstyle", "-w",
-            "-inputformat", "-outputformat", "-version", "-v",
-            "-configurationname", "-workingdirectory", "-wd",
-        }
         while idx < len(rest):
             tok = rest[idx]
-            low = _unquote_token(tok).lower()
+            low = _normalize_ps_flag(tok)
             if _is_ps_encoded_flag(low):
-                return None, True
+                return None, True, True
             if _is_ps_command_flag(low):
                 tail = rest[idx + 1 :]
                 if not tail:
-                    return None, False
-                if len(tail) == 1:
-                    return _unquote_token(tail[0]), False
-                return " ".join(tail), False
+                    return None, False, True
+                return _join_quoted_tail(tail), False, True
             if low in ("-file", "-f"):
-                return None, False
-            if low in opts_with_arg:
+                return None, False, True
+            if _is_ps_opt_with_arg(low):
                 idx += 2
                 continue
             if low.startswith("-"):
                 idx += 1
                 continue
-            # 未显式写 -Command 时的位置脚本文本
             tail = rest[idx:]
-            if len(tail) == 1:
-                return _unquote_token(tail[0]), False
-            return " ".join(_unquote_token(t) for t in tail), False
-        return None, False
+            return _join_quoted_tail(tail), False, True
+        return None, False, True
 
-    if exe in ("bash", "sh", "zsh", "dash"):
+    if exe in ("bash", "sh", "zsh", "dash", "su"):
         for i, tok in enumerate(rest):
-            low = _unquote_token(tok)
-            if low == "-c" or (low.startswith("-") and not low.startswith("--") and "c" in low[1:]):
-                if i + 1 < len(rest):
-                    return _unquote_token(rest[i + 1]), False
-        return None, False
+            raw_tok = _unquote_token(tok)
+            if raw_tok.startswith("--command="):
+                return _unquote_token(raw_tok.split("=", 1)[1]), False, True
+            if raw_tok in ("-c", "--command") or (
+                raw_tok.startswith("-") and not raw_tok.startswith("--") and "c" in raw_tok[1:]
+            ):
+                j = i + 1
+                while j < len(rest):
+                    nxt = _unquote_token(rest[j])
+                    if nxt == "--":
+                        j += 1
+                        continue
+                    if nxt.startswith("-") and not nxt.startswith("--") and j + 1 < len(rest):
+                        j += 1
+                        continue
+                    break
+                if j < len(rest):
+                    return _join_quoted_tail(rest[j:]), False, True
+        return None, False, True
 
     if exe == "xargs":
-        opts_with_arg = {"-i", "-n", "-p", "-l", "-d", "-a", "-s", "-e", "--max-args", "--replace", "--delimiter", "--arg-file"}
+        # xargs 短选项区分大小写：-p/-i/-e 不消费后续命令参数
+        opts_with_arg = {
+            "-I", "-n", "-P", "-L", "-d", "-a", "-s", "-E",
+            "--max-args", "--max-procs", "--replace", "--delimiter", "--arg-file",
+        }
         idx = 0
         while idx < len(rest):
             tok = _unquote_token(rest[idx])
             if tok == "--":
                 idx += 1
                 break
-            low = tok.lower()
-            if low in opts_with_arg:
+            if tok in opts_with_arg:
                 idx += 2
                 continue
             if tok.startswith("-"):
@@ -459,9 +571,9 @@ def _extract_nested_shell_payload(tokens: list[str]) -> tuple[Optional[str], boo
                 continue
             break
         if idx < len(rest):
-            return " ".join(rest[idx:]), False
+            return " ".join(rest[idx:]), False, True
 
-    return None, False
+    return None, False, True
 
 
 def _extract_redirection_targets(seg: str) -> list[str]:
@@ -482,8 +594,14 @@ def _extract_redirection_targets(seg: str) -> list[str]:
             if j < n and seg[j] == ">":
                 j += 1
             if j < n and seg[j] == "&":
-                i = j + 1
-                continue
+                if j + 1 < n and (seg[j + 1].isdigit() or seg[j + 1] == "-"):
+                    i = j + 1
+                    continue
+                j += 1
+                while j < n and seg[j].isspace():
+                    j += 1
+                if j >= n:
+                    break
             while j < n and seg[j].isspace():
                 j += 1
             if j >= n:
@@ -523,6 +641,9 @@ def _is_path_outside_workspace(raw_token: str, working_dir: str) -> bool:
         if low == prefix or low.startswith(prefix + "/") or low.startswith(prefix + "\\"):
             return True
 
+    if _WIN_DRIVE_REL_RE.match(tok):
+        return True
+
     norm = tok.replace("\\", "/")
     # 排除 git 提交范围（如 HEAD~1..HEAD），仅把真实路径父级跳转视为越界
     has_parent_ref = (
@@ -541,14 +662,19 @@ def _is_path_outside_workspace(raw_token: str, working_dir: str) -> bool:
 
     try:
         base = Path(working_dir).resolve()
-        # 含通配符时剥离通配符末段再检查其父目录边界
+        # 含通配符时剥离通配符末段再检查其父目录边界，避免 /* 或 C:\* 退化为相对路径
         check_part = tok
         if "*" in check_part or "?" in check_part:
             wild_idx = min(
                 (idx for idx in (check_part.find("*"), check_part.find("?")) if idx != -1)
             )
             prefix_part = check_part[:wild_idx].rstrip("/\\")
-            check_part = prefix_part if prefix_part else "."
+            if norm.startswith("/") and not prefix_part:
+                check_part = "/"
+            elif _WIN_ABS_PATH_RE.match(tok) and len(prefix_part) == 2 and prefix_part[1] == ":":
+                check_part = prefix_part + "\\"
+            else:
+                check_part = prefix_part if prefix_part else "."
         candidate = Path(check_part)
         if not candidate.is_absolute():
             candidate = base / candidate
@@ -610,6 +736,54 @@ def _build_delete_amplification_note(args: list[str], working_dir: str) -> str:
     return "（" + "；".join(notes) + "）"
 
 
+def _has_short_flag(args: list[str], chars: str) -> bool:
+    for tok in args:
+        if tok == "--":
+            break
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            if any(ch in chars for ch in tok[1:]):
+                return True
+    return False
+
+
+def _has_forbidden_flag(args: list[str], exact: frozenset[str], prefixes: tuple[str, ...] = ()) -> bool:
+    for tok in args:
+        if tok == "--":
+            break
+        if tok in exact:
+            return True
+        if prefixes and any(tok.startswith(p) for p in prefixes):
+            return True
+    return False
+
+
+def _is_git_clean_destructive(rest_clean: list[str]) -> bool:
+    has_force = False
+    dry_run = False
+    saw_no_dry_run = False
+    for tok in rest_clean:
+        if tok == "--":
+            break
+        low = tok.lower()
+        if len(low) >= 6 and "--no-dry-run".startswith(low):
+            dry_run = False
+            saw_no_dry_run = True
+            continue
+        if len(low) >= 3 and "--dry-run".startswith(low):
+            dry_run = True
+            continue
+        if (len(low) >= 3 and "--force".startswith(low)) or low.startswith("--force="):
+            has_force = True
+            continue
+        if low.startswith("-") and not low.startswith("--"):
+            for ch in low[1:]:
+                if ch == "f":
+                    has_force = True
+                elif ch == "n":
+                    dry_run = True
+    return (has_force or saw_no_dry_run) and not dry_run
+
+
 def _detect_segment_high_risk(
     seg: str,
     tokens: list[str],
@@ -655,25 +829,37 @@ def _detect_segment_high_risk(
         rest_clean = [_unquote_token(t) for t in git_rest]
         if sub == "reset" and "--hard" in rest_clean:
             return "丢弃未提交修改（git reset --hard）"
-        if sub == "clean":
-            has_force = any(
-                t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:])
-                for t in rest_clean
-            )
-            has_dry_run = any(
-                t == "--dry-run" or (t.startswith("-") and not t.startswith("--") and "n" in t[1:])
-                for t in rest_clean
-            )
-            if has_force and not has_dry_run:
-                return "强制清理未跟踪文件（git clean -f/--force）"
+        if sub == "clean" and _is_git_clean_destructive(rest_clean):
+            return "强制清理未跟踪文件（git clean -f/--force）"
         if sub == "push":
-            for t in rest_clean:
-                if t in ("-f", "--force", "--force-with-lease") or t.startswith("--force-with-lease="):
-                    return "强制推送远程分支（git push --force）"
-        if sub == "branch" and "-D" in rest_clean:
-            return "强制删除 Git 分支（git branch -D）"
-        if sub == "checkout" and "--" in rest_clean:
-            return "覆盖工作区未提交改动（git checkout --）"
+            if (
+                any(
+                    t in ("--force", "--force-with-lease") or t.startswith("--force-with-lease=")
+                    for t in rest_clean
+                )
+                or _has_short_flag(rest_clean, "f")
+            ):
+                return "强制推送远程分支（git push --force）"
+        if sub == "branch":
+            has_del = any(t == "--delete" for t in rest_clean) or _has_short_flag(rest_clean, "d")
+            has_force = any(t == "--force" for t in rest_clean) or _has_short_flag(rest_clean, "f")
+            if _has_short_flag(rest_clean, "D") or (has_del and has_force):
+                return "强制删除 Git 分支（git branch -D）"
+        if sub == "checkout":
+            if (
+                "--" in rest_clean
+                or "." in rest_clean
+                or "--force" in rest_clean
+                or _has_short_flag(rest_clean, "f")
+            ):
+                return "覆盖工作区未提交改动（git checkout）"
+        if sub == "switch":
+            if (
+                "--force" in rest_clean
+                or "--discard-changes" in rest_clean
+                or _has_short_flag(rest_clean, "f")
+            ):
+                return "强制切换分支并可能丢弃改动（git switch -f）"
         if sub == "restore":
             staged_only = any(t in ("-S", "--staged") for t in rest_clean) and not any(
                 t in ("-W", "--worktree") for t in rest_clean
@@ -687,14 +873,26 @@ def _detect_segment_high_risk(
 
     if exe in _PYTHON_EXES:
         for i, tok in enumerate(rest_unquoted):
-            if tok == "-c" and i + 1 < len(rest_unquoted):
-                if _PYTHON_DELETE_CODE_RE.search(rest_unquoted[i + 1]):
+            if tok == "--":
+                break
+            if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and tok.endswith("c")):
+                if i + 1 < len(rest_unquoted) and _PYTHON_DELETE_CODE_RE.search(rest_unquoted[i + 1]):
+                    return "Python 单行脚本包含文件删除操作"
+            elif tok.startswith("-c") and len(tok) > 2:
+                if _PYTHON_DELETE_CODE_RE.search(tok[2:]):
                     return "Python 单行脚本包含文件删除操作"
 
     if exe == "node":
         for i, tok in enumerate(rest_unquoted):
-            if tok in ("-e", "--eval") and i + 1 < len(rest_unquoted):
-                if _NODE_DELETE_CODE_RE.search(rest_unquoted[i + 1]):
+            if tok == "--":
+                break
+            if tok in ("-e", "--eval") or (
+                tok.startswith("-") and not tok.startswith("--") and "e" in tok[1:]
+            ):
+                if i + 1 < len(rest_unquoted) and _NODE_DELETE_CODE_RE.search(rest_unquoted[i + 1]):
+                    return "Node 单行脚本包含文件删除操作"
+            elif tok.startswith(("--eval=", "-e=")):
+                if _NODE_DELETE_CODE_RE.search(tok.split("=", 1)[1]):
                     return "Node 单行脚本包含文件删除操作"
 
     if exe.startswith("mkfs") or exe == "diskpart":
@@ -745,13 +943,12 @@ def _collect_inspected_segments(
     has_encoded = False
     has_remote_pipe = False
 
-    def _walk(text: str, depth: int) -> None:
+    def _walk(text: str, depth: int, *, honor_single_quotes: bool) -> None:
         nonlocal has_encoded, has_remote_pipe
         if depth > max_depth or not text.strip():
             return
 
-        # 先检查同层管道是否构成“下载远程内容 | 解释器执行”
-        segs = split_command_segments(text)
+        segs = split_command_segments(text, honor_single_quotes=honor_single_quotes)
         pipe_exes: list[str] = []
         for seg in segs:
             toks = tokenize_segment(seg)
@@ -768,19 +965,19 @@ def _collect_inspected_segments(
             inner_toks, _ = _strip_command_wrappers(toks)
             collected.append((seg, inner_toks))
 
-            for sub in _extract_subcommands(seg):
-                _walk(sub, depth + 1)
+            for sub in _extract_subcommands(seg, honor_single_quotes=honor_single_quotes):
+                _walk(sub, depth + 1, honor_single_quotes=honor_single_quotes)
 
-            for block in _extract_brace_blocks(seg):
-                _walk(block, depth + 1)
+            for block in _extract_brace_blocks(seg, honor_single_quotes=honor_single_quotes):
+                _walk(block, depth + 1, honor_single_quotes=True)
 
-            nested_payload, is_encoded = _extract_nested_shell_payload(inner_toks)
+            nested_payload, is_encoded, payload_sq = _extract_nested_shell_payload(inner_toks)
             if is_encoded:
                 has_encoded = True
             if nested_payload:
-                _walk(nested_payload, depth + 1)
+                _walk(nested_payload, depth + 1, honor_single_quotes=payload_sq)
 
-    _walk(cmd, 0)
+    _walk(cmd, 0, honor_single_quotes=(sys.platform != "win32"))
     return collected, has_encoded, has_remote_pipe
 
 
@@ -828,6 +1025,9 @@ def is_readonly_command(cmd: str) -> bool:
     exe = _normalize_exe_name(tokens[0])
 
     if exe in _SIMPLE_READONLY_CMDS:
+        # hostname 带参数在 Linux 上用于修改主机名，不能归为只读
+        if exe == "hostname" and len(tokens) > 1:
+            return False
         return True
 
     if len(tokens) == 2:
@@ -845,6 +1045,10 @@ def is_readonly_command(cmd: str) -> bool:
                 low = tok.lower()
                 if low in _GIT_FORBIDDEN_FLAGS or low.startswith("--output="):
                     return False
+                if sub == "diff" and (low == "--no-index" or low.startswith("--no-index=")):
+                    return False
+                if sub == "show" and _git_arg_targets_sensitive_file(tok):
+                    return False
             return True
         if sub == "branch":
             return all(tok.lower() in _GIT_BRANCH_READONLY_FLAGS for tok in rest)
@@ -861,9 +1065,11 @@ def _is_safe_single_segment(seg: str, working_dir: str) -> bool:
     clean = seg.strip()
     if not clean:
         return False
-    if _PS_ENV_ASSIGN_RE.match(clean):
-        return True
-    if _extract_redirection_targets(clean) or _extract_subcommands(clean):
+    env_match = _PS_ENV_ASSIGN_RE.match(clean)
+    if env_match:
+        return env_match.group(1).lower() in _SAFE_PS_ENV_VARS
+    honor_sq = sys.platform != "win32"
+    if _extract_redirection_targets(clean) or _extract_subcommands(clean, honor_single_quotes=honor_sq):
         return False
     if is_readonly_command(clean):
         return True
@@ -876,13 +1082,19 @@ def _is_safe_single_segment(seg: str, working_dir: str) -> bool:
         return False
 
     exe = _normalize_exe_name(inner[0])
-    if exe in _SHELL_INTERPRETERS or exe in _DELETE_CMDS:
+    if exe in _SHELL_INTERPRETERS or exe in _DELETE_CMDS or exe == "runas":
         return False
 
     rest = [_unquote_token(t) for t in inner[1:]]
-    # 任何参数疑似指向工作区外时回落人工确认
     if any(_is_path_outside_workspace(t, working_dir) for t in rest):
         return False
+
+    if exe == "pylint":
+        return not _has_forbidden_flag(
+            rest,
+            frozenset({"--init-hook", "--load-plugins", "--rcfile"}),
+            ("--init-hook=", "--load-plugins=", "--rcfile="),
+        )
 
     if exe in _SAFE_STANDALONE_RUNNERS:
         return True
@@ -906,14 +1118,27 @@ def _is_safe_single_segment(seg: str, working_dir: str) -> bool:
             break
         if idx + 1 < len(rest) and rest[idx] == "-m":
             mod = rest[idx + 1].lower()
+            mod_args = rest[idx + 2 :]
+            if mod == "pylint":
+                return not _has_forbidden_flag(
+                    mod_args,
+                    frozenset({"--init-hook", "--load-plugins", "--rcfile"}),
+                    ("--init-hook=", "--load-plugins=", "--rcfile="),
+                )
             if mod in _SAFE_PYTHON_MODULES:
                 return True
-            if mod == "pip" and idx + 2 < len(rest):
-                return rest[idx + 2].lower() in ("list", "show", "check", "freeze", "--version")
+            if mod == "pip" and mod_args:
+                return mod_args[0].lower() in ("list", "show", "check", "freeze", "--version")
         return False
 
     if exe == "node":
-        return bool(rest) and rest[0] in ("--check", "-c", "--test", "--version", "-v")
+        if not rest or rest[0] not in ("--check", "-c", "--test", "--version", "-v"):
+            return False
+        return not _has_forbidden_flag(
+            rest,
+            frozenset({"-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--loader", "--experimental-loader"}),
+            ("--eval=", "-e=", "--print=", "-p=", "--require=", "--import=", "--loader=", "--experimental-loader="),
+        )
 
     if exe in ("npm", "pnpm", "yarn"):
         if not rest:
@@ -936,7 +1161,23 @@ def _is_safe_single_segment(seg: str, working_dir: str) -> bool:
         return False
 
     if exe == "go":
-        return bool(rest) and rest[0].lower() in ("test", "vet", "build", "version", "env", "list")
+        if not rest:
+            return False
+        sub = rest[0].lower()
+        if sub not in ("test", "vet", "build", "version", "env", "list"):
+            return False
+        if _has_forbidden_flag(
+            rest[1:],
+            frozenset({"-exec", "--exec", "-toolexec", "--toolexec"}),
+            ("-exec=", "--exec=", "-toolexec=", "--toolexec="),
+        ):
+            return False
+        if sub == "env" and (
+            _has_forbidden_flag(rest[1:], frozenset({"-w", "-u"}))
+            or any("=" in t and not t.startswith("-") for t in rest[1:])
+        ):
+            return False
+        return True
 
     if exe == "cargo":
         if not rest:
@@ -961,6 +1202,12 @@ def _is_safe_single_segment(seg: str, working_dir: str) -> bool:
         return bool(rest) and rest[0] in ("--build", "--version")
 
     if exe == "make":
+        if _has_forbidden_flag(
+            rest,
+            frozenset({"--eval", "-e", "-f", "--file", "--makefile", "-C", "--directory"}),
+            ("--eval=", "--file=", "--makefile=", "--directory="),
+        ) or _has_short_flag(rest, "efC"):
+            return False
         return bool(rest) and all(t.startswith("-") or t.lower() in ("test", "check", "build", "lint") for t in rest)
 
     if exe == "git":
@@ -968,10 +1215,24 @@ def _is_safe_single_segment(seg: str, working_dir: str) -> bool:
         if saw_global or not sub:
             return False
         git_clean = [_unquote_token(t) for t in git_rest]
-        if sub in ("add", "commit", "fetch", "switch"):
+        if sub in ("add", "commit"):
             return True
+        if sub == "fetch":
+            return not _has_forbidden_flag(
+                git_clean,
+                frozenset({"--upload-pack", "--exec"}),
+                ("--upload-pack=", "--exec="),
+            )
+        if sub == "switch":
+            return (
+                not _has_forbidden_flag(git_clean, frozenset({"-f", "--force", "--discard-changes", "-C"}))
+                and not _has_short_flag(git_clean, "fC")
+            )
         if sub == "branch":
-            return not any(t in ("-d", "-D", "--delete") for t in git_clean)
+            return (
+                not _has_forbidden_flag(git_clean, frozenset({"-d", "-D", "--delete", "-f", "--force", "-M", "--move"}))
+                and not _has_short_flag(git_clean, "dDfM")
+            )
         if sub == "stash":
             return not git_clean or git_clean[0].lower() in ("list", "show", "push")
         return False
@@ -980,7 +1241,7 @@ def _is_safe_single_segment(seg: str, working_dir: str) -> bool:
 
 
 def is_auto_safe_command(cmd: str, working_dir: str = "") -> bool:
-    """auto 模式下仅放行无高危、无重定向、每段均命中安全白名单的开发/验证命令。"""
+    """auto 模式下仅放行无高危、无重定向、无动态子表达式且每段均命中白名单的开发/验证命令。"""
     text = (cmd or "").strip()
     if not text:
         return False
@@ -989,9 +1250,16 @@ def is_auto_safe_command(cmd: str, working_dir: str = "") -> bool:
         return False
     if risk_level == "readonly":
         return True
-    if ">" in text or _extract_subcommands(text):
+    honor_sq = sys.platform != "win32"
+    if (
+        ">" in text
+        or "`" in text
+        or "{" in text
+        or "}" in text
+        or _extract_subcommands(text, honor_single_quotes=honor_sq)
+    ):
         return False
-    segments = split_command_segments(text)
+    segments = split_command_segments(text, honor_single_quotes=honor_sq)
     if not segments:
         return False
     return all(_is_safe_single_segment(seg, working_dir) for seg in segments)
@@ -1009,10 +1277,16 @@ def extract_command_prefix(cmd: str) -> str:
     if has_wrapper:
         return ""
     exe = _normalize_exe_name(tokens[0])
-    if not exe or exe in _SHELL_INTERPRETERS or exe in _DELETE_CMDS:
+    if not exe or exe in _SHELL_INTERPRETERS or exe in _DELETE_CMDS or exe == "runas":
         return ""
-    if exe in _PYTHON_EXES and len(tokens) >= 3 and _unquote_token(tokens[1]) == "-m":
-        return f"{exe} -m {_unquote_token(tokens[2])}"
+    if exe in _INTERPRETER_EXACT_ONLY_EXES:
+        return ""
+    if exe in _PYTHON_EXES:
+        if len(tokens) >= 3 and _unquote_token(tokens[1]) == "-m":
+            mod = _unquote_token(tokens[2])
+            if mod in _SAFE_PREFIX_PYTHON_MODULES:
+                return f"{exe} -m {mod}"
+        return ""
     if exe == "git":
         sub, _, saw_global = _extract_git_subcommand(tokens)
         if saw_global or not sub:
@@ -1122,26 +1396,50 @@ def preview_delete_file_impact(target: str, working_dir: str) -> tuple[list[str]
 
 
 def _preview_git_clean(tokens: list[str], working_dir: str) -> tuple[list[str], list[tuple[str, str]]]:
-    _, git_rest, _ = _extract_git_subcommand(tokens)
-    dry_args = ["git", "clean", "-n"]
+    """严格白名单构造 git clean --dry-run，禁止透传 --no-dry-run/--forc 等未知选项。"""
+    _, git_rest, saw_global = _extract_git_subcommand(tokens)
+    if saw_global:
+        return ["预演提示：命令含 git 全局选项，已跳过本地预演，请人工核对影响范围"], []
+    safe_opts: list[str] = []
+    pathspecs: list[str] = []
     after_dd = False
-    for raw in git_rest:
-        tok = _unquote_token(raw)
+    idx = 0
+    while idx < len(git_rest):
+        tok = _unquote_token(git_rest[idx])
         if after_dd:
-            dry_args.append(tok)
+            pathspecs.append(tok)
+            idx += 1
             continue
         if tok == "--":
             after_dd = True
-            dry_args.append(tok)
+            idx += 1
             continue
-        if tok in ("--force", "-f"):
+        if tok in ("-q", "--quiet"):
+            # 静默只影响显示。预演依赖 stdout 列出目标，不能沿用它。
+            idx += 1
+            continue
+        if tok in ("-e", "--exclude") and idx + 1 < len(git_rest):
+            safe_opts.extend([tok, _unquote_token(git_rest[idx + 1])])
+            idx += 2
+            continue
+        if tok.startswith("--exclude="):
+            safe_opts.append(tok)
+            idx += 1
             continue
         if tok.startswith("-") and not tok.startswith("--"):
-            cleaned_flags = "".join(ch for ch in tok[1:] if ch not in ("f", "n"))
-            if cleaned_flags:
-                dry_args.append("-" + cleaned_flags)
+            allowed_short = "".join(ch for ch in tok[1:] if ch in "dxX")
+            if allowed_short:
+                safe_opts.append("-" + allowed_short)
+            idx += 1
             continue
-        dry_args.append(tok)
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        pathspecs.append(tok)
+        idx += 1
+    dry_args = ["git", "-c", "clean.requireForce=true", "clean", *safe_opts, "--dry-run"]
+    if pathspecs:
+        dry_args.extend(["--", *pathspecs])
     try:
         proc = subprocess.run(
             dry_args,
@@ -1220,15 +1518,10 @@ def preview_command_impact(cmd: str, working_dir: str) -> tuple[list[str], list[
         if exe == "git":
             sub, git_rest, _ = _extract_git_subcommand(tokens)
             rest_clean = [_unquote_token(t) for t in git_rest]
-            if sub == "clean":
-                has_force = any(
-                    t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:])
-                    for t in rest_clean
-                )
-                if has_force:
-                    d, p = _preview_git_clean(tokens, working_dir)
-                    details.extend(d)
-                    preview.extend(p)
+            if sub == "clean" and _is_git_clean_destructive(rest_clean):
+                d, p = _preview_git_clean(tokens, working_dir)
+                details.extend(d)
+                preview.extend(p)
             elif (
                 (sub == "reset" and "--hard" in rest_clean)
                 or (sub == "checkout" and "--" in rest_clean)

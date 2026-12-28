@@ -334,7 +334,7 @@ class VerifyAfterEditTests(IsolatedAsyncioTestCase):
             work_dir = Path(tmp) / "work"
             home_dir.mkdir()
             work_dir.mkdir()
-            with patch.dict(os.environ, {"HYDRA_HOME": str(home_dir)}):
+            with patch.object(os, "environ", os.environ | {"HYDRA_HOME": str(home_dir)}):
                 cfg = Config(verify_after_edit=False)
                 save_config(cfg)
                 reloaded = parse_config({"verify_after_edit": False})

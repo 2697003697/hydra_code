@@ -58,7 +58,7 @@ class CredentialStoreTests(TestCase):
 
     def test_env_and_optional_keyring_backends(self):
         store = CredentialStore()
-        with patch.dict(os.environ, {"HYDRA_DEMO_ENV_KEY": "env-secret-123456"}, clear=False):
+        with patch.object(os, "environ", os.environ | {"HYDRA_DEMO_ENV_KEY": "env-secret-123456"}):
             self.assertEqual(store.get_secret("env:HYDRA_DEMO_ENV_KEY"), "env-secret-123456")
             self.assertIsNone(store.get_secret("env:MISSING_HYDRA_ENV_KEY"))
             self.assertIsNone(store.get_secret("sk-raw-plaintext-not-allowed"))
@@ -150,7 +150,7 @@ class CliKeyCommandTests(IsolatedAsyncioTestCase):
 
         with TemporaryDirectory() as root:
             target = Path(root) / "custom_hydra"
-            with patch.dict(os.environ, {"HYDRA_HOME": str(target)}, clear=False):
+            with patch.object(os, "environ", os.environ | {"HYDRA_HOME": str(target)}):
                 self.assertEqual(config_module.get_config_path(), target / config_module.CONFIG_FILE_NAME)
                 self.assertEqual(get_secrets_path(), target / credentials.SECRETS_FILE_NAME)
                 self.assertEqual(session_store.get_sessions_dir(), target / session_store.SESSIONS_DIR_NAME)

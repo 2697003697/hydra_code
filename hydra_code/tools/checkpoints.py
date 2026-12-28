@@ -61,6 +61,8 @@ class TurnCheckpoint:
     # 被覆盖的大文件，以及移动后又被删除或覆盖的目标，都需要保留原始字节。
     disk_backups: dict[Path, Path] = field(default_factory=dict)
     moved_backups: dict[Path, Path] = field(default_factory=dict)
+    # 回收目录后可能重建同名目录。仅回放回收前属于原树的变更。
+    moved_dir_children: dict[Path, set[Path]] = field(default_factory=dict)
     extra_trash_paths: list[Path] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -94,6 +96,31 @@ def _safe_target_path(raw_path: str, working_dir: str) -> Optional[Path]:
         return None
 
 
+def _safe_link_target_path(raw_path: str, working_dir: str) -> Optional[Path]:
+    """校验父目录位于工作区内，保留末级符号链接本身不解引用。"""
+    if not raw_path or not isinstance(raw_path, str):
+        return None
+    try:
+        raw = Path(raw_path)
+        if raw.name in ("", ".", ".."):
+            return _safe_target_path(raw_path, working_dir)
+        base = Path(working_dir).resolve()
+        if not raw.is_absolute():
+            raw = base / raw
+        parent = raw.parent.resolve()
+        if parent != base and base not in parent.parents:
+            return None
+        entry = parent / raw.name
+        if entry.is_symlink():
+            return entry
+        resolved = entry.resolve()
+        if base not in resolved.parents and resolved != base:
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
 def _extract_target_paths(tool_name: str, args: dict[str, Any], working_dir: str) -> list[Path]:
     """从工具参数中提取可能被修改的工作区路径列表。"""
     if tool_name not in MUTATING_TOOLS or not isinstance(args, dict):
@@ -112,19 +139,20 @@ def _extract_target_paths(tool_name: str, args: dict[str, Any], working_dir: str
     if tool_name == "move_file":
         src = args.get("source")
         dst = args.get("destination")
-        src_resolved = _safe_target_path(src, working_dir) if isinstance(src, str) and src else None
-        dst_resolved = _safe_target_path(dst, working_dir) if isinstance(dst, str) and dst else None
+        src_resolved = _safe_link_target_path(src, working_dir) if isinstance(src, str) and src else None
+        dst_resolved = _safe_link_target_path(dst, working_dir) if isinstance(dst, str) and dst else None
         _add_path(src_resolved)
         if (
             src_resolved is not None
             and dst_resolved is not None
-            and src_resolved.exists()
+            and (src_resolved.exists() or src_resolved.is_symlink())
             and dst_resolved.exists()
             and dst_resolved.is_dir()
+            and not dst_resolved.is_symlink()
             and dst_resolved != src_resolved
         ):
             # shutil.move(src, existing_dir) 会将源项移入 existing_dir/src.name，避免回滚误删已有目录
-            _add_path(_safe_target_path(str(dst_resolved / src_resolved.name), working_dir))
+            _add_path(_safe_link_target_path(str(dst_resolved / src_resolved.name), working_dir))
         else:
             _add_path(dst_resolved)
         return paths
@@ -166,7 +194,8 @@ def _extract_target_paths(tool_name: str, args: dict[str, Any], working_dir: str
         return paths
 
     for raw in raw_targets:
-        _add_path(_safe_target_path(raw, working_dir))
+        resolver = _safe_link_target_path if tool_name == "delete_file" else _safe_target_path
+        _add_path(resolver(raw, working_dir))
     return paths
 
 
@@ -228,6 +257,12 @@ def _merge_disk_state(states: dict[Path, DiskState], path: Path, state: DiskStat
 
 def _snapshot_single_file(path: Path) -> FileSnapshot:
     """捕获单个文件的原始字节快照。"""
+    if path.is_symlink():
+        return FileSnapshot(
+            path=path,
+            existed=True,
+            skipped_reason="符号链接由隔离回收区或移动配对保留",
+        )
     if not path.exists():
         return FileSnapshot(path=path, existed=False)
     if path.is_dir():
@@ -344,7 +379,7 @@ class CheckpointManager:
     def quarantine_path(self, target: Path) -> Optional[Path]:
         """将待删除路径移入会话隔离回收区，使超限大文件与大目录也可通过 /undo 无损恢复。"""
         try:
-            resolved = target.resolve()
+            resolved = (target.parent.resolve() / target.name) if target.is_symlink() else target.resolve()
         except OSError:
             return None
         if not resolved.exists() and not resolved.is_symlink():
@@ -367,6 +402,10 @@ class CheckpointManager:
             if moved_src is not None:
                 # 移入后删除的目标在轮次开始时可能不存在，但它承载了移动源的唯一副本。
                 turn.moved_backups[moved_src] = dest
+                if dest.is_dir() and not dest.is_symlink():
+                    turn.moved_dir_children[moved_src] = {
+                        p for p in turn.mutated_paths if resolved in p.parents
+                    }
             elif existed_before and resolved not in turn.quarantined_deletes:
                 turn.quarantined_deletes[resolved] = dest
             else:
@@ -397,6 +436,8 @@ class CheckpointManager:
         tmp = path.parent / f".hydra-undo-{uuid.uuid4().hex}.tmp"
         try:
             shutil.copy2(backup, tmp)
+            if path.exists() and path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
@@ -560,6 +601,111 @@ class CheckpointManager:
             results.append((rel, status, diff_lines))
         return results
 
+    def _restore_single_path(
+        self,
+        turn: TurnCheckpoint,
+        recorded: Path,
+        logs: list[str],
+        done_paths: list[Path],
+        failed_paths: list[Path],
+        *,
+        restore_to: Optional[Path] = None,
+    ) -> bool:
+        """恢复单个已记录路径，返回是否成功。"""
+        # 快照和重试仍按原路径索引，移动后又被删除的子项在回收区内恢复。
+        path = restore_to if restore_to is not None else recorded
+        snap = turn.snapshots.get(recorded)
+        if snap is None:
+            done_paths.append(recorded)
+            return True
+        if recorded in turn.disk_backups:
+            try:
+                self._restore_backup(turn.disk_backups[recorded], path)
+                logs.append(f"  ✓ 已从磁盘备份恢复 {path}")
+                done_paths.append(recorded)
+                return True
+            except OSError as exc:
+                logs.append(f"  ✗ 恢复备份失败 {path}: {exc}")
+                failed_paths.append(recorded)
+                return False
+        snap_incomplete = (
+            bool(snap.skipped_reason)
+            or (snap.existed and not snap.is_dir and snap.content is None)
+            or (
+                snap.existed
+                and snap.is_dir
+                and any(child.skipped_reason for child in turn.dir_files.get(recorded, []))
+            )
+        )
+        quarantined = turn.quarantined_deletes.get(recorded)
+        if snap_incomplete and quarantined is not None and (quarantined.exists() or quarantined.is_symlink()):
+            try:
+                if path.exists() or path.is_symlink():
+                    self._remove_path_quiet(path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(quarantined), str(path))
+                turn.quarantined_deletes.pop(recorded, None)
+                logs.append(f"  ✓ 已从隔离回收区无损恢复 {path}")
+                done_paths.append(recorded)
+                return True
+            except OSError as exc:
+                logs.append(f"  ✗ 从隔离回收区恢复失败 {path}: {exc}")
+                failed_paths.append(recorded)
+                return False
+        if snap_incomplete:
+            reason = snap.skipped_reason or "目录快照不完整且回收区备份不可用"
+            logs.append(f"  ! 跳过 {path}: {reason}")
+            failed_paths.append(recorded)
+            return False
+        try:
+            if snap.is_dir:
+                dir_snaps = turn.dir_files.get(recorded, [])
+                if snap.existed:
+                    # 重试时目录可能已由上次部分恢复创建，必须继续逐项写回快照内容
+                    if path.exists() and not path.is_dir():
+                        path.unlink()
+                    path.mkdir(parents=True, exist_ok=True)
+                    restored = 0
+                    for child in dir_snaps:
+                        child_path = path / child.path.relative_to(recorded)
+                        if child.is_dir:
+                            if child_path.exists() and not child_path.is_dir():
+                                child_path.unlink()
+                            child_path.mkdir(parents=True, exist_ok=True)
+                            continue
+                        if child.content is not None:
+                            child_path.parent.mkdir(parents=True, exist_ok=True)
+                            if child_path.exists() and child_path.is_dir() and not child_path.is_symlink():
+                                shutil.rmtree(child_path)
+                            child_path.write_bytes(child.content)
+                            restored += 1
+                    logs.append(f"  ✓ 已恢复目录 {path}（{restored} 个文件）")
+                elif path.exists():
+                    shutil.rmtree(path)
+                    logs.append(f"  ✓ 已移除新建目录 {path}")
+                done_paths.append(recorded)
+                return True
+
+            if not snap.existed:
+                if path.exists() or path.is_symlink():
+                    if path.is_symlink() or path.is_file():
+                        path.unlink()
+                    elif path.is_dir():
+                        shutil.rmtree(path)
+                    logs.append(f"  ✓ 已移除新建文件 {path}")
+            elif snap.content is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.exists() and path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                path.write_bytes(snap.content)
+                logs.append(f"  ✓ 已恢复 {path}")
+            done_paths.append(recorded)
+            return True
+        except OSError as exc:
+            logs.append(f"  ✗ 恢复失败 {path}: {exc}")
+            failed_paths.append(recorded)
+            return False
+
     def undo(self, steps: int = 1, *, force: bool = False) -> tuple[bool, list[str]]:
         """弹出最近 `steps` 个检查点并按逆序恢复磁盘文件状态。"""
         if steps <= 0:
@@ -604,53 +750,95 @@ class CheckpointManager:
 
             failed_set: set[Path] = set()
             mutated_index = {p: i for i, p in enumerate(turn.mutated_paths)}
+            # 父目录仍在回收区时，嵌套移动的源和目标都可能位于备份树内。
+            # 从外到内登记位置，让子目录自己的备份优先。
+            relocated: dict[Path, Path] = {}
+            for source, destination in lossless_pairs:
+                for child in turn.moved_dir_children.get(source, ()):
+                    if destination in child.parents:
+                        relocated[child] = turn.moved_backups[source] / child.relative_to(destination)
             for idx in range(len(lossless_pairs) - 1, -1, -1):
                 src_p, dst_p = lossless_pairs[idx]
                 if src_p not in turn.mutated_paths or dst_p not in turn.mutated_paths:
                     continue
-                if dst_p in failed_set or src_p in failed_set:
+                if dst_p in failed_set or src_p in failed_set or any(dst_p in p.parents for p in failed_set):
                     failed_paths.extend([dst_p, src_p])
                     failed_set.update([dst_p, src_p])
                     handled_by_move.update([dst_p, src_p])
+                    # 子项尚未移回时不得移走父目录，也不能在工作区重建其余子项。
+                    handled_by_move.update(p for p in turn.mutated_paths if dst_p in p.parents)
                     all_ok = False
                     continue
                 try:
-                    restore_from = turn.moved_backups.get(src_p, dst_p)
-                    src_exists = src_p.exists() or src_p.is_symlink()
+                    src_location = relocated.get(src_p, src_p)
+                    dst_location = relocated.get(dst_p, dst_p)
+                    restore_from = turn.moved_backups.get(src_p, dst_location)
+                    src_exists = src_location.exists() or src_location.is_symlink()
                     can_replace_src = (not src_exists) or (src_p in turn.recreated_move_sources)
-                    if (restore_from.exists() or restore_from.is_symlink()) and restore_from != src_p and can_replace_src:
-                        src_p.parent.mkdir(parents=True, exist_ok=True)
+                    if (restore_from.exists() or restore_from.is_symlink()) and restore_from != src_location and can_replace_src:
+                        # 移回大目录前先原地还原其移动后被改/新建/删除的子路径，避免产生幽灵目标目录
+                        if restore_from.is_dir() and not restore_from.is_symlink():
+                            dst_idx = mutated_index[dst_p]
+                            saved_children = turn.moved_dir_children.get(src_p)
+                            dst_children = [
+                                child_p
+                                for child_p in reversed(turn.mutated_paths)
+                                if (
+                                    dst_p in child_p.parents
+                                    and mutated_index[child_p] > dst_idx
+                                    and child_p not in handled_by_move
+                                    and (saved_children is None or child_p in saved_children)
+                                )
+                            ]
+                            child_failed = False
+                            for child_p in dst_children:
+                                ok_child = self._restore_single_path(
+                                    turn, child_p, logs, done_paths, failed_paths,
+                                    restore_to=restore_from / child_p.relative_to(dst_p),
+                                )
+                                handled_by_move.add(child_p)
+                                if not ok_child:
+                                    child_failed = True
+                                    failed_set.add(child_p)
+                            if child_failed:
+                                failed_paths.extend([dst_p, src_p])
+                                failed_set.update([dst_p, src_p])
+                                handled_by_move.update([dst_p, src_p])
+                                all_ok = False
+                                continue
+                        src_location.parent.mkdir(parents=True, exist_ok=True)
                         swapped: Optional[Path] = None
                         if src_exists:
-                            swapped = src_p.parent / f".hydra-undo-swap-{uuid.uuid4().hex}"
-                            shutil.move(str(src_p), str(swapped))
+                            swapped = src_location.parent / f".hydra-undo-swap-{uuid.uuid4().hex}"
+                            shutil.move(str(src_location), str(swapped))
                         try:
-                            shutil.move(str(restore_from), str(src_p))
+                            shutil.move(str(restore_from), str(src_location))
                         except OSError:
                             if (
                                 swapped is not None
                                 and (swapped.exists() or swapped.is_symlink())
-                                and not src_p.exists()
-                                and not src_p.is_symlink()
+                                and not src_location.exists()
+                                and not src_location.is_symlink()
                             ):
                                 try:
-                                    shutil.move(str(swapped), str(src_p))
+                                    shutil.move(str(swapped), str(src_location))
                                 except OSError:
                                     pass
                             raise
                         if swapped is not None:
                             self._remove_path_quiet(swapped)
                         turn.moved_backups.pop(src_p, None)
+                        turn.moved_dir_children.pop(src_p, None)
                         turn.recreated_move_sources.discard(src_p)
                         dst_snap = turn.snapshots.get(dst_p)
                         logs.append(f"  ✓ 已无损移回 {src_p}")
-                        if not dst_p.exists() and (dst_snap is None or not dst_snap.existed):
+                        if not dst_location.exists() and (dst_snap is None or not dst_snap.existed):
                             done_paths.append(dst_p)
                             handled_by_move.add(dst_p)
                         if src_p not in earlier_dsts_by_idx[idx]:
                             done_paths.append(src_p)
                             handled_by_move.add(src_p)
-                            if src_p.is_dir():
+                            if src_location.is_dir():
                                 # 源目录移回后，其后在重建目录内新增/改写的子项快照不可再用于覆盖原目录
                                 src_idx = mutated_index[src_p]
                                 for child_p in turn.mutated_paths:
@@ -673,89 +861,7 @@ class CheckpointManager:
             for path in list(reversed(turn.mutated_paths)):
                 if path in handled_by_move:
                     continue
-                snap = turn.snapshots.get(path)
-                if snap is None:
-                    done_paths.append(path)
-                    continue
-                if path in turn.disk_backups:
-                    try:
-                        self._restore_backup(turn.disk_backups[path], path)
-                        logs.append(f"  ✓ 已从磁盘备份恢复 {path}")
-                        done_paths.append(path)
-                    except OSError as exc:
-                        logs.append(f"  ✗ 恢复备份失败 {path}: {exc}")
-                        failed_paths.append(path)
-                        all_ok = False
-                    continue
-                snap_incomplete = (
-                    bool(snap.skipped_reason)
-                    or (snap.existed and not snap.is_dir and snap.content is None)
-                    or (
-                        snap.existed
-                        and snap.is_dir
-                        and any(child.skipped_reason for child in turn.dir_files.get(path, []))
-                    )
-                )
-                quarantined = turn.quarantined_deletes.get(path)
-                if snap_incomplete and quarantined is not None and (quarantined.exists() or quarantined.is_symlink()):
-                    try:
-                        if path.exists() or path.is_symlink():
-                            self._remove_path_quiet(path)
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.move(str(quarantined), str(path))
-                        turn.quarantined_deletes.pop(path, None)
-                        logs.append(f"  ✓ 已从隔离回收区无损恢复 {path}")
-                        done_paths.append(path)
-                    except OSError as exc:
-                        logs.append(f"  ✗ 从隔离回收区恢复失败 {path}: {exc}")
-                        failed_paths.append(path)
-                        all_ok = False
-                    continue
-                if snap_incomplete:
-                    reason = snap.skipped_reason or "目录快照不完整且回收区备份不可用"
-                    logs.append(f"  ! 跳过 {path}: {reason}")
-                    all_ok = False
-                    failed_paths.append(path)
-                    continue
-                try:
-                    if snap.is_dir:
-                        dir_snaps = turn.dir_files.get(path, [])
-                        if snap.existed:
-                            # 重试时目录可能已由上次部分恢复创建，必须继续逐项写回快照内容
-                            if path.exists() and not path.is_dir():
-                                path.unlink()
-                            path.mkdir(parents=True, exist_ok=True)
-                            restored = 0
-                            for child in dir_snaps:
-                                if child.is_dir:
-                                    child.path.mkdir(parents=True, exist_ok=True)
-                                    continue
-                                if child.content is not None:
-                                    child.path.parent.mkdir(parents=True, exist_ok=True)
-                                    child.path.write_bytes(child.content)
-                                    restored += 1
-                            logs.append(f"  ✓ 已恢复目录 {path}（{restored} 个文件）")
-                        elif path.exists():
-                            shutil.rmtree(path)
-                            logs.append(f"  ✓ 已移除新建目录 {path}")
-                        done_paths.append(path)
-                        continue
-
-                    if not snap.existed:
-                        if path.exists():
-                            if path.is_dir():
-                                shutil.rmtree(path)
-                            else:
-                                path.unlink()
-                            logs.append(f"  ✓ 已移除新建文件 {path}")
-                    elif snap.content is not None:
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_bytes(snap.content)
-                        logs.append(f"  ✓ 已恢复 {path}")
-                    done_paths.append(path)
-                except OSError as exc:
-                    logs.append(f"  ✗ 恢复失败 {path}: {exc}")
-                    failed_paths.append(path)
+                if not self._restore_single_path(turn, path, logs, done_paths, failed_paths):
                     all_ok = False
 
             with self._lock:

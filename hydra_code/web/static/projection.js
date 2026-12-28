@@ -1,7 +1,8 @@
 // 会话历史展示投影与纯逻辑辅助（零外部依赖，便于独立测试）
 
 const PLAN_EXEC_MARKER = "\n\n请严格按以下已批准方案执行并完成验证：\n";
-const ATTACHED_BLOCK_RE = /(?:^|\n\n?)<attached_context>\s*(?=<(?:file|directory)\s+path="[^"]*">)([\s\S]*?)\s*<\/attached_context>\s*$/;
+const ATTACHED_OPEN_TAG = "<attached_context>";
+const ATTACHED_CLOSE_RE = /\s*<\/attached_context>\s*$/;
 const ATTACHED_OPEN_RE = /^<(file|directory)\s+path="([^"]*)">\n?/;
 const AT_MENTION_RE = /(?:^|[\s，。、；：（）()\[\]【】「」『』,;:!?！？])@([^\s@"'<>|`，。、；：！？]*)$/;
 const TOOL_TARGET_KEYS = [
@@ -14,6 +15,15 @@ const TOOL_TARGET_KEYS = [
   "pattern",
   "url",
 ];
+
+// 编辑时空的本机密钥表示保留。清空原有环境变量引用须显式发送空串。
+export function modelCredentialFields({ model, mode, clear, key = "", ref = "" }) {
+  if (model && clear) return { clear_api_key: true };
+  if (mode === "local") return key.trim() ? { api_key: key.trim() } : {};
+  const value = ref.trim();
+  if (value || model?.secret?.source === "env") return { api_key_ref: value };
+  return {};
+}
 
 function normalizeText(text) {
   return String(text || "").replace(/\r\n/g, "\n").trim();
@@ -55,7 +65,33 @@ function parseAttachedItems(inner) {
     cursor = contentStart + closeMatch[0].length;
   }
 
-  return attachments;
+  while (cursor < inner.length && /\s/.test(inner[cursor])) {
+    cursor += 1;
+  }
+  return { attachments, consumedAll: cursor >= inner.length };
+}
+
+function splitTrailingAttachedContext(source) {
+  const closeMatch = source.match(ATTACHED_CLOSE_RE);
+  if (!closeMatch) return null;
+  const closeStart = closeMatch.index;
+  let searchEnd = closeStart;
+  while (searchEnd >= 0) {
+    const idx = source.lastIndexOf(ATTACHED_OPEN_TAG, searchEnd);
+    if (idx === -1) break;
+    if (idx === 0 || source[idx - 1] === "\n") {
+      const inner = source.slice(idx + ATTACHED_OPEN_TAG.length, closeStart).replace(/^\s+/, "");
+      const parsed = parseAttachedItems(inner);
+      if (parsed.attachments.length > 0 && parsed.consumedAll) {
+        return {
+          remaining: source.slice(0, idx).trimEnd(),
+          attachments: parsed.attachments,
+        };
+      }
+    }
+    searchEnd = idx - 1;
+  }
+  return null;
 }
 
 export function parseStoredUserMessage(rawContent) {
@@ -63,13 +99,10 @@ export function parseStoredUserMessage(rawContent) {
   let attachments = [];
   let remaining = source;
 
-  const attachedMatch = source.match(ATTACHED_BLOCK_RE);
-  if (attachedMatch) {
-    const parsed = parseAttachedItems(attachedMatch[1] || "");
-    if (parsed.length > 0) {
-      attachments = parsed;
-      remaining = source.slice(0, attachedMatch.index).trimEnd();
-    }
+  const split = splitTrailingAttachedContext(source);
+  if (split) {
+    attachments = split.attachments;
+    remaining = split.remaining;
   }
 
   const markerIdx = remaining.indexOf(PLAN_EXEC_MARKER);
@@ -122,10 +155,11 @@ export function pairStoredToolResults(messages) {
       }
     } else {
       // 旧会话无结构化状态时，仅对明确的框架拒绝文案判失败，避免误伤正常日志输出
+      const stripped = content.replace(/^Error:\s*/i, "");
       const isExplicitRejection =
         /Tool execution denied by user/i.test(content)
-        || content.startsWith("非交互模式禁止执行")
-        || content.startsWith("当前处于只读规划模式");
+        || stripped.startsWith("非交互模式禁止执行")
+        || stripped.startsWith("当前处于只读规划模式");
       if (isExplicitRejection) {
         status = "fail";
         const firstLine = content.split("\n").find((line) => line.trim()) || "";

@@ -9,9 +9,10 @@ export function escapeHtml(raw) {
 
 function safeHref(escapedUrl) {
   const trimmed = String(escapedUrl || "").trim();
-  if (/^https?:\/\//i.test(trimmed)) {
+  if (/^https?:\/\//i.test(trimmed) && !trimmed.includes("\u0000")) {
+    const normalized = trimmed.replace(/`/g, "%60");
     // 传入文本已完成 HTML 转义，仅在防御性发现原始危险字符时再次转义，避免 & 变成 &amp;amp;
-    return /["'<>]/.test(trimmed) ? escapeHtml(trimmed) : trimmed;
+    return /["'<>]/.test(normalized) ? escapeHtml(normalized) : normalized;
   }
   return "";
 }
@@ -46,7 +47,10 @@ function extractCodeSpans(escaped, codeSpans) {
       }
       if (closePos !== -1) {
         const idx = codeSpans.length;
-        codeSpans.push(`<code>${escaped.slice(i + tickLen, closePos)}</code>`);
+        codeSpans.push({
+          html: `<code>${escaped.slice(i + tickLen, closePos)}</code>`,
+          raw: escaped.slice(i, closePos + tickLen),
+        });
         out += `\u0000CODE${idx}\u0000`;
         i = closePos + tickLen;
         continue;
@@ -100,9 +104,15 @@ function replaceLinks(text, restoreEscaped, linkOpenTags) {
         if (urlEnd > closeBracket + 2) {
           const label = text.slice(i + 1, closeBracket);
           const rawUrl = text.slice(closeBracket + 2, urlEnd);
-          const href = safeHref(restoreEscaped(rawUrl));
+          const restoredUrl = restoreEscaped(rawUrl);
+          const href = safeHref(restoredUrl);
           if (!href) {
-            out += label;
+            // 仅拦危险协议，普通文本如 arr[0](x) 原样保留
+            if (/^(?:javascript|vbscript|data):/i.test(restoredUrl.trim())) {
+              out += label;
+            } else {
+              out += text.slice(i, urlEnd + 1);
+            }
           } else {
             const idx = linkOpenTags.length;
             linkOpenTags.push(`<a href="${href}" target="_blank" rel="noopener noreferrer">`);
@@ -126,7 +136,11 @@ function formatInline(escaped) {
   let text = extractCodeSpans(escaped, codeSpans);
 
   const restoreEscaped = (s) =>
-    s.replace(/\u0000ESC(\d+)\u0000/g, (_, i) => escapedChars[Number(i)] || "");
+    s.replace(/\u0000(ESC|CODE)(\d+)\u0000/g, (_, kind, i) => {
+      const idx = Number(i);
+      if (kind === "CODE") return codeSpans[idx]?.raw || "";
+      return escapedChars[idx] || "";
+    });
 
   // 仅转义行内语法字符，避免误伤 Windows 路径里的反斜杠与点号/下划线
   text = text.replace(/\\([\\`*~\[\]()])/g, (_, ch) => {
@@ -142,7 +156,7 @@ function formatInline(escaped) {
 
   return text.replace(/\u0000(CODE|ESC|LINK)(\d+)\u0000/g, (_, kind, i) => {
     const idx = Number(i);
-    if (kind === "CODE") return codeSpans[idx] || "";
+    if (kind === "CODE") return codeSpans[idx]?.html || "";
     if (kind === "LINK") return linkOpenTags[idx] || "";
     return escapedChars[idx] || "";
   });
@@ -247,16 +261,30 @@ function renderTableBlock(lines) {
   return `<div class="table-wrap"><table class="md-table"><thead><tr>${ths.join("")}</tr></thead><tbody>${trs.join("")}</tbody></table></div>`;
 }
 
-const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})([a-zA-Z0-9_+-]*)\s*$/;
+const FENCE_BACKTICK_OPEN_RE = /^\s*(`{3,})([^`\n]*)$/;
+const FENCE_TILDE_OPEN_RE = /^\s*(~{3,})([^\n]*)$/;
 const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*)$/;
 const HR_RE = /^\s*([-*_])\1{2,}\s*$/;
 const QUOTE_RE = /^\s*>\s?(.*)$/;
 const UL_RE = /^\s*[-*+]\s+(.*)$/;
 const OL_RE = /^\s*\d+\.\s+(.*)$/;
 
+function matchFenceOpen(line) {
+  const m = line.match(FENCE_BACKTICK_OPEN_RE) || line.match(FENCE_TILDE_OPEN_RE);
+  if (!m) return null;
+  const marker = m[1];
+  const info = (m[2] || "").trim();
+  return {
+    fenceChar: marker[0],
+    fenceLen: marker.length,
+    info,
+    lang: info ? info.split(/\s+/)[0] : "",
+  };
+}
+
 function isBlockStarter(lines, idx) {
   const line = lines[idx];
-  if (FENCE_OPEN_RE.test(line)) return true;
+  if (matchFenceOpen(line)) return true;
   if (HEADING_RE.test(line)) return true;
   if (HR_RE.test(line)) return true;
   if (QUOTE_RE.test(line)) return true;
@@ -280,12 +308,9 @@ export function splitMarkdownBlocks(source) {
       continue;
     }
 
-    const fenceMatch = line.match(FENCE_OPEN_RE);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      const fenceChar = marker[0];
-      const fenceLen = marker.length;
-      const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      const closeRe = new RegExp(`^\\s*${fence.fenceChar}{${fence.fenceLen},}\\s*$`);
       const chunk = [line];
       i += 1;
       // 兼容流式尚未闭合的围栏代码块，避免闭合前退化为普通段落
@@ -314,7 +339,7 @@ export function splitMarkdownBlocks(source) {
         i < lines.length
         && lines[i].trim()
         && lines[i].includes("|")
-        && !FENCE_OPEN_RE.test(lines[i])
+        && !matchFenceOpen(lines[i])
         && !HEADING_RE.test(lines[i])
       ) {
         chunk.push(lines[i]);
@@ -383,16 +408,14 @@ export function renderMarkdownBlock(blockText) {
   if (!raw.trim()) return "";
   const lines = raw.split("\n");
 
-  const fenceMatch = lines[0].match(FENCE_OPEN_RE);
-  if (fenceMatch) {
-    const marker = fenceMatch[1];
-    const fenceChar = marker[0];
-    const closeRe = new RegExp(`^\\s*${fenceChar}{${marker.length},}\\s*$`);
+  const fence = matchFenceOpen(lines[0]);
+  if (fence) {
+    const closeRe = new RegExp(`^\\s*${fence.fenceChar}{${fence.fenceLen},}\\s*$`);
     const bodyLines = lines.slice(1);
     if (bodyLines.length && closeRe.test(bodyLines[bodyLines.length - 1])) {
       bodyLines.pop();
     }
-    const safeLang = escapeHtml(fenceMatch[2] || "code");
+    const safeLang = escapeHtml(fence.info || "code");
     const safeCode = escapeHtml(bodyLines.join("\n"));
     return `<div class="code-block"><div class="code-head"><span>${safeLang}</span><button type="button" class="copy-code-btn" data-copy-code="1">复制</button></div><pre><code>${safeCode}</code></pre></div>`;
   }

@@ -14,6 +14,7 @@ from hydra_code.chat import ChatSession
 from hydra_code.clients.base import Message, Role, TokenUsage, ToolCall, ToolDefinition
 from hydra_code.config import Config
 from hydra_code.orchestration.roles import ModelRole
+from hydra_code.web.server import WorkbenchState
 from tests.test_mode_stability import make_agent, reply
 
 
@@ -96,7 +97,7 @@ class ChatLifecycleTests(IsolatedAsyncioTestCase):
             await self.session.process_message("x" * 1200)
         self.assertIn("上下文窗口", self.session.last_error)
         stream.assert_not_awaited()
-        self.assertEqual(stats.get_stats().total_calls, 0)
+        self.assertEqual(self.session.usage.turn.total_calls, 0)
 
     async def test_tool_budget_shares_margin_and_caps_output(self):
         stream = self.set_fast(reply("ok"))
@@ -105,7 +106,7 @@ class ChatLifecycleTests(IsolatedAsyncioTestCase):
         self.session.messages = [Message(Role.SYSTEM, "sys")]
         normal = self.session._get_history_token_budget()
         self.assertEqual(self.session._get_history_token_budget(tool_tokens=80), normal)
-        tools = [ToolDefinition("read", "x" * 250, {"type": "object"})]
+        tools = [ToolDefinition("read", "x" * 790, {"type": "object"})]
         with (
             patch.object(self.session.coordinator.tool_registry, "get_all_definitions", return_value=tools),
             redirect_stdout(StringIO()),
@@ -113,13 +114,94 @@ class ChatLifecycleTests(IsolatedAsyncioTestCase):
             await self.session.process_message("a" * 900)
         sent = stream.await_args.kwargs
         tool_size = len(json.dumps([t.to_dict() for t in tools], separators=(",", ":")))
+        self.assertGreater(tool_size, 2048 // 4)
         message_size = sum(self.session._message_tokens(m) for m in sent["messages"])
         self.assertLessEqual(message_size + tool_size + sent["max_tokens"], 2048)
         self.assertGreater(sent["max_tokens"], 0)
 
+    async def test_single_model_keeps_request_when_recent_tool_result_exceeds_window(self):
+        self.cfg.role_configs["fast"].context_window = 2048
+        stream = self.set_fast(reply("done"))
+        self.session.messages = [
+            Message(Role.SYSTEM, "sys"),
+            Message(Role.USER, "original task"),
+            reply(None, ToolCall("r", "read_file", {})),
+            Message(Role.TOOL, "x" * 5000, tool_call_id="r"),
+        ]
+        with (
+            patch.object(self.session.coordinator.tool_registry, "get_all_definitions", return_value=[]),
+            redirect_stdout(StringIO()),
+            self.session.usage.activate(),
+        ):
+            await self.session._process_single_model()
+        self.assertIsNone(self.session.last_error)
+        sent = stream.await_args.kwargs
+        self.assertEqual(sent["messages"][1].content, "original task")
+        self.assertEqual(sent["messages"][-1].tool_call_id, "r")
+        self.assertIn("截断", sent["messages"][-1].content)
+        self.assertEqual(len(self.session.messages[3].content), 5000)
+        self.assertLessEqual(
+            sum(map(self.session._message_tokens, sent["messages"])) + sent["max_tokens"], 2048
+        )
+
+    async def test_oversized_plan_fails_before_stream_and_preserves_permission(self):
+        self.cfg.role_configs["fast"].context_window = 2048
+        self.session.permission_mode = "auto"
+        stream = self.set_fast(reply("unreachable"))
+        text = await self.session.generate_plan("x" * 4096)
+        self.assertIn("上下文窗口", text)
+        self.assertEqual(self.session.permission_mode, "auto")
+        self.assertEqual(self.session.usage.session.total_calls, 0)
+        stream.assert_not_awaited()
+
+    async def test_concurrent_workbenches_keep_usage_prices_and_lifecycle_separate(self):
+        def workbench(price, tokens):
+            config = Config()
+            config.role_configs["fast"].input_price_per_1m = price
+            state = WorkbenchState(config, self.root)
+            self.addAsyncCleanup(state.aclose)
+            agent, stream = make_agent(ModelRole.FAST)
+
+            async def respond(**kwargs):
+                await asyncio.sleep(0)
+                return Message(Role.ASSISTANT, "ok", usage=TokenUsage(tokens, 10))
+
+            stream.side_effect = respond
+            state.session.coordinator.agents[ModelRole.FAST] = agent
+            return state
+
+        stats.record_call("pro")
+        left = workbench(1, 1000)
+        right = workbench(2, 2000)
+        with (
+            patch.object(session_store, "get_sessions_dir", return_value=self.root / "sessions"),
+            redirect_stdout(StringIO()),
+        ):
+            await asyncio.gather(left.session.process_message("a"), right.session.process_message("b"))
+            for state, tokens, cost in ((left, 1010, 0.001), (right, 2010, 0.004)):
+                snapshot = state.get_session_snapshot()
+                self.assertIsNone(state.session.last_error)
+                self.assertEqual(snapshot["stats"]["total_calls"], 1)
+                self.assertEqual(snapshot["stats"]["total_tokens"], tokens)
+                self.assertEqual(snapshot["stats"]["estimated_cost"], {"USD": cost})
+                self.assertEqual(snapshot["turn_stats"], snapshot["stats"])
+
+            original = left.get_session_snapshot()["stats"]
+            saved_id = left.session.session_id
+            self.assertIsNotNone(left.session.save_to_store())
+            await right.session.process_message("c")
+            left.session.clear_history()
+            self.assertEqual(left.get_session_snapshot()["stats"]["total_calls"], 0)
+            self.assertTrue(left.session.load_from_store(saved_id)[0])
+            self.assertEqual(left.get_session_snapshot()["stats"], original)
+            self.assertEqual(left.get_session_snapshot()["turn_stats"]["total_calls"], 0)
+            self.assertEqual(right.get_session_snapshot()["stats"]["total_calls"], 2)
+            self.assertEqual(right.get_session_snapshot()["turn_stats"]["total_calls"], 1)
+            self.assertEqual(stats.get_session_stats().calls_by_role, {"pro": 1})
+
     async def test_resume_restores_per_role_usage_and_legacy_starts_at_zero(self):
         self.session.messages.append(Message(Role.USER, "first"))
-        with patch.object(session_store, "get_sessions_dir", return_value=self.root / "sessions"):
+        with self.session.usage.activate(), patch.object(session_store, "get_sessions_dir", return_value=self.root / "sessions"):
             stats.record_call("fast")
             stats.record_usage("fast", TokenUsage(25, 10, cached_tokens=8, estimated=True))
             stats.record_call("pro")

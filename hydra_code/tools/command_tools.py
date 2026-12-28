@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import codecs
 import ctypes
 import locale
 import os
@@ -179,14 +180,14 @@ class _WindowsJobObject:
                 pass
 
 
-async def _read_stream_bounded(
+async def _read_stream_bounded_parts(
     stream: Optional[asyncio.StreamReader],
     head_bytes: int = MAX_STREAM_HEAD_BYTES,
     tail_bytes: int = MAX_STREAM_TAIL_BYTES,
-) -> tuple[bytes, int]:
+) -> tuple[bytes, bytes, int]:
     """流式读取子进程输出并仅保留头尾固定字节窗口，防止大输出耗尽内存。"""
     if stream is None:
-        return b"", 0
+        return b"", b"", 0
     head = bytearray()
     tail = bytearray()
     dropped = 0
@@ -209,20 +210,65 @@ async def _read_stream_bounded(
                 del tail[:overflow]
                 dropped += overflow
             tail.extend(chunk)
+    return bytes(head), bytes(tail), dropped
+
+
+async def _read_stream_bounded(
+    stream: Optional[asyncio.StreamReader],
+    head_bytes: int = MAX_STREAM_HEAD_BYTES,
+    tail_bytes: int = MAX_STREAM_TAIL_BYTES,
+) -> tuple[bytes, int]:
+    head, tail, dropped = await _read_stream_bounded_parts(stream, head_bytes, tail_bytes)
     if dropped > 0:
         marker = f"\n... [输出流过长，已丢弃中间 {dropped} 字节] ...\n".encode("utf-8")
-        return bytes(head) + marker + bytes(tail), dropped
-    return bytes(head) + bytes(tail), 0
+        return head + marker + tail, dropped
+    return head + tail, 0
+
+
+def _trim_utf8_boundaries(head: bytes, tail: bytes) -> tuple[bytes, bytes]:
+    """在字节窗口截断点裁剪半个 UTF-8 多字节字符，避免整段解码误回退到 GBK。"""
+    if head:
+        idx = len(head) - 1
+        back = 0
+        while idx >= 0 and back < 4 and (head[idx] & 0xC0) == 0x80:
+            idx -= 1
+            back += 1
+        if idx >= 0:
+            lead = head[idx]
+            if lead >= 0xF0:
+                expected = 4
+            elif lead >= 0xE0:
+                expected = 3
+            elif lead >= 0xC0:
+                expected = 2
+            else:
+                expected = 1
+            if back + 1 < expected:
+                head = head[:idx]
+    if tail:
+        start = 0
+        while start < len(tail) and start < 4 and (tail[start] & 0xC0) == 0x80:
+            start += 1
+        if start > 0:
+            tail = tail[start:]
+    return head, tail
+
+
+def _decode_bounded_output(head: bytes, tail: bytes, dropped: int) -> str:
+    if dropped <= 0:
+        return _decode_output(head + tail)
+    clean_head, clean_tail = _trim_utf8_boundaries(head, tail)
+    marker = f"\n... [输出流过长，已丢弃中间 {dropped} 字节] ...\n"
+    return _decode_output(clean_head) + marker + _decode_output(clean_tail)
 
 
 async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
-    """超时后强制清理整个子进程树，防止 Windows cmd 或 POSIX shell 残留孤儿进程。"""
-    if sys.platform != "win32" and process.returncode is not None:
-        return
+    """超时或取消后强制清理整个子进程树，防止父 shell 先退出后残留孤儿进程。"""
     try:
         if sys.platform == "win32":
             killer = await asyncio.create_subprocess_exec(
                 "taskkill", "/F", "/T", "/PID", str(process.pid),
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -230,8 +276,21 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
                 await asyncio.wait_for(killer.wait(), timeout=5)
             except asyncio.TimeoutError:
                 killer.kill()
+                try:
+                    await asyncio.wait_for(killer.wait(), timeout=2)
+                except (asyncio.TimeoutError, ProcessLookupError):
+                    pass
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
         else:
-            os.killpg(process.pid, signal.SIGKILL)
+            # POSIX 即使主 shell 已退出也继续对进程组发 SIGKILL，避免孤儿孙进程占用管道
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
     except Exception:
         if process.returncode is None:
             try:
@@ -263,6 +322,7 @@ class BackgroundJob:
     buffer: str = ""
     total_chars: int = 0
     stopped: bool = False
+    job_assigned: bool = False
     reader_task: Optional[asyncio.Task] = None
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -297,10 +357,10 @@ class BackgroundJobManager:
         if sys.platform != "win32":
             kwargs["start_new_session"] = True
 
+        jobs = self._jobs
         process = await asyncio.create_subprocess_shell(command, **kwargs)
         job_obj = _WindowsJobObject() if sys.platform == "win32" else None
-        if job_obj is not None:
-            job_obj.assign(process.pid)
+        job_assigned = job_obj.assign(process.pid) if job_obj is not None else False
 
         job_id = f"job_{uuid.uuid4().hex[:8]}"
         job = BackgroundJob(
@@ -309,25 +369,46 @@ class BackgroundJobManager:
             working_dir=working_dir,
             process=process,
             job_obj=job_obj,
+            job_assigned=job_assigned,
         )
         job.reader_task = asyncio.create_task(self._drain_job(job))
+        if self._jobs is not jobs:
+            await self._stop_job(job)
+            raise RuntimeError("启动后台任务时会话已重置，任务已停止。")
         self._jobs[job_id] = job
         return job
 
     async def _drain_job(self, job: BackgroundJob) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+
+        def _append_text(text: str) -> None:
+            if not text:
+                return
+            job.total_chars += len(text)
+            combined = job.buffer + text
+            if len(combined) > MAX_BACKGROUND_BUFFER_CHARS:
+                combined = combined[-MAX_BACKGROUND_BUFFER_CHARS:]
+            job.buffer = combined
+
         try:
             stream = job.process.stdout
             if stream is not None:
                 while True:
                     chunk = await stream.read(4096)
+                    pending, _ = decoder.getstate()
+                    try:
+                        text = decoder.decode(chunk, final=not chunk)
+                    except UnicodeDecodeError:
+                        # UTF-8 可能把上一个分块的末尾字节暂存至本次解码，回退时一并重放。
+                        preferred = locale.getpreferredencoding(False) or "utf-8"
+                        try:
+                            decoder = codecs.getincrementaldecoder(preferred)(errors="replace")
+                        except LookupError:
+                            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                        text = decoder.decode(pending + chunk, final=not chunk)
+                    _append_text(text)
                     if not chunk:
                         break
-                    text = _decode_output(chunk)
-                    job.total_chars += len(text)
-                    combined = job.buffer + text
-                    if len(combined) > MAX_BACKGROUND_BUFFER_CHARS:
-                        combined = combined[-MAX_BACKGROUND_BUFFER_CHARS:]
-                    job.buffer = combined
             await job.process.wait()
             job.exit_code = job.process.returncode
         except asyncio.CancelledError:
@@ -377,6 +458,8 @@ class BackgroundJobManager:
                 await asyncio.wait_for(job.done_event.wait(), timeout=clamped_wait)
             except asyncio.TimeoutError:
                 pass
+            if self._jobs.get(job_id) is not job:
+                return None
 
         now = time.monotonic()
         end = job.finished_at if job.finished_at is not None else now
@@ -402,11 +485,22 @@ class BackgroundJobManager:
         job = self._jobs.get(job_id)
         if job is None:
             return False, f"未找到后台任务：{job_id}"
-        job.stopped = True
+        return await self._stop_job(job)
+
+    @staticmethod
+    async def _stop_job(job: BackgroundJob) -> tuple[bool, str]:
+        job_id = job.job_id
         if job.is_running:
+            job.stopped = True
             if job.job_obj is not None:
                 job.job_obj.terminate()
-            await _kill_process_tree(job.process)
+            if job.job_assigned:
+                try:
+                    await asyncio.wait_for(job.process.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+            if not job.job_assigned or job.process.returncode is None:
+                await _kill_process_tree(job.process)
             if job.reader_task is not None and not job.reader_task.done():
                 job.reader_task.cancel()
                 try:
@@ -422,10 +516,41 @@ class BackgroundJobManager:
             return True, f"已停止后台任务 {job_id}（{job.command[:80]}）。"
         return True, f"后台任务 {job_id} 已结束（退出码：{job.exit_code}）。"
 
-    async def cleanup_all(self) -> None:
-        running_ids = [jid for jid, job in self._jobs.items() if job.is_running]
-        for jid in running_ids:
-            await self.stop(jid)
+    def stop_all_sync(self) -> None:
+        """无事件循环上下文下同步终止所有仍在运行的后台任务。"""
+        for job in list(self._jobs.values()):
+            if not job.is_running:
+                continue
+            job.stopped = True
+            if job.job_obj is not None:
+                job.job_obj.terminate()
+                job.job_obj.close()
+                job.job_obj = None
+            if sys.platform != "win32":
+                try:
+                    os.killpg(job.process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            if job.process.returncode is None:
+                try:
+                    job.process.kill()
+                except (ProcessLookupError, OSError):
+                    pass
+            job.finished_at = job.finished_at or time.monotonic()
+            job.done_event.set()
+        self._jobs = {}
+
+    def detach_jobs(self) -> list[BackgroundJob]:
+        """重置会话时同步移出旧任务，避免延迟清理误停新会话的进程。"""
+        jobs, self._jobs = self._jobs, {}
+        return list(jobs.values())
+
+    async def cleanup_all(self, jobs: Optional[list[BackgroundJob]] = None) -> None:
+        if jobs is None:
+            jobs = list(self._jobs.values())
+        for job in jobs:
+            if job.is_running:
+                await self._stop_job(job)
 
 
 class RunCommandTool(Tool):
@@ -485,11 +610,15 @@ class RunCommandTool(Tool):
         if job is not None:
             job.assign(process.pid)
 
+        stdout_parts: Optional[tuple[bytes, bytes, int]] = None
+        stderr_parts: Optional[tuple[bytes, bytes, int]] = None
+        stdout: bytes = b""
+        stderr: bytes = b""
         try:
             if isinstance(process.stdout, asyncio.StreamReader) or isinstance(process.stderr, asyncio.StreamReader):
-                stdout_task = _read_stream_bounded(process.stdout)
-                stderr_task = _read_stream_bounded(process.stderr)
-                (stdout, _), (stderr, _), _ = await asyncio.wait_for(
+                stdout_task = _read_stream_bounded_parts(process.stdout)
+                stderr_task = _read_stream_bounded_parts(process.stderr)
+                stdout_parts, stderr_parts, _ = await asyncio.wait_for(
                     asyncio.gather(stdout_task, stderr_task, process.wait()),
                     timeout=timeout,
                 )
@@ -498,6 +627,11 @@ class RunCommandTool(Tool):
                     process.communicate(),
                     timeout=timeout,
                 )
+        except asyncio.CancelledError:
+            if job is not None:
+                job.terminate()
+            await _kill_process_tree(process)
+            raise
         except asyncio.TimeoutError:
             if job is not None:
                 job.terminate()
@@ -508,9 +642,17 @@ class RunCommandTool(Tool):
                 job.close()
 
         output = ""
-        if stdout:
+        if stdout_parts is not None:
+            head, tail, dropped = stdout_parts
+            if head or tail or dropped:
+                output += _decode_bounded_output(head, tail, dropped)
+        elif stdout:
             output += _decode_output(stdout)
-        if stderr:
+        if stderr_parts is not None:
+            head, tail, dropped = stderr_parts
+            if head or tail or dropped:
+                output += f"\n[STDERR]\n{_decode_bounded_output(head, tail, dropped)}"
+        elif stderr:
             output += f"\n[STDERR]\n{_decode_output(stderr)}"
 
         return process.returncode if process.returncode is not None else -1, output

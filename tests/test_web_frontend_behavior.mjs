@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   extractToolTarget,
   matchAtMention,
+  modelCredentialFields,
   needsFallbackFinalResponse,
   pairStoredToolResults,
   parseStoredUserMessage,
@@ -413,4 +414,87 @@ test("app.js guards cancelled fallback, Escape during @ debounce, cross-tab owne
   assert.match(appJs, /if \(\$\("editingModelName"\)\.value\.trim\(\) === name\) resetModelForm\(\);/);
   assert.match(appJs, /syncProviderUI\(model\.reasoning_effort \|\| ""\)/);
   assert.doesNotMatch(appJs, /addEventListener\("(?:change|input)",\s*sync(?:Provider|ReasoningForm)UI\)/);
+  assert.match(appJs, /if \(ev\.error && !appState\.turnEmittedError && !appState\.turnCancelled\)/);
+  assert.match(appJs, /appState\.turnEmittedError = true;/);
+});
+
+test("render.js supports CommonMark info strings on fenced code blocks", () => {
+  assert.match(
+    renderMarkdown('```ts title="a.ts"\nconst x = 1;\n```'),
+    /<div class="code-head"><span>ts title=&quot;a\.ts&quot;<\/span>/
+  );
+  assert.match(
+    renderMarkdown("```c++\nint main() {}\n```"),
+    /<div class="code-head"><span>c\+\+<\/span>/
+  );
+  assert.match(
+    renderMarkdown("~~~python {1-2}\nprint(1)\n~~~"),
+    /<div class="code-head"><span>python \{1-2\}<\/span>/
+  );
+});
+
+test("app.js avoids unintended permission_mode changes on form submit", () => {
+  const appJs = fs.readFileSync(path.join(STATIC_DIR, "app.js"), "utf-8");
+  assert.match(
+    appJs,
+    /const nextAutoApprove = \$\("sAutoApprove"\)\.checked;\s*const prevAutoApprove = Boolean\(appState\.config\?\.settings\?\.auto_approve\);\s*if \(nextAutoApprove !== prevAutoApprove\)\s*\{\s*payload\.auto_approve = nextAutoApprove;/
+  );
+});
+
+test("model form distinguishes clearing an env reference from leaving local credentials alone", () => {
+  const model = { name: "m", secret: { source: "env", ref: "env:UNSET", configured: false } };
+  const local = { name: "l", secret: { source: "dpapi", configured: true } };
+  assert.deepEqual(modelCredentialFields({ model, mode: "env", ref: " " }), { api_key_ref: "" });
+  assert.deepEqual(modelCredentialFields({ model, mode: "env", ref: " env:NEW " }), { api_key_ref: "env:NEW" });
+  assert.deepEqual(modelCredentialFields({ model: local, mode: "env" }), {});
+  assert.deepEqual(modelCredentialFields({ model: local, mode: "local" }), {});
+  assert.deepEqual(modelCredentialFields({ model: local, mode: "local", clear: true }), { clear_api_key: true });
+  assert.deepEqual(modelCredentialFields({ mode: "env", ref: "" }), {});
+});
+
+test("render.js and projection.js handle backticks in URLs, non-link brackets, and nested attached_context examples", () => {
+  const urlWithTick = renderMarkdown("[doc](https://example.com/`a`b)");
+  assert.doesNotMatch(urlWithTick, /\u0000/);
+  assert.match(urlWithTick, /href="https:\/\/example\.com\/%60a%60b"/);
+
+  assert.equal(renderMarkdown("arr[0](x)"), "<p>arr[0](x)</p>");
+  assert.equal(renderMarkdown("[bad](javascript:alert(1))"), "<p>bad</p>");
+
+  const msgWithExample = [
+    "示例开始：",
+    "<attached_context>",
+    '<file path="fake.txt">',
+    "not an attachment",
+    "</file>",
+    "</attached_context>",
+    "后面才是真正问题 @real.py",
+    "",
+    "<attached_context>",
+    '<file path="real.py">',
+    "x = 1",
+    "</file>",
+    "</attached_context>",
+  ].join("\n");
+  const parsed = parseStoredUserMessage(msgWithExample);
+  assert.equal(parsed.attachments.length, 1);
+  assert.equal(parsed.attachments[0].path, "real.py");
+  assert.ok(parsed.text.includes("后面才是真正问题 @real.py"));
+  assert.ok(parsed.text.includes("fake.txt"));
+
+  const legacyPairs = pairStoredToolResults([
+    { role: "tool", tool_call_id: "t1", content: "Error: 非交互模式禁止执行未获授权的工具" },
+    { role: "tool", tool_call_id: "t2", content: "Error: 当前处于只读规划模式 (/plan)" },
+  ]);
+  assert.equal(legacyPairs.get("t1").status, "fail");
+  assert.equal(legacyPairs.get("t2").status, "fail");
+});
+
+test("app.js handles think menu force refresh, IME guard, ws state versioning, and passive reject errors", () => {
+  const appJs = fs.readFileSync(path.join(STATIC_DIR, "app.js"), "utf-8");
+  assert.match(appJs, /appState\.forceNextThinkMenuRefresh = true;/);
+  assert.match(appJs, /const shouldForce = forceMenu \|\| appState\.forceNextThinkMenuRefresh;/);
+  assert.match(appJs, /\$\("thinkCustomInput"\)\?\.addEventListener\("keydown",\s*\(ev\)\s*=>\s*\{\s*if \(ev\.isComposing \|\| ev\.keyCode === 229\) return;/);
+  assert.match(appJs, /const wsVerBefore = appState\.wsStateVersion;/);
+  assert.match(appJs, /if \(appState\.wsStateVersion === wsVerBefore\)/);
+  assert.match(appJs, /const passivelyRunning = Boolean\(appState\.session\?\.running\) \|\| \/已有任务正在执行\/\.test\(ev\.message \|\| ""\);/);
 });

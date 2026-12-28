@@ -24,7 +24,7 @@ class CliApprovalTests(TestCase):
         with (
             TemporaryDirectory() as root,
             patch.object(Path, "home", return_value=Path(root)),
-            patch.dict(os.environ, {"HYDRA_TEST_KEY": "fake"}),
+            patch.object(os, "environ", os.environ | {"HYDRA_TEST_KEY": "fake"}),
         ):
             config = parse_config({
                 "working_directory": root,

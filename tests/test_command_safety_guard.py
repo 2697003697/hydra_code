@@ -199,6 +199,13 @@ class CommandGuardP1PreviewAndGitSafetyTests(IsolatedAsyncioTestCase):
         d_clean, p_clean = preview_command_impact("git clean -fd", str(self.root))
         self.assertTrue(any("git clean -n" in line for line in d_clean))
         self.assertTrue(any("untracked_junk.txt" in txt for txt, _ in p_clean))
+        for opts in ("-fd --quiet", "-fdq", "-q -fd"):
+            with self.subTest(opts=opts):
+                self.assertEqual(
+                    preview_command_impact(f"git clean {opts}", str(self.root)),
+                    (d_clean, p_clean),
+                )
+                self.assertTrue((self.root / "untracked_junk.txt").exists())
 
         d_reset, p_reset = preview_command_impact("git reset --hard", str(self.root))
         self.assertTrue(any("git status" in line for line in d_reset))

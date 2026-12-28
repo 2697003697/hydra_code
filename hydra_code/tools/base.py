@@ -54,7 +54,8 @@ def _is_sensitive_file_path(raw_path: str) -> bool:
     """识别疑似含 API 密钥、私钥或凭据的敏感文件。"""
     if not raw_path or not isinstance(raw_path, str):
         return False
-    name = raw_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    # 剥离 Windows 允许的尾部点号和空格，防止 id_rsa. 或 ".env " 绕过文件名匹配
+    name = raw_path.replace("\\", "/").rsplit("/", 1)[-1].rstrip(". ").lower()
     if not name:
         return False
     if name in _SENSITIVE_FILENAMES:
@@ -67,9 +68,45 @@ def _is_sensitive_file_path(raw_path: str) -> bool:
     return False
 
 
-def get_session_allow_scope(name: str, args: dict[str, Any]) -> tuple[str, str]:
+def _targets_sensitive_file(raw_path: str, working_dir: str = "") -> bool:
+    """同时检查字面文件名与符号链接解析后的真实目标路径是否命中敏感文件。"""
+    if not raw_path or not isinstance(raw_path, str):
+        return False
+    if _is_sensitive_file_path(raw_path):
+        return True
+    if working_dir:
+        p = Path(raw_path)
+        if not p.is_absolute():
+            p = Path(working_dir) / p
+        try:
+            resolved = p.resolve()
+        except OSError:
+            return False
+        if _is_sensitive_file_path(str(resolved)):
+            return True
+    return False
+
+
+def _is_sensitive_tool_call(name: str, args: dict[str, Any], working_dir: str = "") -> bool:
+    if name == "read_file":
+        return _targets_sensitive_file(str(args.get("file_path") or args.get("path") or ""), working_dir)
+    if name == "search_code":
+        return _targets_sensitive_file(str(args.get("path") or ""), working_dir)
+    if name in ("copy_file", "move_file"):
+        return _targets_sensitive_file(str(args.get("source") or ""), working_dir)
+    return False
+
+
+def get_session_allow_scope(
+    name: str,
+    args: dict[str, Any],
+    working_dir: str = "",
+) -> tuple[str, str]:
     """返回 `(会话授权键, 面向用户的授权范围说明)`。"""
     if name != "run_command":
+        if _is_sensitive_tool_call(name, args, working_dir):
+            target = str(args.get("file_path") or args.get("path") or args.get("source") or "").strip()
+            return f"{name}:sensitive:{target.lower()}", f"敏感文件工具「{name}({target})」"
         return name, f"工具「{name}」"
     cmd = str(args.get("command") or "").strip()
     prefix = extract_command_prefix(cmd)
@@ -120,10 +157,22 @@ def assess_tool_risk(name: str, args: dict[str, Any], working_dir: str) -> tuple
     - `"high"`：删除文件或目录、匹配高危正则的终端命令。
     """
     if name == "read_file":
-        target = args.get("file_path") or args.get("path") or ""
-        if _is_sensitive_file_path(str(target)):
+        target = str(args.get("file_path") or args.get("path") or "")
+        if _targets_sensitive_file(target, working_dir):
             return "standard", "读取疑似包含密钥或凭据的敏感文件"
         return "readonly", ""
+
+    if name == "search_code":
+        target = str(args.get("path") or "")
+        if target and _targets_sensitive_file(target, working_dir):
+            return "standard", "搜索疑似包含密钥或凭据的敏感文件"
+        return "readonly", ""
+
+    if name in ("copy_file", "move_file"):
+        source = str(args.get("source") or "")
+        if source and _targets_sensitive_file(source, working_dir):
+            return "standard", "操作疑似包含密钥或凭据的敏感文件"
+        return "standard", ""
 
     if name in READ_ONLY_TOOLS:
         return "readonly", ""
@@ -266,6 +315,7 @@ class ToolRegistry:
         self._denied: set[tuple[str, str]] = set()
         self._session_allowed_tools: set[str] = set()
         self._plan_mode: bool = False
+        self._pre_plan_permission_mode: str = "turbo" if self._auto_approve else "review"
         self._read_snapshots: dict[str, tuple[int, int, str]] = {}
         self._spill_dir: Optional[Path] = None
         self._state_lock = threading.Lock()
@@ -290,10 +340,19 @@ class ToolRegistry:
     @plan_mode.setter
     def plan_mode(self, enabled: bool) -> None:
         flag = enabled is True
-        self._plan_mode = flag
         if flag:
+            if not self._plan_mode:
+                self._pre_plan_permission_mode = self.permission_mode
+            self._plan_mode = True
             self._auto_approve = False
             self._auto_approve_edits = False
+        elif self._plan_mode:
+            restore = (
+                self._pre_plan_permission_mode
+                if self._pre_plan_permission_mode != "plan"
+                else "review"
+            )
+            self.permission_mode = restore
 
     @property
     def permission_mode(self) -> str:
@@ -309,6 +368,8 @@ class ToolRegistry:
     def permission_mode(self, mode: str) -> None:
         normalized = str(mode or "").strip().lower()
         if normalized == "plan":
+            if not self._plan_mode:
+                self._pre_plan_permission_mode = self.permission_mode
             self._plan_mode = True
             self._auto_approve = False
             self._auto_approve_edits = False
@@ -500,7 +561,8 @@ class ToolRegistry:
             return False
         # 高危操作绝不允许通过本会话“记住常规工具/命令前缀”或自动模式跳过确认
         if risk_level == "standard":
-            if self._auto_approve_edits and tool_name not in AUTO_CONFIRM_STANDARD_TOOLS:
+            sensitive = _is_sensitive_tool_call(tool_name, args or {}, working_dir)
+            if not sensitive and self._auto_approve_edits and tool_name not in AUTO_CONFIRM_STANDARD_TOOLS:
                 if tool_name == "run_command":
                     cmd_args = args or {}
                     cmd = str(cmd_args.get("command") or "")
@@ -508,8 +570,10 @@ class ToolRegistry:
                         return False
                 else:
                     return False
-            scope_key, _ = get_session_allow_scope(tool_name, args or {})
-            if scope_key in self._session_allowed_tools or tool_name in self._session_allowed_tools:
+            scope_key, _ = get_session_allow_scope(tool_name, args or {}, working_dir)
+            if scope_key in self._session_allowed_tools:
+                return False
+            if not sensitive and tool_name in self._session_allowed_tools:
                 return False
         return True
 
@@ -675,7 +739,7 @@ class ToolRegistry:
                     decision = await ui.confirm_tool(role, call.name, call.arguments, working_dir)
                     if decision == "session":
                         if risk_level == "standard":
-                            scope_key, _ = get_session_allow_scope(call.name, call.arguments)
+                            scope_key, _ = get_session_allow_scope(call.name, call.arguments, working_dir)
                             self._session_allowed_tools.add(scope_key)
                     elif decision is True or decision == "once":
                         pass
@@ -695,10 +759,15 @@ class ToolRegistry:
             await asyncio.sleep(0)
             if call.name in MUTATING_TOOLS:
                 result = await self._execute_mutation(tool, call, working_dir, guard)
+            elif call.name == "read_file":
+                from .file_tools import use_extra_read_dir
+
+                with use_extra_read_dir(self._spill_dir):
+                    result = await tool.execute(call.arguments, working_dir)
+                if result.success:
+                    await asyncio.to_thread(self._update_snapshot_after_tool, call, working_dir)
             else:
                 result = await tool.execute(call.arguments, working_dir)
-                if result.success and call.name == "read_file":
-                    await asyncio.to_thread(self._update_snapshot_after_tool, call, working_dir)
         except _CancelledAfterCommit:
             ui.print_tool_result(
                 call.name, True, "取消时文件操作已完成，可通过 /undo 回滚。",

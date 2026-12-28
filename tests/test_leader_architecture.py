@@ -342,7 +342,7 @@ class LeaderArchitectureTests(IsolatedAsyncioTestCase):
             "roles": {"chat": "m-fast", "fast": "m-fast", "opus": "m-opus"},
         })
         with (
-            patch.dict(os.environ, {"HYDRA_TEST_KEY": "test-key"}),
+            patch.object(os, "environ", os.environ | {"HYDRA_TEST_KEY": "test-key"}),
             patch("hydra_code.orchestration.coordinator.create_client"),
         ):
             coordinator = DynamicCoordinator(config, str(self.root))

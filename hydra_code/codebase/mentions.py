@@ -113,13 +113,14 @@ def expand_at_mentions(
             attached_meta.append((rel, "超出预算"))
             continue
 
+        limit = min(max_file_chars, remaining)
         try:
             encoding, _ = detect_text_encoding(target)
-            content = target.read_text(encoding=encoding, errors="replace")
+            with open(target, "r", encoding=encoding, errors="replace") as f:
+                content = f.read(limit + 1)
         except OSError:
             continue
 
-        limit = min(max_file_chars, remaining)
         truncated = False
         if len(content) > limit:
             content = content[:limit] + "\n...（内容已按上下文预算截断）"

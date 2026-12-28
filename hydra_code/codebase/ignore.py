@@ -21,6 +21,33 @@ DEFAULT_IGNORE_DIRS = frozenset({
 })
 
 
+def _translate_glob_char_class(pattern: str, start: int) -> tuple[str, int]:
+    """安全转换 glob 字符类 `[...]`，非法语法或反向区间退回字面转义避免抛 re.error。"""
+    length = len(pattern)
+    j = start + 1
+    if j >= length:
+        return re.escape("["), start + 1
+    negate = pattern[j] in ("!", "^")
+    if negate:
+        j += 1
+    if j < length and pattern[j] == "]":
+        j += 1
+    end = pattern.find("]", j)
+    if end == -1:
+        return re.escape("["), start + 1
+    inner = pattern[start + 1 : end]
+    if negate:
+        inner = "^" + inner[1:]
+    # 转义反斜杠与左方括号，防止 Python 3.13 嵌套字符集警告或正则编译异常
+    escaped_inner = inner.replace("\\", "\\\\").replace("[", "\\[")
+    expr = f"[{escaped_inner}]"
+    try:
+        re.compile(expr)
+    except re.error:
+        return re.escape("["), start + 1
+    return expr, end + 1
+
+
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     """将简化 gitignore 通配符（支持 *、?、**）编译为正则。"""
     regex_parts: list[str] = []
@@ -43,18 +70,15 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
             regex_parts.append("[^/]")
             i += 1
         elif ch == "[":
-            end = pattern.find("]", i + 1)
-            if end == -1:
-                regex_parts.append(re.escape(ch))
-                i += 1
-            else:
-                group = pattern[i:end + 1].replace("\\", "\\\\")
-                regex_parts.append(group)
-                i = end + 1
+            piece, i = _translate_glob_char_class(pattern, i)
+            regex_parts.append(piece)
         else:
             regex_parts.append(re.escape(ch))
             i += 1
-    return re.compile("^" + "".join(regex_parts) + "$")
+    try:
+        return re.compile("^" + "".join(regex_parts) + "$")
+    except re.error:
+        return re.compile("^" + re.escape(pattern) + "$")
 
 
 class _GitIgnoreRule:
@@ -69,29 +93,13 @@ class _GitIgnoreRule:
         self._has_wildcards = any(c in pattern for c in "*?[")
 
     def matches(self, rel_posix: str, is_dir: bool) -> bool:
+        # is_ignored 已按规则顺序检查过每层父目录。此处仅匹配当前目录项，
+        # 否则先忽略再放行的父目录会被正向规则再次命中。
         if self.dir_only and not is_dir:
-            # 目录规则也会屏蔽该目录下的所有子路径
-            parts = rel_posix.split("/")[:-1]
-            if not parts:
-                return False
-            if self.anchored:
-                return any(
-                    self._match_target("/".join(parts[:idx + 1]))
-                    for idx in range(len(parts))
-                )
-            return any(self._match_name(p) for p in parts)
-
+            return False
         if self.anchored:
             return self._match_target(rel_posix)
-
-        name = rel_posix.rsplit("/", 1)[-1]
-        if self._match_name(name):
-            return True
-        if is_dir:
-            return False
-        # 非锚定规则也检查是否匹配任意父目录名称（等价于忽略该目录）
-        parent_parts = rel_posix.split("/")[:-1]
-        return any(self._match_name(p) for p in parent_parts)
+        return self._match_name(rel_posix.rsplit("/", 1)[-1])
 
     def _match_target(self, target: str) -> bool:
         return bool(self._regex.match(target))

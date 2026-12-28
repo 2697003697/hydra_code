@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field as dataclass_field
 import json
+import math
 import re
 from typing import Any, Optional
 
@@ -46,7 +47,61 @@ PROTECTED_REQUEST_KEYS: frozenset[str] = frozenset({
     "n",
     "stop",
     "response_format",
+    "timeout",
+    "extra_headers",
+    "extra_query",
 })
+
+# AsyncCompletions.create 无 **kwargs，只有 SDK 显式支持的思考键可直接放顶层，其余经 extra_body 合并到请求体顶层
+_SDK_TOP_LEVEL_REASONING_KEYS: frozenset[str] = frozenset({"reasoning_effort"})
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"思考参数不支持非有限数值常量：{token}")
+
+
+def _reject_non_finite_obj(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("思考参数数值不能为 NaN 或 Infinity。")
+    if isinstance(value, dict):
+        return {k: _reject_non_finite_obj(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_reject_non_finite_obj(v) for v in value]
+    return deepcopy(value)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """按顶层逗号拆分表达式，忽略引号及 `{}` / `[]` 嵌套内部的逗号。"""
+    parts: list[str] = []
+    start = 0
+    brace_depth = 0
+    bracket_depth = 0
+    in_quote = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch == "," and brace_depth == 0 and bracket_depth == 0:
+            parts.append(text[start:idx])
+            start = idx + 1
+    parts.append(text[start:])
+    return parts
 
 _FIELD_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _REASONING_EFFORT_OVERRIDE: ContextVar[Optional[str]] = ContextVar(
@@ -202,6 +257,10 @@ def normalize_reasoning_effort(raw: Any, *, strict: bool = False) -> Optional[st
         if strict:
             raise ValueError("思考强度不能为布尔值，请使用 off/low/medium/high/xhigh/max 或自定义字符串。")
         return None
+    if isinstance(raw, float) and not math.isfinite(raw):
+        if strict:
+            raise ValueError("思考强度数值不能为 NaN 或 Infinity。")
+        return None
     if isinstance(raw, (int, float)):
         raw = str(raw)
     if not isinstance(raw, str):
@@ -218,6 +277,14 @@ def normalize_reasoning_effort(raw: Any, *, strict: bool = False) -> Optional[st
     lower = cleaned.lower()
     if lower in STANDARD_REASONING_LEVELS:
         return lower
+    # 自定义默认强度和角色覆盖也会在构造请求时按 JSON 值解析。
+    if cleaned[0] in "-0123456789[{":
+        try:
+            parse_reasoning_value(cleaned)
+        except ValueError:
+            if strict:
+                raise
+            return None
     return cleaned
 
 
@@ -247,19 +314,27 @@ def validate_reasoning_field(field_path: Optional[str], *, required: bool = Fals
 
 def parse_reasoning_value(raw: Any) -> Any:
     """将表单或命令行传入的档位值解析为 bool/int/float/dict/list/str/None。"""
-    if raw is None or isinstance(raw, (bool, int, float, dict, list)):
-        return deepcopy(raw)
+    if raw is None or isinstance(raw, (bool, int)):
+        return raw
+    if isinstance(raw, (float, dict, list)):
+        return _reject_non_finite_obj(raw)
     if not isinstance(raw, str):
         return str(raw)
     text = raw.strip()
     if not text:
         return None
     try:
-        parsed = json.loads(text)
-    except (ValueError, TypeError):
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError:
         return text
+    except ValueError:
+        # 单独的 NaN 等字样可作为厂商字符串，结构化参数内的非法数值须拒绝。
+        if text in ("NaN", "Infinity", "-Infinity"):
+            return text
+        raise
     if parsed is None or isinstance(parsed, (bool, int, float, dict, list)):
-        return parsed
+        # JSON 数字指数溢出不经过 parse_constant，仍须递归校验。
+        return _reject_non_finite_obj(parsed)
     return text
 
 
@@ -430,7 +505,7 @@ def resolve_reasoning_injection(
             return {}, {}, meta
         for k, v in value.items():
             key = str(k).strip()
-            if not key or key in PROTECTED_REQUEST_KEYS:
+            if not key or key == "extra_body" or key in PROTECTED_REQUEST_KEYS:
                 continue
             extra_body[key] = deepcopy(v)
         meta["extra_keys"] = list(extra_body.keys())
@@ -445,11 +520,12 @@ def resolve_reasoning_injection(
     if parts[0] in PROTECTED_REQUEST_KEYS:
         meta["omitted"] = True
         return {}, {}, meta
-    if len(parts) == 1:
+    if len(parts) == 1 and parts[0] in _SDK_TOP_LEVEL_REASONING_KEYS:
         top_level[parts[0]] = deepcopy(value)
-    else:
-        _set_nested(top_level, parts, value)
-    meta["top_keys"] = [parts[0]]
+        meta["top_keys"] = [parts[0]]
+        return top_level, extra_body, meta
+    _set_nested(extra_body, parts, value)
+    meta["extra_keys"] = [parts[0]]
     return top_level, extra_body, meta
 
 
@@ -489,7 +565,7 @@ def parse_cli_think_spec(
     # 整体是 JSON 对象时直接视为统一自定义值，避免内部逗号被拆分
     if cleaned.startswith("{"):
         try:
-            json.loads(cleaned)
+            json.loads(cleaned, parse_constant=_reject_json_constant)
             return True, normalize_reasoning_effort(cleaned, strict=True), {}
         except ValueError as exc:
             raise ValueError(f"无效的 JSON 思考强度参数：{exc}")
@@ -499,7 +575,7 @@ def parse_cli_think_spec(
     role_overrides: dict[str, Optional[str]] = {}
     valid_set = {r.lower() for r in valid_roles}
 
-    for token in cleaned.split(","):
+    for token in _split_top_level_commas(cleaned):
         part = token.strip()
         if not part:
             raise ValueError(f"思考强度表达式包含空项：{spec}")

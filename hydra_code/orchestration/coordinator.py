@@ -5,10 +5,11 @@ import inspect
 import json
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from rich.markup import escape
 
@@ -21,7 +22,7 @@ from .loop_guard import (
     is_interactive_terminal,
     resolve_max_turns,
 )
-from .utils import extract_json as _extract_json
+from .utils import did_command_actually_run, extract_json as _extract_json, fit_model_request
 from ..clients import BaseClient, Message, Role, ToolCall, ToolDefinition, create_client
 from ..codebase import WorkHistory, get_smart_context, load_project_instructions
 from ..config import Config
@@ -50,6 +51,7 @@ class ModelAgent:
     client: BaseClient
     max_tokens: Optional[int] = None
     description: str = ""
+    context_window: int = 64_000
 
 
 ROUTING_PROMPT = """你是任务路由分析助手，负责判断用户请求的复杂度、任务类型和建议执行策略：
@@ -159,6 +161,7 @@ class DynamicCoordinator:
         self.config = config
         self.working_dir = working_dir
         self.agents: dict[ModelRole, ModelAgent] = {}
+        self._bg_close_tasks: set[asyncio.Task[Any]] = set()
         self._session_reasoning_effort: Optional[str] = None
         self._session_role_reasoning_efforts: dict[str, str] = {}
         self.tool_registry = ToolRegistry(auto_approve=config.auto_approve, interactive=interactive)
@@ -179,9 +182,23 @@ class DynamicCoordinator:
         self._last_delegate: Optional[Any] = None
         self._own_error: Optional[str] = None
         self._call_error: Optional[str] = None
-        # 切换/恢复/清空会话时隔离旧检查点、读快照、落盘临时目录与任务清单
+        # 切换/恢复/清空会话时隔离旧检查点、读快照、授权缓存、后台任务、落盘临时目录与任务清单
         self.tool_registry.checkpoints.clear()
         self.tool_registry._read_snapshots.clear()
+        self.tool_registry._session_allowed_tools.clear()
+        self.tool_registry._denied.clear()
+        run_cmd_tool = self.tool_registry.get("run_command")
+        job_manager = getattr(run_cmd_tool, "job_manager", None)
+        if job_manager is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                old_jobs = job_manager.detach_jobs()
+                task = loop.create_task(job_manager.cleanup_all(old_jobs))
+                self._bg_close_tasks.add(task)
+                task.add_done_callback(self._bg_close_tasks.discard)
+            except RuntimeError:
+                if hasattr(job_manager, "stop_all_sync"):
+                    job_manager.stop_all_sync()
         self.tool_registry.cleanup_spill_dir()
         self.tool_registry.reset_todo()
 
@@ -206,22 +223,43 @@ class DynamicCoordinator:
             except Exception:
                 pass
 
+    def _schedule_close_clients(self, clients: list[Any]) -> None:
+        if not clients:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self._close_clients(clients))
+            self._bg_close_tasks.add(task)
+            task.add_done_callback(self._bg_close_tasks.discard)
+        except RuntimeError:
+            asyncio.run(self._close_clients(clients))
+
     async def aclose(self) -> None:
         """关闭当前全部模型客户端、后台命令与工具落盘资源。"""
         await self._close_clients([agent.client for agent in self.agents.values()])
+        pending_closes = list(self._bg_close_tasks)
+        if pending_closes:
+            await asyncio.gather(*pending_closes, return_exceptions=True)
         await self.tool_registry.aclose()
 
-    def reload_agents(self):
-        """根据当前配置就地重建模型客户端，并异步释放旧连接池。"""
+    @contextmanager
+    def stage_agents(self, candidate: Config) -> Iterator[None]:
+        """先构建候选客户端，仅在调用方成功提交配置后切换。"""
+        new_agents = self._build_agents(candidate)
+        try:
+            yield
+        except BaseException:
+            self._schedule_close_clients([agent.client for agent in new_agents.values()])
+            raise
         old_clients = [agent.client for agent in self.agents.values()]
         self.agents.clear()
-        self._setup_agents()
-        if old_clients:
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._close_clients(old_clients))
-            except RuntimeError:
-                pass
+        self.agents.update(new_agents)
+        self._schedule_close_clients(old_clients)
+
+    def reload_agents(self) -> None:
+        """按已经生效的配置重建客户端。"""
+        with self.stage_agents(self.config):
+            pass
     
     def apply_reasoning_overrides(
         self,
@@ -242,34 +280,45 @@ class DynamicCoordinator:
             )
             setter(resolved["effective_effort"])
 
+    def _build_agents(self, config: Config) -> dict[ModelRole, ModelAgent]:
+        built: dict[ModelRole, ModelAgent] = {}
+        try:
+            for role in ModelRole:
+                api_key, base_url, model_name, provider, max_tokens = config.get_role_config(role.value)
+                if api_key and base_url and model_name:
+                    resolved = config.resolve_role_reasoning_state(
+                        role.value,
+                        session_effort=self._session_reasoning_effort,
+                        session_role_efforts=self._session_role_reasoning_efforts,
+                    )
+                    client = create_client(
+                        api_key=api_key,
+                        base_url=base_url,
+                        model_name=model_name,
+                        provider=provider,
+                        request_timeout=config.get_role_timeout(role.value),
+                        api_version=config.get_role_api_version(role.value),
+                        reasoning_profile=config.get_role_reasoning_profile(role.value),
+                        reasoning_effort=resolved["effective_effort"],
+                        reasoning_fallback_effort=None,
+                    )
+                    built[role] = ModelAgent(
+                        role=role,
+                        model_name=model_name,
+                        client=client,
+                        max_tokens=max_tokens,
+                        description=config.get_role_description(role.value),
+                        context_window=config.get_role_context_window(role.value),
+                    )
+            return built
+        except Exception:
+            self._schedule_close_clients([agent.client for agent in built.values()])
+            raise
+
     def _setup_agents(self):
-        for role in ModelRole:
-            api_key, base_url, model_name, provider, max_tokens = self.config.get_role_config(role.value)
-            
-            if api_key and base_url and model_name:
-                resolved = self.config.resolve_role_reasoning_state(
-                    role.value,
-                    session_effort=self._session_reasoning_effort,
-                    session_role_efforts=self._session_role_reasoning_efforts,
-                )
-                client = create_client(
-                    api_key=api_key,
-                    base_url=base_url,
-                    model_name=model_name,
-                    provider=provider,
-                    request_timeout=self.config.get_role_timeout(role.value),
-                    api_version=self.config.get_role_api_version(role.value),
-                    reasoning_profile=self.config.get_role_reasoning_profile(role.value),
-                    reasoning_effort=resolved["effective_effort"],
-                    reasoning_fallback_effort=None,
-                )
-                self.agents[role] = ModelAgent(
-                    role=role,
-                    model_name=model_name,
-                    client=client,
-                    max_tokens=max_tokens,
-                    description=self.config.get_role_description(role.value),
-                )
+        built = self._build_agents(self.config)
+        self.agents.clear()
+        self.agents.update(built)
 
     async def _analyze_request(self, text: str, memory_context: str = "") -> RoutingResult:
         """使用 Fast 或 Pro 静默分析请求复杂度、领域、意图与建议策略。"""
@@ -500,6 +549,7 @@ class DynamicCoordinator:
         
         messages = [Message(role=Role.SYSTEM, content=system_prompt)]
         messages.extend(history_msgs)
+        task_index = len(messages)
         messages.append(Message(role=Role.USER, content=question))
         
         tools = self.tool_registry.get_all_definitions()
@@ -509,6 +559,7 @@ class DynamicCoordinator:
         max_limit = resolve_max_turns(raw_max_turns, interactive=eff_interactive)
         loop_detector = LoopDetector()
         pending_nudge: Optional[str] = None
+        transient_messages: Optional[list[Message]] = None
         wrapping_up = False
         step = 0
         had_successful_tool = False
@@ -520,16 +571,20 @@ class DynamicCoordinator:
             "write_file", "edit_file", "delete_file", "move_file", "copy_file", "create_directory",
         })
 
-        while max_limit is None or step < max_limit:
+        while max_limit is None or step < max_limit or wrapping_up:
             step += 1
             request_tools = [] if wrapping_up else tools
-            if pending_nudge:
+            if transient_messages:
+                request_messages = list(messages) + transient_messages
+                transient_messages = None
+            elif pending_nudge:
                 request_messages = list(messages) + [Message(role=Role.USER, content=pending_nudge)]
                 pending_nudge = None
             else:
                 request_messages = messages
-
-            response = await self._call_agent_with_tools(agent, request_messages, request_tools)
+            response = await self._call_agent_with_tools(
+                agent, request_messages, request_tools, task_index=task_index,
+            )
             if self._call_error:
                 self._own_error = f"模型 {agent.role.value} 调用出错：{self._call_error}"
                 return response.content or self._own_error
@@ -538,7 +593,6 @@ class DynamicCoordinator:
                     return last_reply_text or "已完成工具执行。"
                 self._own_error = "模型返回了空响应，请重试。"
                 return self._own_error
-            messages.append(response)
             if response.content and response.content.strip():
                 last_reply_text = response.content
 
@@ -555,11 +609,19 @@ class DynamicCoordinator:
                     and (max_limit is None or step < max_limit)
                 ):
                     verification_nudged = True
-                    pending_nudge = build_verify_after_edit_nudge(mutated_code_files)
+                    transient_messages = [
+                        response,
+                        Message(
+                            role=Role.USER,
+                            content=build_verify_after_edit_nudge(mutated_code_files),
+                        ),
+                    ]
                     continue
+                messages.append(response)
                 if self._last_streamed and final:
                     self.last_result_displayed = True
                 return final
+            messages.append(response)
 
             any_succeeded = False
             any_mutated = False
@@ -567,6 +629,8 @@ class DynamicCoordinator:
                 response.tool_calls, self.working_dir, role=agent.role.value
             )
             for tool_call, result in zip(response.tool_calls, results):
+                if tool_call.name == "run_command" and did_command_actually_run(tool_call, result):
+                    code_mutated_since_last_cmd = False
                 if result.success:
                     any_succeeded = True
                     had_successful_tool = True
@@ -614,7 +678,6 @@ class DynamicCoordinator:
                             if src:
                                 self.work_history.add_file_deleted(src)
                     elif tool_call.name == "run_command":
-                        code_mutated_since_last_cmd = False
                         if self.work_history:
                             self.work_history.add_command(args.get("command", ""))
                 messages.append(result.to_message(tool_call.id))
@@ -684,12 +747,17 @@ class DynamicCoordinator:
         return ""
     
     async def _call_agent_with_tools(
-        self, agent: ModelAgent, messages: list[Message], tools: list[ToolDefinition]
+        self, agent: ModelAgent, messages: list[Message], tools: list[ToolDefinition],
+        *, task_index: int = 1,
     ) -> Message:
-        stats.record_call(role=agent.role.value)
         self._last_streamed = False
         self._call_error = None
         try:
+            messages, max_tokens = fit_model_request(
+                messages, tools, self.config.get_role_context_window(agent.role.value),
+                agent.max_tokens or self.config.max_tokens, task_index=task_index,
+            )
+            stats.record_call(role=agent.role.value)
             with ui.create_live_session() as session:
                 def on_content(c: str):
                     if c:
@@ -699,7 +767,7 @@ class DynamicCoordinator:
                 response = await agent.client.chat_stream(
                     messages=messages,
                     tools=tools,
-                    max_tokens=agent.max_tokens or self.config.max_tokens,
+                    max_tokens=max_tokens,
                     temperature=self.config.temperature,
                     on_content=on_content,
                     on_thinking=lambda t: session.update_thinking(t),
@@ -720,10 +788,12 @@ class DynamicCoordinator:
         *,
         use_live_stream: bool = True,
     ) -> str:
-        tokens = max_tokens or agent.max_tokens or self.config.max_tokens
-        stats.record_call(role=agent.role.value)
-        
         try:
+            messages, tokens = fit_model_request(
+                messages, [], self.config.get_role_context_window(agent.role.value),
+                max_tokens or agent.max_tokens or self.config.max_tokens,
+            )
+            stats.record_call(role=agent.role.value)
             if use_live_stream:
                 with ui.create_live_session() as session:
                     response = await agent.client.chat_stream(

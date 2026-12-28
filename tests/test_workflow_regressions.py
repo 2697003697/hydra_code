@@ -347,7 +347,9 @@ class WebChecks(TemporaryWorkspace, unittest.TestCase):
         old_id = session.session_id
         self.assertIsNotNone(session.save_to_store())
         self.client.post("/api/session/new").raise_for_status()
-        stats.record_call("fast")
+        with self.state.session.usage.activate():
+            stats.record_call("fast")
+        self.assertEqual(self.client.get("/api/stats").json()["session"]["total_calls"], 1)
         res = self.client.post(f"/api/sessions/{old_id}/resume", json={})
         res.raise_for_status()
         self.assertEqual(res.json()["state"]["stats"]["total_calls"], 0)

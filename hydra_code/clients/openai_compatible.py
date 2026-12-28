@@ -7,6 +7,7 @@ import asyncio
 import json
 import random
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Optional
@@ -25,6 +26,18 @@ from ..reasoning import (
 
 
 DEFAULT_AZURE_API_VERSION = "2024-05-01-preview"
+
+
+@dataclass
+class _StreamCall:
+    order: int
+    index: Optional[int] = None
+    id: str = ""
+    name: str = ""
+    arguments: str = ""
+
+    def sort_key(self) -> tuple[int, int]:
+        return (self.index if self.index is not None else self.order, self.order)
 
 
 class OpenAICompatibleClient(BaseClient):
@@ -70,12 +83,14 @@ class OpenAICompatibleClient(BaseClient):
                 azure_endpoint=base_url,
                 api_version=self.api_version,
                 http_client=self._http_client,
+                max_retries=0,
             )
         else:
             self._client = AsyncOpenAI(
                 api_key=api_key,
                 base_url=base_url,
                 http_client=self._http_client,
+                max_retries=0,
             )
 
     async def aclose(self) -> None:
@@ -95,8 +110,11 @@ class OpenAICompatibleClient(BaseClient):
             pass
 
     def set_reasoning_effort(self, effort: Optional[str]) -> None:
-        """原地更新客户端默认思考强度，无需重建 HTTP 连接池。"""
+        """原地更新客户端默认思考强度并清除历史降级状态，无需重建 HTTP 连接池。"""
         self.reasoning_effort = normalize_reasoning_effort(effort)
+        self._reasoning_disabled = False
+        self._supports_enable_thinking = True
+        self._downgraded_high_efforts.clear()
 
     def _strip_reasoning_kwargs(self, kwargs: dict[str, Any], meta: dict[str, Any]) -> None:
         for key in meta.get("top_keys") or ():
@@ -164,15 +182,19 @@ class OpenAICompatibleClient(BaseClient):
             return empty_meta
 
         meta["from_override"] = from_override
+        merged_extra = dict(extra_body) if extra_body else {}
         applied_top: list[str] = []
         for k, v in top_level.items():
-            kwargs[k] = v
-            applied_top.append(k)
+            if k == "reasoning_effort":
+                kwargs[k] = v
+                applied_top.append(k)
+            else:
+                merged_extra[k] = v
         applied_extra: list[str] = []
-        if extra_body:
+        if merged_extra:
             existing_extra = kwargs.get("extra_body")
             merged = dict(existing_extra) if isinstance(existing_extra, dict) else {}
-            for k, v in extra_body.items():
+            for k, v in merged_extra.items():
                 merged[k] = v
                 applied_extra.append(k)
             kwargs["extra_body"] = merged
@@ -201,7 +223,8 @@ class OpenAICompatibleClient(BaseClient):
     @staticmethod
     def _unique_call_id(raw_id: Any, idx: int, seen: set[str]) -> str:
         """生成单次助手响应内非空且唯一的工具调用 ID。"""
-        base = str(raw_id).strip() if raw_id else f"call_{idx}"
+        cleaned = str(raw_id).strip() if raw_id is not None else ""
+        base = cleaned or f"call_{idx}"
         call_id = base
         suffix = idx
         while call_id in seen:
@@ -366,6 +389,14 @@ class OpenAICompatibleClient(BaseClient):
             )
         )
 
+    @staticmethod
+    def _should_downgrade_high_effort(err_text: str, eff: str, injected_keys: list[str]) -> bool:
+        if eff not in ("xhigh", "max"):
+            return False
+        if eff == "xhigh" and "xhigh" in err_text:
+            return True
+        return any(tok in err_text for tok in (*injected_keys, "reasoning", "effort", "thinking") if tok)
+
     async def _create_with_retry(
         self,
         kwargs: dict[str, Any],
@@ -407,12 +438,8 @@ class OpenAICompatibleClient(BaseClient):
                     ]
                     field_tail = str(meta.get("field") or "").split(".")[-1].lower()
                     if (
-                        eff in ("xhigh", "max")
-                        and not downgraded_this_call
-                        and any(
-                            tok in lower_err
-                            for tok in (*injected_keys, "reasoning", "effort", "enum", "invalid", "xhigh", "max")
-                        )
+                        not downgraded_this_call
+                        and self._should_downgrade_high_effort(lower_err, eff, injected_keys)
                     ):
                         downgraded_this_call = True
                         self._strip_reasoning_kwargs(kwargs, meta)
@@ -430,10 +457,10 @@ class OpenAICompatibleClient(BaseClient):
                         match_tokens.add(field_tail)
                     if any(tok in lower_err for tok in match_tokens if tok):
                         self._strip_reasoning_kwargs(kwargs, meta)
-                        if "enable_thinking" in injected_keys:
-                            self._supports_enable_thinking = False
-                        # off 档位拒绝（如接口不支持 reasoning_effort="none"）不应永久禁用后续高档位
-                        if eff != "off":
+                        # off 档位或临时覆盖（路由/压缩）被拒时只剥离当次参数，不污染后续常规请求
+                        if eff != "off" and not meta.get("from_override"):
+                            if "enable_thinking" in injected_keys:
+                                self._supports_enable_thinking = False
                             self._reasoning_disabled = True
                         meta = None
                         continue
@@ -545,83 +572,124 @@ class OpenAICompatibleClient(BaseClient):
 
         content_parts: list[str] = []
         thinking_parts: list[str] = []
-        tool_calls_map: dict[int, dict[str, Any]] = {}
+        slots: list[_StreamCall] = []
+        by_index: dict[int, _StreamCall] = {}
+        by_id: dict[str, _StreamCall] = {}
+        by_pair: dict[tuple[int, str], _StreamCall] = {}
+        last_call: Optional[_StreamCall] = None
         stream_usage: Optional[TokenUsage] = None
         last_yield = time.monotonic()
 
-        async for chunk in stream:
-            now = time.monotonic()
-            # TCP 突发到达多个 SSE 分片时定期让出事件循环，避免饿死 WebSocket 发送协程
-            if now - last_yield >= 0.015:
-                await asyncio.sleep(0)
-                last_yield = time.monotonic()
-            chunk_usage = getattr(chunk, "usage", None)
-            if chunk_usage is not None:
-                parsed_usage = self._extract_usage(chunk_usage)
-                if parsed_usage is not None:
-                    stream_usage = parsed_usage
-            if not chunk.choices:
-                continue
+        def _incomplete(call: _StreamCall) -> bool:
+            return not call.arguments.strip() or self._parse_arguments(call.arguments)[1] is not None
 
-            delta = chunk.choices[0].delta
+        def _resolve_call(index: Optional[int], call_id: str) -> _StreamCall:
+            nonlocal last_call
+            if index is None:
+                call = by_id.get(call_id) if call_id else last_call
+            elif not call_id:
+                call = by_index.get(index)
+                # 有些服务仅在首片给 ID，后续才开始按序发送 index。
+                if call is None and 0 <= index < len(slots):
+                    pending = slots[index]
+                    if pending.index is None and _incomplete(pending):
+                        call = pending
+            else:
+                # 某些服务复用 index 或 ID，交错的分片必须优先按二者的组合续传。
+                call = by_pair.get((index, call_id))
+                if call is None:
+                    pending = by_id.get(call_id)
+                    if pending is not None and pending.index is None:
+                        # 首片可能缺少 index。已完整的调用不能和复用 ID 的新调用合并。
+                        if _incomplete(pending):
+                            call = pending
+                    indexed = by_index.get(index)
+                    if call is None and indexed is not None and not indexed.id:
+                        call = indexed
 
-            if hasattr(delta, 'reasoning_content') and delta.reasoning_content:
-                if on_thinking:
-                    on_thinking(delta.reasoning_content)
-                thinking_parts.append(delta.reasoning_content)
+            if call is None:
+                call = _StreamCall(order=len(slots))
+                slots.append(call)
+            if index is not None:
+                call.index = index
+            if call_id:
+                call.id = call_id
+            if call.index is not None:
+                by_index[call.index] = call
+                if call.id:
+                    by_pair[call.index, call.id] = call
+            if call.id:
+                by_id[call.id] = call
+            last_call = call
+            return call
 
-            if delta.content:
-                if on_content:
-                    on_content(delta.content)
-                content_parts.append(delta.content)
+        try:
+            async for chunk in stream:
+                now = time.monotonic()
+                # TCP 突发到达多个 SSE 分片时定期让出事件循环，避免饿死 WebSocket 发送协程
+                if now - last_yield >= 0.015:
+                    await asyncio.sleep(0)
+                    last_yield = time.monotonic()
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    parsed_usage = self._extract_usage(chunk_usage)
+                    if parsed_usage is not None:
+                        stream_usage = parsed_usage
+                if not chunk.choices:
+                    continue
 
-            if delta.tool_calls:
-                for tc in delta.tool_calls:
-                    if tc.index is not None:
-                        idx = int(tc.index)
-                    elif tc.id and not any(v["id"] == tc.id for v in tool_calls_map.values()):
-                        idx = len(tool_calls_map)
-                    else:
-                        idx = max(tool_calls_map.keys(), default=0)
-                    if idx not in tool_calls_map:
-                        tool_calls_map[idx] = {
-                            "id": "",
-                            "name": "",
-                            "arguments": "",
-                        }
-                    
-                    current_tool = tool_calls_map[idx]
-                    
-                    if tc.id:
-                        current_tool["id"] = tc.id
-                    
-                    if tc.function:
-                        if tc.function.name:
-                            name_announced = not current_tool["name"]
-                            current_tool["name"] = tc.function.name
-                            if name_announced and on_tool_update and not tc.function.arguments:
-                                on_tool_update(current_tool["name"], "")
-                        
-                        if tc.function.arguments:
-                            current_tool["arguments"] += tc.function.arguments
-                            if on_tool_update:
-                                # 传递当前工具名称和参数片段
-                                on_tool_update(current_tool["name"], tc.function.arguments)
+                delta = chunk.choices[0].delta
+
+                if hasattr(delta, 'reasoning_content') and delta.reasoning_content:
+                    if on_thinking:
+                        on_thinking(delta.reasoning_content)
+                    thinking_parts.append(delta.reasoning_content)
+
+                if delta.content:
+                    if on_content:
+                        on_content(delta.content)
+                    content_parts.append(delta.content)
+
+                if delta.tool_calls:
+                    for tc in delta.tool_calls:
+                        tc_id = str(tc.id).strip() if getattr(tc, "id", None) is not None else ""
+                        index = getattr(tc, "index", None)
+                        current_tool = _resolve_call(int(index) if index is not None else None, tc_id)
+
+                        if tc.function:
+                            if tc.function.name:
+                                if not current_tool.name:
+                                    current_tool.name = tc.function.name
+                                    if on_tool_update and not tc.function.arguments:
+                                        on_tool_update(current_tool.name, "")
+                                elif tc.function.name != current_tool.name:
+                                    current_tool.name += tc.function.name
+
+                            if tc.function.arguments:
+                                current_tool.arguments += tc.function.arguments
+                                if on_tool_update:
+                                    on_tool_update(current_tool.name, tc.function.arguments)
+        finally:
+            close_fn = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
 
         content = "".join(content_parts) or None
         reasoning_content = "".join(thinking_parts) or None
         tool_calls = []
-        
-        # 从 map 中构建最终的 tool_calls 列表
-        if tool_calls_map:
+
+        if slots:
             seen_ids: set[str] = set()
-            for idx in sorted(tool_calls_map.keys()):
-                tc_data = tool_calls_map[idx]
-                args, parse_error = self._parse_arguments(tc_data["arguments"])
-                
+            for idx, tc_data in enumerate(sorted(slots, key=_StreamCall.sort_key)):
+                args, parse_error = self._parse_arguments(tc_data.arguments)
                 tool_calls.append(ToolCall(
-                    id=self._unique_call_id(tc_data["id"], idx, seen_ids),
-                    name=tc_data["name"],
+                    id=self._unique_call_id(tc_data.id, idx, seen_ids),
+                    name=tc_data.name,
                     arguments=args,
                     parse_error=parse_error,
                 ))

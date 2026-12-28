@@ -148,7 +148,7 @@ class ReasoningConfigAndPersistenceTests(unittest.TestCase):
         self.work_dir = Path(self._tmp.name) / "work"
         self.home_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        self._env_patch = patch.dict(os.environ, {"HYDRA_HOME": str(self.home_dir)})
+        self._env_patch = patch.object(os, "environ", os.environ | {"HYDRA_HOME": str(self.home_dir)})
         self._env_patch.start()
 
     def tearDown(self):
@@ -334,7 +334,7 @@ class ReasoningClientFallbackTests(IsolatedAsyncioTestCase):
         seen_efforts: list[str | None] = []
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.dict(os.environ, {"TEST_KEY": "sk-dummy-1234"}),
+            patch.object(os, "environ", os.environ | {"TEST_KEY": "sk-dummy-1234"}),
             patch("hydra_code.orchestration.coordinator.create_client") as mock_create,
         ):
             from hydra_code.reasoning import get_reasoning_effort_override
@@ -418,7 +418,7 @@ class ReasoningCLITests(unittest.TestCase):
                 },
                 role_configs={"fast": RoleConfig(role="fast", use_model="ds")},
             )
-            with patch.dict(os.environ, {"HYDRA_HOME": str(home_dir), "TEST_KEY": "sk-test-1234"}):
+            with patch.object(os, "environ", os.environ | {"HYDRA_HOME": str(home_dir), "TEST_KEY": "sk-test-1234"}):
                 session = ChatSession(cfg, tmp, interactive=False)
                 cli._handle_model_think_command(cfg, session, ["ds", "preset", "custom"])
                 cli._handle_model_think_command(cfg, session, ["ds", "field", "extra_body.thinking"])

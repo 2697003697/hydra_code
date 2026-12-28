@@ -4,12 +4,16 @@ Hydra Code 的主 CLI 入口点。
 
 import argparse
 import asyncio
+import copy
 import getpass
 import json
+import locale
 import os
+import re
 import sys
 import time
-from contextlib import redirect_stdout
+import uuid
+from contextlib import nullcontext, redirect_stdout, suppress
 from io import StringIO
 from pathlib import Path
 
@@ -46,7 +50,7 @@ from .codebase import get_smart_context
 from .input_handler import build_prompt_message, create_prompt_session, is_prompt_toolkit_available
 from .orchestration import ModelRole, ROLE_PROFILES
 from . import __version__, session_store, stats
-from .credentials import credential_store
+from .credentials import _sanitize_key_id, credential_store
 from .ui import configure_console, console, ui
 
 # 记录原始 Prompt.ask 底层函数，避免 classmethod 每次绑定生成新对象且兼容测试 patch Prompt.ask
@@ -344,6 +348,15 @@ def show_model_reasoning_detail(config: Config, model_name: str) -> None:
     ))
 
 
+def _commit_model_config(config: Config, session: ChatSession, candidate: Config) -> None:
+    """提交模型和角色的副本，保留命令行补全器与当前会话共享的配置对象。"""
+    with session.coordinator.stage_agents(candidate):
+        save_config(candidate)
+        config.models = candidate.models
+        config.role_configs = candidate.role_configs
+    session.usage.configure_pricing(config.get_all_role_pricing())
+
+
 def _handle_model_think_command(config: Config, session: ChatSession, raw_args: list[str]) -> None:
     if not raw_args:
         console.print(
@@ -359,6 +372,8 @@ def _handle_model_think_command(config: Config, session: ChatSession, raw_args: 
         show_model_reasoning_detail(config, model_name)
         return
 
+    candidate = copy.deepcopy(config)
+    model = candidate.models[model_name]
     action = raw_args[1].lower()
     try:
         if action == "preset" and len(raw_args) == 3:
@@ -400,8 +415,7 @@ def _handle_model_think_command(config: Config, session: ChatSession, raw_args: 
         console.print(f"配置无效：{exc}", style="red", markup=False)
         return
 
-    save_config(config)
-    session.coordinator.reload_agents()
+    _commit_model_config(config, session, candidate)
     console.print(f"[green]已更新模型 '{model_name}' 的思考配置。[/green]")
     show_model_reasoning_detail(config, model_name)
 
@@ -446,6 +460,47 @@ def show_credentials_status(config: Config) -> None:
         return
     console.print(table)
     console.print("[dim]用法: /key status | /key set <model_name> | /key delete <model_name>[/dim]")
+
+
+def _is_secret_ref_shared(config: Config, ref: str) -> bool:
+    for profile in config.models.values():
+        if profile.api_key_ref == ref:
+            return True
+    for role_cfg in config.role_configs.values():
+        if role_cfg.api_key_ref == ref:
+            return True
+    return False
+
+
+def _stage_cli_secret(model_name: str, secret: str) -> str:
+    # 非 ASCII 模型名退回安全前缀，并附带随机后缀避免覆盖其他模型仍引用的旧密文
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", _sanitize_key_id(model_name)).strip("-.")
+    if not slug or not slug.isascii():
+        slug = "model"
+    return credential_store.set_secret(f"{slug}-{uuid.uuid4().hex[:8]}", secret)
+
+
+def _read_piped_stdin() -> str:
+    """读取管道输入，优先按 UTF-8 解码，失败时回退到系统首选编码。"""
+    try:
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None and hasattr(buf, "read"):
+            raw = buf.read()
+            if not raw:
+                return ""
+            try:
+                return raw.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                preferred = locale.getpreferredencoding(False) or "utf-8"
+                if preferred.lower() != "utf-8":
+                    try:
+                        return raw.decode(preferred).strip()
+                    except (LookupError, UnicodeDecodeError):
+                        pass
+                return raw.decode("utf-8", errors="replace").strip()
+        return sys.stdin.read().strip()
+    except (OSError, UnicodeError):
+        return ""
 
 
 def _create_session(
@@ -566,7 +621,6 @@ async def run_interactive(
     think_spec: str | None = None,
 ):
     """运行交互式命令行会话。"""
-    stats.reset_session_stats()
     working_dir = working_dir or (Path(config.working_directory) if config.working_directory else Path.cwd())
     session = _create_session(
         config,
@@ -628,334 +682,357 @@ async def run_interactive(
                     continue
 
                 if user_input.startswith("/"):
-                    parts = user_input.split(maxsplit=1)
-                    command = parts[0].lower()
+                    try:
+                        parts = user_input.split(maxsplit=1)
+                        command = parts[0].lower()
 
-                    if command in ("/exit", "/quit", "/q"):
-                        ui.print_goodbye()
-                        break
-                    elif command == "/new":
-                        await session.aclose()
-                        if get_config_path().exists():
-                            fresh_config, cfg_err = load_config_with_error()
-                            if cfg_err:
-                                console.print(f"{cfg_err}，将继续使用当前配置。", style="yellow", markup=False)
-                            elif fresh_config.get_configured_roles():
-                                config = fresh_config
-                        stats.reset_session_stats()
-                        session = _create_session(
-                            config, working_dir, auto_approve, max_turns=max_turns, interactive=None
-                        )
-                        if use_enhanced_prompt:
-                            prompt_session = create_prompt_session(working_dir, config, no_color=no_color)
-                        console.print("[green]已原地开启新会话。[/green]")
-                        ui.print_welcome(
-                            working_dir,
-                            session.mode_label,
-                            session.available_roles,
-                            session.loaded_instruction_files,
-                        )
-                    elif command == "/help":
-                        print_help()
-                    elif command == "/roles":
-                        print_roles(config)
-                    elif command == "/config":
-                        show_config(
-                            config,
-                            auto_approve=session.auto_approve,
-                            working_dir=working_dir,
-                            max_turns=max_turns,
-                        )
-                    elif command == "/clear":
-                        session.clear_history()
-                        console.print("[green]对话已清空[/green]")
-                    elif command == "/context":
-                        show_context(working_dir)
-                    elif command == "/diff":
-                        show_latest_diff(session)
-                    elif command == "/undo":
-                        steps = 1
-                        force = False
-                        invalid = False
-                        steps_set = False
-                        if len(parts) > 1:
-                            for tok in parts[1].split():
-                                if tok in ("--force", "-f"):
-                                    force = True
-                                elif not steps_set:
-                                    try:
-                                        steps = max(1, int(tok))
-                                        steps_set = True
-                                    except ValueError:
+                        if command in ("/exit", "/quit", "/q"):
+                            ui.print_goodbye()
+                            break
+                        elif command == "/new":
+                            await session.aclose()
+                            if get_config_path().exists():
+                                fresh_config, cfg_err = load_config_with_error()
+                                if cfg_err:
+                                    console.print(f"{cfg_err}，将继续使用当前配置。", style="yellow", markup=False)
+                                elif fresh_config.get_configured_roles():
+                                    config = fresh_config
+                            session = _create_session(
+                                config, working_dir, auto_approve, max_turns=max_turns, interactive=None
+                            )
+                            if use_enhanced_prompt:
+                                prompt_session = create_prompt_session(working_dir, config, no_color=no_color)
+                            console.print("[green]已原地开启新会话。[/green]")
+                            ui.print_welcome(
+                                working_dir,
+                                session.mode_label,
+                                session.available_roles,
+                                session.loaded_instruction_files,
+                            )
+                        elif command == "/help":
+                            print_help()
+                        elif command == "/roles":
+                            print_roles(config)
+                        elif command == "/config":
+                            show_config(
+                                config,
+                                auto_approve=session.auto_approve,
+                                working_dir=working_dir,
+                                max_turns=max_turns,
+                            )
+                        elif command == "/clear":
+                            session.clear_history()
+                            console.print("[green]对话已清空[/green]")
+                        elif command == "/context":
+                            show_context(working_dir)
+                        elif command == "/diff":
+                            show_latest_diff(session)
+                        elif command == "/undo":
+                            steps = 1
+                            force = False
+                            invalid = False
+                            steps_set = False
+                            if len(parts) > 1:
+                                for tok in parts[1].split():
+                                    if tok in ("--force", "-f"):
+                                        force = True
+                                    elif not steps_set:
+                                        try:
+                                            steps = max(1, int(tok))
+                                            steps_set = True
+                                        except ValueError:
+                                            invalid = True
+                                            break
+                                    else:
                                         invalid = True
                                         break
-                                else:
-                                    invalid = True
-                                    break
-                        if invalid:
-                            console.print(
-                                "[yellow]用法: /undo [步数] [--force]，例如 /undo 1 或 /undo --force[/yellow]"
+                            if invalid:
+                                console.print(
+                                    "[yellow]用法: /undo [步数] [--force]，例如 /undo 1 或 /undo --force[/yellow]"
+                                )
+                                continue
+                            ok, logs = session.coordinator.tool_registry.checkpoints.undo(
+                                steps, force=force
                             )
-                            continue
-                        ok, logs = session.coordinator.tool_registry.checkpoints.undo(
-                            steps, force=force
-                        )
-                        style = "green" if ok else "yellow"
-                        console.print("\n".join(logs), style=style, markup=False)
-                    elif command == "/sessions":
-                        arg_tokens = parts[1].split() if len(parts) > 1 else []
-                        if any(tok not in ("--all", "-a") for tok in arg_tokens):
-                            console.print("[yellow]用法: /sessions [--all][/yellow]")
-                            continue
-                        show_saved_sessions(working_dir, include_all=bool(arg_tokens))
-                    elif command == "/resume":
-                        include_all = False
-                        refs: list[str] = []
-                        if len(parts) > 1:
-                            for tok in parts[1].split():
-                                if tok in ("--all", "-a"):
-                                    include_all = True
-                                else:
-                                    refs.append(tok)
-                        if len(refs) > 1:
-                            console.print("[yellow]用法: /resume [编号或会话ID] [--all][/yellow]")
-                            continue
-                        ref = refs[0] if refs else ""
-                        ok, msg = session.load_from_store(ref, include_all=include_all)
-                        style = "green" if ok else "yellow"
-                        console.print(msg, style=style, markup=False)
-                    elif command == "/model":
-                        parts = user_input.split()
-                        if len(parts) == 1:
-                            show_models(config)
-                        elif len(parts) >= 2 and parts[1] == "list":
-                            show_models(config)
-                        elif len(parts) == 4 and parts[1] == "use":
-                            role_name = parts[2].lower()
-                            model_name = parts[3]
-
-                            valid_roles = [r.value for r in ModelRole]
-                            if role_name not in valid_roles:
-                                console.print(f"[red]无效角色：{role_name}。可选角色：{', '.join(valid_roles)}[/red]")
+                            style = "green" if ok else "yellow"
+                            console.print("\n".join(logs), style=style, markup=False)
+                        elif command == "/sessions":
+                            arg_tokens = parts[1].split() if len(parts) > 1 else []
+                            if any(tok not in ("--all", "-a") for tok in arg_tokens):
+                                console.print("[yellow]用法: /sessions [--all][/yellow]")
                                 continue
-
-                            if model_name not in config.models:
-                                console.print(f"[red]配置中未找到模型 '{model_name}'。[/red]")
+                            show_saved_sessions(working_dir, include_all=bool(arg_tokens))
+                        elif command == "/resume":
+                            include_all = False
+                            refs: list[str] = []
+                            if len(parts) > 1:
+                                for tok in parts[1].split():
+                                    if tok in ("--all", "-a"):
+                                        include_all = True
+                                    else:
+                                        refs.append(tok)
+                            if len(refs) > 1:
+                                console.print("[yellow]用法: /resume [编号或会话ID] [--all][/yellow]")
                                 continue
+                            ref = refs[0] if refs else ""
+                            ok, msg = session.load_from_store(ref, include_all=include_all)
+                            style = "green" if ok else "yellow"
+                            console.print(msg, style=style, markup=False)
+                        elif command == "/model":
+                            parts = user_input.split()
+                            if len(parts) == 1:
+                                show_models(config)
+                            elif len(parts) >= 2 and parts[1] == "list":
+                                show_models(config)
+                            elif len(parts) == 4 and parts[1] == "use":
+                                role_name = parts[2].lower()
+                                model_name = parts[3]
 
-                            # 更新角色绑定的模型并保存到配置文件
-                            config.role_configs[role_name].use_model = model_name
-                            save_config(config)
+                                valid_roles = [r.value for r in ModelRole]
+                                if role_name not in valid_roles:
+                                    console.print(f"[red]无效角色：{role_name}。可选角色：{', '.join(valid_roles)}[/red]")
+                                    continue
 
-                            console.print(f"[green]角色 '{role_name}' 已切换为模型 '{model_name}'。[/green]")
+                                if model_name not in config.models:
+                                    console.print(f"[red]配置中未找到模型 '{model_name}'。[/red]")
+                                    continue
 
-                            # 就地重建模型客户端，保留当前模式、历史和自动确认状态，并同步单价
-                            session.coordinator.reload_agents()
-                            stats.configure_pricing(config.get_all_role_pricing())
-                        elif len(parts) >= 2 and parts[1].lower() == "think":
-                            _handle_model_think_command(config, session, parts[2:])
-                        elif len(parts) == 4 and parts[1].lower() == "role-think":
-                            role_name = parts[2].lower()
-                            if role_name not in VALID_ROLES:
-                                console.print(f"[red]无效角色：{role_name}。可选角色：{', '.join(VALID_ROLES)}[/red]")
-                                continue
-                            try:
-                                eff = normalize_reasoning_effort(parts[3], strict=True)
-                            except ValueError as exc:
-                                console.print(f"思考强度无效：{exc}", style="red", markup=False)
-                                continue
-                            config.role_configs[role_name].reasoning_effort = eff
-                            save_config(config)
-                            session.coordinator.reload_agents()
-                            label = get_reasoning_level_label(eff) if eff else "继承默认"
-                            console.print(f"[green]角色 '{role_name}' 的默认思考强度已设为：{label}。[/green]")
-                        else:
-                            console.print(
-                                "[yellow]用法: /model list | /model use <role> <model> | "
-                                "/model think <model> ... | /model role-think <role> <level>[/yellow]"
-                            )
-                    elif command in ("/think", "/reasoning"):
-                        raw_arg = parts[1].strip() if len(parts) > 1 else ""
-                        if not raw_arg:
-                            show_reasoning_status(session)
-                        elif raw_arg.lower() == "reset":
-                            session.reset_reasoning_overrides()
-                            console.print("[green]已重置当前会话的思考强度覆盖。[/green]")
-                        else:
-                            sub_parts = raw_arg.split(maxsplit=1)
-                            if len(sub_parts) == 2 and sub_parts[0].lower() in VALID_ROLES:
-                                role_key = sub_parts[0].lower()
+                                candidate = copy.deepcopy(config)
+                                candidate.bind_role_model(role_name, model_name)
+                                _commit_model_config(config, session, candidate)
+
+                                console.print(f"[green]角色 '{role_name}' 已切换为模型 '{model_name}'。[/green]")
+                            elif len(parts) >= 2 and parts[1].lower() == "think":
+                                _handle_model_think_command(config, session, parts[2:])
+                            elif len(parts) == 4 and parts[1].lower() == "role-think":
+                                role_name = parts[2].lower()
+                                if role_name not in VALID_ROLES:
+                                    console.print(f"[red]无效角色：{role_name}。可选角色：{', '.join(VALID_ROLES)}[/red]")
+                                    continue
                                 try:
-                                    session.set_reasoning_effort(sub_parts[1], role=role_key)
+                                    eff = normalize_reasoning_effort(parts[3], strict=True)
                                 except ValueError as exc:
                                     console.print(f"思考强度无效：{exc}", style="red", markup=False)
                                     continue
-                                new_val = session.role_reasoning_efforts.get(role_key)
-                                msg = (
-                                    f"角色 '{role_key}' 本会话思考强度已设为：{get_reasoning_level_label(new_val)}"
-                                    if new_val
-                                    else f"角色 '{role_key}' 已恢复跟随统一/默认思考强度"
-                                )
-                                console.print(msg, style="green", markup=False)
+                                candidate = copy.deepcopy(config)
+                                candidate.role_configs[role_name].reasoning_effort = eff
+                                _commit_model_config(config, session, candidate)
+                                label = get_reasoning_level_label(eff) if eff else "继承默认"
+                                console.print(f"[green]角色 '{role_name}' 的默认思考强度已设为：{label}。[/green]")
                             else:
-                                try:
-                                    _apply_think_spec(session, raw_arg)
-                                except ValueError as exc:
-                                    console.print(f"思考强度参数无效：{exc}", style="red", markup=False)
-                                    continue
+                                console.print(
+                                    "[yellow]用法: /model list | /model use <role> <model> | "
+                                    "/model think <model> ... | /model role-think <role> <level>[/yellow]"
+                                )
+                        elif command in ("/think", "/reasoning"):
+                            raw_arg = parts[1].strip() if len(parts) > 1 else ""
+                            if not raw_arg:
                                 show_reasoning_status(session)
-                    elif command == "/key":
-                        key_parts = user_input.split()
-                        if len(key_parts) == 1 or (len(key_parts) == 2 and key_parts[1].lower() == "status"):
-                            show_credentials_status(config)
-                        elif len(key_parts) == 3 and key_parts[1].lower() == "set":
-                            model_name = key_parts[2]
-                            if model_name not in config.models:
-                                console.print(f"[red]配置中未找到模型 '{model_name}'。[/red]")
-                                continue
-                            try:
-                                secret = getpass.getpass("请输入 API 密钥（输入时不回显）: ").strip()
-                            except (EOFError, KeyboardInterrupt):
-                                console.print("[dim]已取消设置。[/dim]")
-                                continue
-                            if not secret:
-                                console.print("[yellow]API 密钥为空，未更改。[/yellow]")
-                                continue
-                            try:
-                                ref = credential_store.set_secret(model_name, secret)
-                            except (RuntimeError, ValueError, OSError) as exc:
-                                console.print(f"保存凭据失败：{exc}", style="red", markup=False)
-                                continue
-                            config.models[model_name].api_key_ref = ref
-                            save_config(config)
-                            session.coordinator.reload_agents()
-                            sec = config.get_model_secret_info(model_name)
-                            console.print(
-                                f"[green]已加密保存模型 '{model_name}' 的 API 密钥（{sec['ref']} · {sec['hint']}）。[/green]"
-                            )
-                        elif len(key_parts) == 3 and key_parts[1].lower() == "delete":
-                            model_name = key_parts[2]
-                            if model_name not in config.models:
-                                console.print(f"[red]配置中未找到模型 '{model_name}'。[/red]")
-                                continue
-                            old_ref = config.models[model_name].api_key_ref
-                            credential_store.delete_secret(old_ref)
-                            config.models[model_name].api_key_ref = None
-                            save_config(config)
-                            session.coordinator.reload_agents()
-                            console.print(f"[green]已清除模型 '{model_name}' 的凭据引用。[/green]")
-                        else:
-                            console.print("[yellow]用法: /key status | /key set <model_name> | /key delete <model_name>[/yellow]")
-                    elif command == "/yes":
-                        session.auto_approve = not session.auto_approve
-                        msg = "自动确认模式已启用" if session.auto_approve else "自动确认模式已禁用"
-                        console.print(f"[green]{msg}[/green]")
-                    elif command == "/status":
-                        status = session.get_collaboration_status()
-                        if status.get("status") != "unavailable":
-                            phase = status.get("phase", "未知")
-                            memory = status.get("memory", {})
-                            agents_info = "\n".join(
-                                f"  - {a['role']} ({a['model']})" for a in status.get("agents", [])
-                            )
+                            elif raw_arg.lower() == "reset":
+                                session.reset_reasoning_overrides()
+                                console.print("[green]已重置当前会话的思考强度覆盖。[/green]")
+                            else:
+                                sub_parts = raw_arg.split(maxsplit=1)
+                                if len(sub_parts) == 2 and sub_parts[0].lower() in VALID_ROLES:
+                                    role_key = sub_parts[0].lower()
+                                    try:
+                                        session.set_reasoning_effort(sub_parts[1], role=role_key)
+                                    except ValueError as exc:
+                                        console.print(f"思考强度无效：{exc}", style="red", markup=False)
+                                        continue
+                                    new_val = session.role_reasoning_efforts.get(role_key)
+                                    msg = (
+                                        f"角色 '{role_key}' 本会话思考强度已设为：{get_reasoning_level_label(new_val)}"
+                                        if new_val
+                                        else f"角色 '{role_key}' 已恢复跟随统一/默认思考强度"
+                                    )
+                                    console.print(msg, style="green", markup=False)
+                                else:
+                                    try:
+                                        _apply_think_spec(session, raw_arg)
+                                    except ValueError as exc:
+                                        console.print(f"思考强度参数无效：{exc}", style="red", markup=False)
+                                        continue
+                                    show_reasoning_status(session)
+                        elif command == "/key":
+                            key_parts = user_input.split()
+                            if len(key_parts) == 1 or (len(key_parts) == 2 and key_parts[1].lower() == "status"):
+                                show_credentials_status(config)
+                            elif len(key_parts) == 3 and key_parts[1].lower() == "set":
+                                model_name = key_parts[2]
+                                if model_name not in config.models:
+                                    console.print(f"[red]配置中未找到模型 '{model_name}'。[/red]")
+                                    continue
+                                try:
+                                    secret = getpass.getpass("请输入 API 密钥（输入时不回显）: ").strip()
+                                except (EOFError, KeyboardInterrupt):
+                                    console.print("[dim]已取消设置。[/dim]")
+                                    continue
+                                if not secret:
+                                    console.print("[yellow]API 密钥为空，未更改。[/yellow]")
+                                    continue
+                                old_ref = config.models[model_name].api_key_ref
+                                try:
+                                    new_ref = _stage_cli_secret(model_name, secret)
+                                except (RuntimeError, ValueError, OSError) as exc:
+                                    console.print(f"保存凭据失败：{exc}", style="red", markup=False)
+                                    continue
+                                try:
+                                    candidate = copy.deepcopy(config)
+                                    candidate.models[model_name].api_key_ref = new_ref
+                                    _commit_model_config(config, session, candidate)
+                                except Exception as exc:
+                                    with suppress(OSError, RuntimeError):
+                                        credential_store.delete_secret(new_ref)
+                                    console.print(f"保存配置失败，已回滚凭据：{exc}", style="red", markup=False)
+                                    continue
+                                if old_ref and old_ref != new_ref and not _is_secret_ref_shared(config, old_ref):
+                                    with suppress(OSError, RuntimeError):
+                                        credential_store.delete_secret(old_ref)
+                                sec = config.get_model_secret_info(model_name)
+                                console.print(
+                                    f"[green]已加密保存模型 '{model_name}' 的 API 密钥（{sec['ref']} · {sec['hint']}）。[/green]"
+                                )
+                            elif len(key_parts) == 3 and key_parts[1].lower() == "delete":
+                                model_name = key_parts[2]
+                                if model_name not in config.models:
+                                    console.print(f"[red]配置中未找到模型 '{model_name}'。[/red]")
+                                    continue
+                                old_ref = config.models[model_name].api_key_ref
+                                candidate = copy.deepcopy(config)
+                                candidate.models[model_name].api_key_ref = None
+                                try:
+                                    _commit_model_config(config, session, candidate)
+                                except Exception as exc:
+                                    console.print(f"保存配置失败：{exc}", style="red", markup=False)
+                                    continue
+                                if old_ref and not _is_secret_ref_shared(config, old_ref):
+                                    with suppress(OSError, RuntimeError):
+                                        credential_store.delete_secret(old_ref)
+                                console.print(f"[green]已清除模型 '{model_name}' 的凭据引用。[/green]")
+                            else:
+                                console.print("[yellow]用法: /key status | /key set <model_name> | /key delete <model_name>[/yellow]")
+                        elif command == "/yes":
+                            session.auto_approve = not session.auto_approve
+                            msg = "自动确认模式已启用" if session.auto_approve else "自动确认模式已禁用"
+                            console.print(f"[green]{msg}[/green]")
+                        elif command == "/status":
+                            status = session.get_collaboration_status()
+                            if status.get("status") != "unavailable":
+                                phase = status.get("phase", "未知")
+                                memory = status.get("memory", {})
+                                agents_info = "\n".join(
+                                    f"  - {a['role']} ({a['model']})" for a in status.get("agents", [])
+                                )
 
-                            memory_info = ""
-                            if memory:
-                                memory_info = f"\n\n记忆：{memory.get('message_count', 0)} 条消息，~{memory.get('total_tokens', 0)} tokens"
+                                memory_info = ""
+                                if memory:
+                                    memory_info = f"\n\n记忆：{memory.get('message_count', 0)} 条消息，~{memory.get('total_tokens', 0)} tokens"
 
+                                console.print(Panel(
+                                    Text(
+                                        f"阶段: {phase}\n\n"
+                                        f"代理:\n{agents_info}"
+                                        f"{memory_info}"
+                                    ),
+                                    title=Text("协作状态", style="bold cyan"),
+                                    title_align="left",
+                                    border_style="cyan",
+                                    box=ROUNDED,
+                                    padding=(0, 1),
+                                ))
+                            else:
+                                console.print("[yellow]协作系统未激活[/yellow]")
+                        elif command == "/memory":
+                            session.show_memory_stats()
+                        elif command in ["/fast", "/pro", "/sonnet", "/opus", "/parallel", "/leader", "/auto"]:
+                            mode = command[1:]
+
+                            leader_role = None
+                            if len(parts) > 1:
+                                args = parts[1].split()
+                                if "-y" in args or "--yes" in args:
+                                    session.auto_approve = True
+                                    console.print("[dim]自动确认模式已启用[/dim]")
+
+                                if command == "/leader":
+                                    for arg in args:
+                                        if not arg.startswith("-"):
+                                            leader_role = arg
+                                            break
+
+                            session.set_mode(mode, leader_role=leader_role)
+                        elif command == "/stats":
+                            with session.usage.activate():
+                                summary = stats.get_combined_summary()
                             console.print(Panel(
-                                Text(
-                                    f"阶段: {phase}\n\n"
-                                    f"代理:\n{agents_info}"
-                                    f"{memory_info}"
-                                ),
-                                title=Text("协作状态", style="bold cyan"),
+                                Text(summary),
+                                title=Text("API 调用统计", style="bold cyan"),
                                 title_align="left",
                                 border_style="cyan",
                                 box=ROUNDED,
                                 padding=(0, 1),
                             ))
-                        else:
-                            console.print("[yellow]协作系统未激活[/yellow]")
-                    elif command == "/memory":
-                        session.show_memory_stats()
-                    elif command in ["/fast", "/pro", "/sonnet", "/opus", "/parallel", "/leader", "/auto"]:
-                        mode = command[1:]
-
-                        # 解析模式参数
-                        leader_role = None
-                        if len(parts) > 1:
-                            args = parts[1].split()
-                            if "-y" in args or "--yes" in args:
-                                session.auto_approve = True
-                                console.print("[dim]自动确认模式已启用[/dim]")
-
-                            # 提取 /leader 指定的角色名
-                            if command == "/leader":
-                                for arg in args:
-                                    if not arg.startswith("-"):
-                                        leader_role = arg
-                                        break
-
-                        session.set_mode(mode, leader_role=leader_role)
-                    elif command == "/stats":
-                        console.print(Panel(
-                            Text(stats.get_combined_summary()),
-                            title=Text("API 调用统计", style="bold cyan"),
-                            title_align="left",
-                            border_style="cyan",
-                            box=ROUNDED,
-                            padding=(0, 1),
-                        ))
-                    elif command == "/compact":
-                        focus = parts[1].strip() if len(parts) > 1 else ""
-                        ok, msg = await session.compact_conversation(focus)
-                        console.print(msg, style="green" if ok else "yellow", markup=False)
-                    elif command == "/plan":
-                        plan_req = parts[1].strip() if len(parts) > 1 else ""
-                        if not plan_req:
-                            session.plan_mode = not session.plan_mode
-                            state_msg = (
-                                "已进入只读规划模式（仅开放本地只读工具，再次输入 /plan 退出）"
-                                if session.plan_mode
-                                else "已退出只读规划模式，恢复执行工具"
-                            )
-                            console.print(f"[green]{state_msg}[/green]")
-                        else:
-                            stats.reset_stats()
-                            session.coordinator.tool_registry.begin_turn(plan_req[:60])
-                            ui.print_turn_header("只读规划模式 (/plan)")
-                            feedback = ""
-                            prev_plan = ""
-                            while True:
-                                plan_text = await session.generate_plan(
-                                    plan_req,
-                                    revision_feedback=feedback,
-                                    previous_plan=prev_plan,
+                        elif command == "/compact":
+                            focus = parts[1].strip() if len(parts) > 1 else ""
+                            ok, msg = await session.compact_conversation(focus)
+                            if ok:
+                                session.save_to_store()
+                            console.print(msg, style="green" if ok else "yellow", markup=False)
+                        elif command == "/plan":
+                            plan_req = parts[1].strip() if len(parts) > 1 else ""
+                            if not plan_req:
+                                session.plan_mode = not session.plan_mode
+                                state_msg = (
+                                    "已进入只读规划模式（仅开放本地只读工具，再次输入 /plan 退出）"
+                                    if session.plan_mode
+                                    else "已退出只读规划模式，恢复执行工具"
                                 )
-                                console.print()
-                                if session.last_error is not None:
-                                    console.print(plan_text, style="red", markup=False)
-                                    break
-                                console.print(Markdown(plan_text))
-                                choice, feedback = await ui.confirm_plan_execution(plan_text)
-                                if choice == "execute":
-                                    session.plan_mode = False
-                                    exec_prompt = (
-                                        f"{plan_req}\n\n"
-                                        f"请严格按以下已批准方案执行并完成验证：\n{plan_text}"
+                                console.print(f"[green]{state_msg}[/green]")
+                            else:
+                                session.usage.turn.reset()
+                                session.coordinator.tool_registry.begin_turn(plan_req[:60])
+                                ui.print_turn_header("只读规划模式 (/plan)")
+                                feedback = ""
+                                prev_plan = ""
+                                while True:
+                                    plan_text = await session.generate_plan(
+                                        plan_req,
+                                        revision_feedback=feedback,
+                                        previous_plan=prev_plan,
                                     )
-                                    await session.process_message(exec_prompt)
-                                    session.save_to_store()
+                                    console.print()
+                                    if session.last_error is not None:
+                                        console.print(plan_text, style="red", markup=False)
+                                        break
+                                    if plan_text and not getattr(session, "_last_plan_streamed", False):
+                                        console.print(Markdown(plan_text))
+                                    choice, feedback = await ui.confirm_plan_execution(plan_text)
+                                    if choice == "execute":
+                                        session.plan_mode = False
+                                        exec_prompt = (
+                                            f"{plan_req}\n\n"
+                                            f"请严格按以下已批准方案执行并完成验证：\n{plan_text}"
+                                        )
+                                        await session.process_message(exec_prompt)
+                                        session.save_to_store()
+                                        break
+                                    if choice == "revise":
+                                        prev_plan = plan_text
+                                        continue
+                                    console.print("[dim]已取消执行该方案。[/dim]")
                                     break
-                                if choice == "revise":
-                                    prev_plan = plan_text
-                                    continue
-                                console.print("[dim]已取消执行该方案。[/dim]")
-                                break
-                    else:
-                        console.print(f"[red]未知命令: {command}[/red]")
-                        console.print("[dim]输入 /help 查看可用命令[/dim]")
+                        else:
+                            console.print(f"[red]未知命令: {command}[/red]")
+                            console.print("[dim]输入 /help 查看可用命令[/dim]")
+                    except asyncio.CancelledError:
+                        task = asyncio.current_task()
+                        if task is not None and hasattr(task, "uncancel"):
+                            while task.cancelling():
+                                task.uncancel()
+                        console.print("\n[yellow]操作已取消[/yellow]")
+                    except Exception as e:
+                        console.print(f"错误：{e}", style="red", markup=False)
                 else:
                     try:
                         await session.process_message(user_input)
@@ -1039,7 +1116,7 @@ def _emit_json_error(
         "response": session.last_response if session is not None else "",
         "error": error,
         "elapsed_seconds": elapsed,
-        "stats": stats.get_session_stats().to_dict(),
+        "stats": session.usage.session_dict() if session is not None else stats.APICallStats().to_dict(),
         "files_created": list(session.work_history.files_created) if session is not None else [],
         "files_modified": list(session.work_history.files_modified) if session is not None else [],
         "files_deleted": list(session.work_history.files_deleted) if session is not None else [],
@@ -1058,7 +1135,6 @@ async def _run_once(
     think_spec: str | None = None,
 ) -> int:
     """执行单次非交互请求并在出错时返回非零退出码；支持 JSON 结构化输出。"""
-    stats.reset_session_stats()
     started_at = time.time()
     is_json = output_format == "json"
     prev_quiet = console.quiet
@@ -1066,17 +1142,7 @@ async def _run_once(
     try:
         if is_json:
             console.quiet = True
-            with redirect_stdout(StringIO()):
-                session = _create_session(
-                    config,
-                    working_dir,
-                    auto_approve,
-                    max_turns=max_turns,
-                    interactive=False,
-                    think_spec=think_spec,
-                )
-                await session.process_message(prompt)
-        else:
+        with redirect_stdout(StringIO()) if is_json else nullcontext():
             session = _create_session(
                 config,
                 working_dir,
@@ -1085,7 +1151,8 @@ async def _run_once(
                 interactive=False,
                 think_spec=think_spec,
             )
-            await session.process_message(prompt)
+            with session.usage.activate():
+                await session.process_message(prompt)
         session.save_to_store()
         if is_json:
             console.quiet = prev_quiet
@@ -1096,7 +1163,7 @@ async def _run_once(
                 "response": session.last_response,
                 "error": session.last_error,
                 "elapsed_seconds": round(time.time() - started_at, 3),
-                "stats": stats.get_session_stats().to_dict(),
+                "stats": session.usage.session_dict(),
                 "reasoning": {
                     "session_effort": session.reasoning_effort,
                     "role_overrides": dict(session.role_reasoning_efforts),
@@ -1292,10 +1359,7 @@ def main():
     # 支持非交互管道输入（如 git diff | hydra "审查改动"）
     stdin_text = ""
     if not sys.stdin.isatty() and not _is_prompt_ask_patched():
-        try:
-            stdin_text = sys.stdin.read().strip()
-        except OSError:
-            stdin_text = ""
+        stdin_text = _read_piped_stdin()
 
     prompt = args.prompt or ""
     if stdin_text:

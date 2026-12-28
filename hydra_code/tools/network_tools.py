@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import html.parser
 import ipaddress
 import json
 import re
@@ -50,7 +51,8 @@ def _is_blocked_ip(ip_str: str) -> bool:
 
     for addr in candidates:
         if (
-            addr.is_private
+            not addr.is_global
+            or addr.is_private
             or addr.is_loopback
             or addr.is_link_local
             or addr.is_reserved
@@ -84,9 +86,29 @@ def _is_safe_url(url: str) -> bool:
         return False
 
 
-async def _resolve_and_check_host(hostname: str, port: int) -> Optional[str]:
-    """解析目标域名 DNS，确认全部解析结果均为公网地址并返回首个安全 IP；失败或受限返回 None。"""
+def _encode_idna_host(hostname: str) -> Optional[str]:
     host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+
+
+async def _resolve_and_check_host(
+    hostname: str,
+    port: int,
+    *,
+    timeout: float = 10.0,
+) -> Optional[str]:
+    """解析目标域名 DNS，确认全部解析结果均为公网地址并返回首个安全 IP；失败、超时或受限返回 None。"""
+    host = _encode_idna_host(hostname)
     if not host:
         return None
     try:
@@ -96,10 +118,11 @@ async def _resolve_and_check_host(hostname: str, port: int) -> Optional[str]:
         pass
 
     try:
-        infos = await asyncio.to_thread(
-            socket.getaddrinfo, host, port, type=socket.SOCK_STREAM
+        infos = await asyncio.wait_for(
+            asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM),
+            timeout=max(1.0, float(timeout)),
         )
-    except (socket.gaierror, OSError):
+    except (socket.gaierror, OSError, asyncio.TimeoutError):
         return None
 
     if not infos:
@@ -126,31 +149,41 @@ async def _resolve_and_check_host(hostname: str, port: int) -> Optional[str]:
 
 
 def _build_pinned_request(url: str, verified_ip: str) -> tuple[str, dict[str, str], dict[str, Any]]:
-    """构造固定到已验证 IP 的连接 URL、Host 头与 TLS SNI 扩展，防止 DNS 重绑定。"""
+    """构造固定到已验证 IP 的连接 URL、Host 头与 TLS SNI 扩展，防止 DNS 重绑定与凭据泄露。"""
     parsed = urlparse(url)
     ip_host = f"[{verified_ip}]" if ":" in verified_ip else verified_ip
     netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
     pinned_url = urlunparse(parsed._replace(netloc=netloc))
+    host_ascii = _encode_idna_host(parsed.hostname or "") or verified_ip
+    if ":" in host_ascii and not host_ascii.startswith("["):
+        host_header = f"[{host_ascii}]"
+    else:
+        host_header = host_ascii
+    if parsed.port:
+        host_header = f"{host_header}:{parsed.port}"
     headers = {
-        "Host": parsed.netloc,
+        "Host": host_header,
         "Accept-Encoding": "identity",
+        # 禁止跨重定向域名复用旧 TLS/SNI 连接
+        "Connection": "close",
     }
     extensions: dict[str, Any] = {}
-    hostname = (parsed.hostname or "").strip()
-    if parsed.scheme == "https" and hostname:
-        extensions["sni_hostname"] = hostname
+    if parsed.scheme == "https" and host_ascii:
+        extensions["sni_hostname"] = host_ascii
     return pinned_url, headers, extensions
 
 
 async def _read_bounded_body(response: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> tuple[bytes, bool]:
     """按原始字节与解压后字节双重上限流式读取响应体，防压缩炸弹耗尽内存。"""
     encoding = (response.headers.get("content-encoding") or "").strip().lower()
+    deflate_prefix: bytearray | None = None
     if encoding in ("", "identity"):
         decomp = None
-    elif encoding == "gzip":
+    elif encoding in ("gzip", "x-gzip"):
         decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
     elif encoding == "deflate":
         decomp = zlib.decompressobj(zlib.MAX_WBITS)
+        deflate_prefix = bytearray()
     else:
         raise ValueError(f"Unsupported content-encoding: {encoding}")
 
@@ -166,38 +199,65 @@ async def _read_bounded_body(response: Any, max_bytes: int = MAX_RESPONSE_BYTES)
     async for raw_chunk in iterator_fn():
         if not raw_chunk:
             continue
+        if decomp is None:
+            if total_out >= max_bytes:
+                truncated = True
+                break
+            out_remaining = max_bytes - total_out
+            if len(raw_chunk) > out_remaining:
+                chunks.append(raw_chunk[:out_remaining])
+                total_out += out_remaining
+                truncated = True
+                break
+            chunks.append(raw_chunk)
+            total_out += len(raw_chunk)
+            raw_read += len(raw_chunk)
+            continue
+
+        if raw_read >= max_bytes:
+            truncated = True
+            break
         raw_remaining = max_bytes - raw_read
         if len(raw_chunk) > raw_remaining:
             raw_chunk = raw_chunk[:raw_remaining]
             truncated = True
         raw_read += len(raw_chunk)
 
-        if decomp is None:
-            chunks.append(raw_chunk)
-            total_out += len(raw_chunk)
-        else:
-            out_remaining = max_bytes - total_out
-            try:
-                piece = decomp.decompress(raw_chunk, out_remaining + 1)
-            except zlib.error as exc:
+        out_remaining = max_bytes - total_out
+        try:
+            piece = decomp.decompress(raw_chunk, out_remaining + 1)
+        except zlib.error as exc:
+            if deflate_prefix is not None:
+                # zlib 头可能跨分块。回退 raw deflate 时重放解码器已接收的全部前缀。
+                deflate_prefix.extend(raw_chunk)
+                decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                try:
+                    piece = decomp.decompress(deflate_prefix, out_remaining + 1)
+                except zlib.error as raw_exc:
+                    raise ValueError(f"Invalid compressed response body: {raw_exc}") from raw_exc
+                deflate_prefix = None
+            else:
                 raise ValueError(f"Invalid compressed response body: {exc}") from exc
-            if len(piece) > out_remaining:
-                chunks.append(piece[:out_remaining])
-                total_out += out_remaining
-                truncated = True
-                break
+        else:
+            if piece:
+                deflate_prefix = None
+            elif deflate_prefix is not None:
+                deflate_prefix.extend(raw_chunk)
+        if len(piece) > out_remaining:
+            chunks.append(piece[:out_remaining])
+            total_out += out_remaining
+            truncated = True
+            break
+        if piece:
             chunks.append(piece)
             total_out += len(piece)
-            if decomp.unconsumed_tail:
-                truncated = True
-                break
-
-        if raw_read >= max_bytes or total_out >= max_bytes:
-            if truncated or total_out >= max_bytes:
-                truncated = True
+        if decomp.unconsumed_tail:
+            truncated = True
+            break
+        if truncated:
             break
 
-    if decomp is not None and not truncated and total_out < max_bytes:
+    if decomp is not None and not truncated:
         try:
             tail = decomp.flush()
         except zlib.error as exc:
@@ -227,19 +287,51 @@ def _decode_response_bytes(data: bytes, encoding: str | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def extract_text_from_html(html: str) -> str:
-    """从 HTML 中提取可读正文，剔除脚本、样式与布局标签。"""
-    html = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL | re.IGNORECASE)
-    html = re.sub(r'<style[^>]*>.*?</style>', '', html, flags=re.DOTALL | re.IGNORECASE)
-    html = re.sub(r'<nav[^>]*>.*?</nav>', '', html, flags=re.DOTALL | re.IGNORECASE)
-    html = re.sub(r'<footer[^>]*>.*?</footer>', '', html, flags=re.DOTALL | re.IGNORECASE)
-    html = re.sub(r'<header[^>]*>.*?</header>', '', html, flags=re.DOTALL | re.IGNORECASE)
-    html = re.sub(r'<aside[^>]*>.*?</aside>', '', html, flags=re.DOTALL | re.IGNORECASE)
-    html = re.sub(r'<!--.*?-->', '', html, flags=re.DOTALL)
-    html = re.sub(r'<[^>]+>', ' ', html)
-    html = re.sub(r'\s+', ' ', html)
-    html = re.sub(r'\n\s*\n', '\n\n', html)
-    return html.strip()
+_IGNORED_HTML_TAGS = frozenset({"script", "style", "nav", "footer", "header", "aside"})
+_BLOCK_HTML_TAGS = frozenset({
+    "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+    "section", "article", "pre", "blockquote",
+})
+
+
+class _HTMLTextExtractor(html.parser.HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        low = tag.lower()
+        if low in _IGNORED_HTML_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and low in _BLOCK_HTML_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        if low in _IGNORED_HTML_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+        elif self._skip_depth == 0 and low in _BLOCK_HTML_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in raw.splitlines()]
+        compact = "\n".join(ln for ln in lines if ln)
+        return compact.strip()
+
+
+def extract_text_from_html(html_text: str) -> str:
+    """使用线性时间 HTML 解析器提取可读正文，剔除脚本、样式与布局标签。"""
+    parser = _HTMLTextExtractor()
+    parser.feed(html_text or "")
+    parser.close()
+    return parser.get_text()
 
 
 def parse_rss_feed(xml_content: str) -> str | None:
@@ -385,7 +477,9 @@ class FetchUrlTool(Tool):
 
                     parsed = urlparse(current_url)
                     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                    verified_ip = await _resolve_and_check_host(parsed.hostname or "", port)
+                    verified_ip = await _resolve_and_check_host(
+                        parsed.hostname or "", port, timeout=min(10.0, float(timeout))
+                    )
                     if not verified_ip:
                         return ToolResult(
                             success=False,

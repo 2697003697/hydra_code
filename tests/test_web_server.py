@@ -290,7 +290,7 @@ class WebServerTests(unittest.TestCase):
         self.assertEqual(len(resume_ok.json()["state"]["messages"]), 1)
 
     def test_websocket_turn_with_diff_approval_and_turn_complete(self):
-        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+        with patch.object(os, "environ", os.environ | {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
             cfg = Config(
                 single_model_mode=True,
                 default_work_mode="fast",
@@ -420,7 +420,7 @@ class WebServerTests(unittest.TestCase):
         self.assertEqual(r_apply.json()["state"]["working_dir"], str(self.other_dir.resolve()))
 
     def test_websocket_emits_live_stats_update_before_turn_complete(self):
-        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+        with patch.object(os, "environ", os.environ | {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
             cfg = Config(
                 single_model_mode=True,
                 default_work_mode="fast",
@@ -784,7 +784,7 @@ class WebServerTests(unittest.TestCase):
         self.assertIsNotNone(app)
 
     def test_websocket_single_model_finalizes_todo_before_turn_complete(self):
-        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+        with patch.object(os, "environ", os.environ | {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
             cfg = Config(
                 single_model_mode=True,
                 default_work_mode="fast",
@@ -857,7 +857,7 @@ class WebServerTests(unittest.TestCase):
                 self.assertTrue(all(item["status"] == "completed" for item in last_todo["items"]))
 
     def test_websocket_plan_finalizes_todo_before_plan_ready_and_js_cleanup_hooks(self):
-        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+        with patch.object(os, "environ", os.environ | {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
             cfg = Config(
                 single_model_mode=True,
                 default_work_mode="fast",
@@ -989,7 +989,7 @@ class WebServerTests(unittest.TestCase):
     def test_websocket_concurrent_tools_emit_distinct_call_ids(self):
         (self.work_dir / "alpha.txt").write_text("alpha", encoding="utf-8")
         (self.work_dir / "beta.txt").write_text("beta", encoding="utf-8")
-        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+        with patch.object(os, "environ", os.environ | {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
             cfg = Config(
                 single_model_mode=True,
                 default_work_mode="fast",
@@ -1195,7 +1195,7 @@ class WebServerTests(unittest.TestCase):
                 await c2.disconnect()
                 await asyncio.gather(t1, t2, return_exceptions=True)
 
-        with patch.dict(os.environ, {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+        with patch.object(os, "environ", os.environ | {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
             cfg = Config(
                 single_model_mode=True,
                 default_work_mode="fast",

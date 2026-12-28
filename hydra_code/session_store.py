@@ -116,7 +116,8 @@ def _is_valid_tool_calls(val: Any) -> bool:
 
 def deserialize_message(data: dict[str, Any]) -> Message:
     """从 JSON 字典还原 Message 对象。"""
-    role = Role(data.get("role", "user"))
+    raw_role = data.get("role")
+    role = Role(raw_role) if isinstance(raw_role, str) and raw_role in {r.value for r in Role} else Role.USER
     tool_calls: list[ToolCall] = []
     raw_tool_calls = data.get("tool_calls")
     if isinstance(raw_tool_calls, list):
@@ -277,9 +278,13 @@ def deserialize_memory(data: Any) -> ConversationMemory:
         for raw in raw_messages:
             if not isinstance(raw, dict):
                 continue
-            try:
-                role = MessageType(raw.get("role", "user"))
-            except ValueError:
+            raw_role = raw.get("role")
+            if isinstance(raw_role, str):
+                try:
+                    role = MessageType(raw_role)
+                except ValueError:
+                    role = MessageType.USER
+            else:
                 role = MessageType.USER
             raw_tcs: list[ToolCall] = []
             tcs_field = raw.get("tool_calls")
@@ -355,7 +360,7 @@ def _validate_messages(messages: Any) -> bool:
         if not isinstance(item, dict):
             return False
         role = item.get("role")
-        if role is not None and (not isinstance(role, str) or role not in valid_roles):
+        if not isinstance(role, str) or role not in valid_roles:
             return False
         for key in ("content", "reasoning_content", "tool_call_id"):
             if not _is_valid_opt_str(item.get(key)):
@@ -425,7 +430,7 @@ def _validate_memory(data: Any) -> bool:
             if not isinstance(m, dict):
                 return False
             role = m.get("role")
-            if role is not None and (not isinstance(role, str) or role not in valid_mem_roles):
+            if not isinstance(role, str) or role not in valid_mem_roles:
                 return False
             for key in ("content", "timestamp", "tool_call_id"):
                 if not _is_valid_opt_str(m.get(key)):
@@ -554,7 +559,7 @@ def load_session(
         idx = int(ref_clean) - 1
         if 0 <= idx < len(candidates):
             target_entry = candidates[idx]
-    else:
+    if target_entry is None and ref_clean:
         for entry in candidates:
             if entry["session_id"] == ref_clean or entry["session_id"].startswith(ref_clean):
                 target_entry = entry

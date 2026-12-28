@@ -35,11 +35,12 @@ from .roles import ModelRole, ROLE_PROFILES
 from .state import CollaborationState
 from ..prompts import build_parallel_worker_system_prompt
 from ..tools.command_tools import get_shell_syntax_rules
-from .utils import clip_head_tail, extract_json as _extract_json, is_within_target_files
+from .utils import clip_head_tail, extract_json as _extract_json, fit_model_request, is_within_target_files
 from ..clients import Message, Role, ToolCall, ToolDefinition
+from ..codebase.encoding import decode_preview
 from ..codebase.ignore import is_binary_file
 from ..tools import READ_ONLY_TOOLS, ToolRegistry, ToolResult
-from ..tools.base import is_readonly_command
+from ..tools.base import _is_sensitive_file_path, is_readonly_command
 from .. import stats
 from ..todo import TodoList, TaskStatus as TodoStatus
 from ..ui import console, ui
@@ -206,6 +207,7 @@ class ParallelCollaborator:
     def _split_conflicting_batches(
         batches: list[list[str]],
         modules: list[ModuleSpec],
+        working_dir: Optional[str | Path] = None,
     ) -> list[list[str]]:
         """确保共享 target_files 的模块不会被排进同一个并行批次。"""
         by_name = {m.name: m for m in modules}
@@ -230,7 +232,7 @@ class ParallelCollaborator:
                                 if not placed or not placed.target_files:
                                     conflicts = True
                                     break
-                                if _paths_conflict(mod.target_files, placed.target_files):
+                                if _paths_conflict(mod.target_files, placed.target_files, working_dir=working_dir):
                                     conflicts = True
                                     break
                     if conflicts:
@@ -299,11 +301,10 @@ class ParallelCollaborator:
             if isinstance(val, str) and val.strip():
                 candidates.append(val.strip())
         else:
-            for key in ("file_path", "path", "directory_path"):
+            for key in ("directory_path", "file_path", "path"):
                 val = args.get(key)
                 if isinstance(val, str) and val.strip():
                     candidates.append(val.strip())
-                    break
 
         root = Path(self.working_dir).resolve()
         for raw in candidates:
@@ -317,7 +318,7 @@ class ParallelCollaborator:
                     f"并发写保护：路径 '{raw}' 超出工作区或声明的 target_files 范围 "
                     f"({', '.join(allowed_write_files)})。请勿修改其他模块文件，可通过 share_discovery 上报。"
                 )
-            if not is_within_target_files(rel, allowed_write_files):
+            if not is_within_target_files(rel, allowed_write_files, working_dir=self.working_dir):
                 return (
                     f"并发写保护：路径 '{raw}' 不在当前模块声明的 target_files 范围内 "
                     f"({', '.join(allowed_write_files)})。请勿越界修改共享文件，可通过 share_discovery 记录待整合处理。"
@@ -424,6 +425,9 @@ class ParallelCollaborator:
         """执行并行协作完整流程。"""
         
         self.state = CollaborationState(user_request)
+        self.tasks = {}
+        self.architecture = None
+        self.todo_list = TodoList()
         self._design_error = ""
         self.last_result_displayed = False
         self._last_streamed = False
@@ -630,7 +634,7 @@ class ParallelCollaborator:
             self.architecture = ArchitecturePlan(
                 modules=modules,
                 interfaces=interfaces if isinstance(interfaces, dict) else {},
-                execution_order=self._split_conflicting_batches(normalized_order, modules),
+                execution_order=self._split_conflicting_batches(normalized_order, modules, working_dir=self.working_dir),
                 tech_stack=str(plan_dict.get("tech_stack") or ""),
                 domain=self.domain
             )
@@ -843,7 +847,7 @@ class ParallelCollaborator:
         # 使用 task.id + module.name 作为唯一锁归属，避免同角色并发模块互相穿透或误释放锁
         owner_id = f"{task.id}:{module.name}"
         lock_keys = (
-            sorted({_norm_rel_path(p) for p in module.target_files})
+            sorted({_norm_rel_path(p, self.working_dir) for p in module.target_files})
             if module.target_files
             else [module.name]
         )
@@ -1273,6 +1277,7 @@ class ParallelCollaborator:
             return ""
         root = Path(self.working_dir).resolve()
         blocks: list[str] = []
+        max_bytes = 65536
         for raw in raw_files[:4]:
             rel_str = str(raw or "").strip()
             if not rel_str:
@@ -1283,11 +1288,26 @@ class ParallelCollaborator:
                 continue
             if not target.is_relative_to(root) or not target.is_file() or is_binary_file(target):
                 continue
+            rel = target.relative_to(root).as_posix()
+            # 敏感文件须经 ToolRegistry 审批门禁，禁止在 request_help 预读阶段绕过确认直发模型
+            if (
+                (_is_sensitive_file_path(rel_str) or _is_sensitive_file_path(target.name))
+                and self.tool_registry._needs_approval("read_file", "standard", {"file_path": rel}, self.working_dir)
+            ):
+                continue
             try:
-                text = target.read_text(encoding="utf-8", errors="replace")
+                size = target.stat().st_size
+                with open(target, "rb") as f:
+                    if size <= max_bytes:
+                        raw_bytes = f.read(max_bytes)
+                    else:
+                        head = f.read(max_bytes // 2)
+                        f.seek(-max_bytes // 2, 2)
+                        tail = f.read(max_bytes // 2)
+                        raw_bytes = head + b"\n... [truncated] ...\n" + tail
+                text = decode_preview(raw_bytes)
             except OSError:
                 continue
-            rel = target.relative_to(root).as_posix()
             blocks.append(f'<file path="{rel}">\n{clip_head_tail(text, 3000)}\n</file>')
         return "\n\n".join(blocks)
 
@@ -1321,7 +1341,7 @@ class ParallelCollaborator:
         else:
             console.print(f"- {module.name} 请求 {helper_role.value} 只读协助", style="dim", markup=False)
 
-        preloaded = self._preload_helper_files(args.get("relevant_files"))
+        preloaded = await asyncio.to_thread(self._preload_helper_files, args.get("relevant_files"))
         discoveries_text = self.state.format_discoveries() or "（无）"
         ledger_text = _format_run_ledger(record)
         extra_files = f"\n\n相关文件预览:\n{preloaded}" if preloaded else ""
@@ -1569,11 +1589,15 @@ Worker 汇报:
             if not cand.is_absolute():
                 cand = root / raw_p
             try:
-                touched_rel.add(_norm_rel_path(cand.resolve().relative_to(root).as_posix()))
+                # 执行账单包含后来被删除或移走的临时产物，只采信最终落盘的文件。
+                target = cand.resolve(strict=True)
+                rel = target.relative_to(root).as_posix()
+                if target.is_file() or (target.is_dir() and any(p.is_file() for p in target.rglob("*"))):
+                    touched_rel.add(_norm_rel_path(rel, self.working_dir))
             except (OSError, ValueError):
                 continue
 
-        # 仅当整合阶段实际写入并落盘了该失败模块声明的全部 target_files 时，才视为完成补救
+        # 仅当整合阶段实际写入并落盘了该失败模块声明的全部 target_files（目录型目标匹配其下写入）时，才视为完成补救
         unfinished: list[str] = []
         for task in self.tasks.values():
             if task.status == TaskStatus.COMPLETED:
@@ -1582,9 +1606,18 @@ Worker 汇报:
             if mod is not None and mod.target_files:
                 all_salvaged = True
                 for tf in mod.target_files:
-                    tf_norm = _norm_rel_path(tf)
-                    tf_path = root / tf
-                    if tf_norm not in touched_rel or not tf_path.exists():
+                    tf_norm = _norm_rel_path(tf, self.working_dir)
+                    tf_cand = Path(tf)
+                    tf_path = tf_cand if tf_cand.is_absolute() else (root / tf)
+                    if tf_path.is_dir():
+                        matched = (
+                            tf_norm in touched_rel
+                            or (tf_norm == "." and bool(touched_rel))
+                            or any(p.startswith(tf_norm + "/") for p in touched_rel)
+                        )
+                    else:
+                        matched = tf_norm in touched_rel and tf_path.exists()
+                    if not matched:
                         all_salvaged = False
                         break
                 if all_salvaged:
@@ -1605,9 +1638,14 @@ Worker 汇报:
             if not final_content.strip():
                 self.last_result_displayed = False
                 return integration_failed
-        self.last_result_displayed = bool(
-            last_streamed and final_content and not integration_failed
-        )
+            warning = f"[整合告警] {integration_failed}"
+            if last_streamed:
+                console.print(f"\n{warning}", style="yellow", markup=False)
+                self.last_result_displayed = True
+            else:
+                self.last_result_displayed = False
+            return f"{final_content}\n\n{warning}"
+        self.last_result_displayed = bool(last_streamed and final_content)
         return final_content or "整合已完成。"
     
     def _build_interface_info(self, module: ModuleSpec) -> str:
@@ -1657,15 +1695,18 @@ Worker 汇报:
     ) -> tuple[str, Optional[str]]:
         """无工具调用模型代理，返回 (文本内容, 错误信息)。"""
         role_name = agent.role.value if hasattr(agent, 'role') else 'unknown'
-        stats.record_call(role=role_name)
-        
         try:
+            messages, max_tokens = fit_model_request(
+                messages, [], int(getattr(agent, "context_window", 0) or 64000),
+                agent.max_tokens or self.max_tokens,
+            )
+            stats.record_call(role=role_name)
             if use_live_stream:
                 with ui.create_live_session() as session:
                     response = await agent.client.chat_stream(
                         messages=messages,
                         tools=[],
-                        max_tokens=agent.max_tokens or self.max_tokens,
+                        max_tokens=max_tokens,
                         temperature=self.temperature,
                         on_content=lambda c: session.update_content(c),
                         on_thinking=lambda t: session.update_thinking(t),
@@ -1677,7 +1718,7 @@ Worker 汇报:
                     agent.client.chat_stream(
                         messages=messages,
                         tools=[],
-                        max_tokens=agent.max_tokens or self.max_tokens,
+                        max_tokens=max_tokens,
                         temperature=self.temperature,
                     ),
                     timeout=timeout
@@ -1703,10 +1744,14 @@ Worker 汇报:
     ) -> tuple[Message, Optional[str]]:
         """带工具定义调用模型代理，返回 (消息响应, 错误信息) 以避免并发覆盖。"""
         role_name = agent.role.value if hasattr(agent, 'role') else 'unknown'
-        stats.record_call(role=role_name)
         self._last_streamed = False
         
         try:
+            messages, max_tokens = fit_model_request(
+                messages, tools, int(getattr(agent, "context_window", 0) or 64000),
+                agent.max_tokens or self.max_tokens,
+            )
+            stats.record_call(role=role_name)
             if use_live_stream:
                 with ui.create_live_session() as session:
                     def on_content(c):
@@ -1720,7 +1765,7 @@ Worker 汇报:
                     response = await agent.client.chat_stream(
                         messages=messages,
                         tools=tools,
-                        max_tokens=agent.max_tokens or self.max_tokens,
+                        max_tokens=max_tokens,
                         temperature=self.temperature,
                         on_content=on_content,
                         on_thinking=lambda t: session.update_thinking(t),
@@ -1748,7 +1793,7 @@ Worker 汇报:
                     agent.client.chat_stream(
                         messages=messages,
                         tools=tools,
-                        max_tokens=agent.max_tokens or self.max_tokens,
+                        max_tokens=max_tokens,
                         temperature=self.temperature,
                         on_content=lambda _c: set_state("生成中"),
                         on_thinking=lambda _t: set_state("思考中"),

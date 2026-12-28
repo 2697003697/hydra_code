@@ -223,6 +223,17 @@ class Config:
     def _get_default_role_configs(self) -> dict[str, RoleConfig]:
         return {role: RoleConfig(role=role) for role in VALID_ROLES}
 
+    def bind_role_model(self, role: str, model_name: Optional[str]) -> None:
+        """相同绑定保留角色覆盖值。切换模型时仅继承角色的思考强度。"""
+        current = self.role_configs[role]
+        if current.use_model == model_name:
+            return
+        if model_name is not None and model_name not in self.models:
+            raise ValueError(f"未找到模型 '{model_name}'。")
+        self.role_configs[role] = RoleConfig(
+            role=role, use_model=model_name, reasoning_effort=current.reasoning_effort
+        )
+
     def get_role_config(
         self, role: str
     ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[int]]:
@@ -521,7 +532,10 @@ def load_config_with_error() -> tuple[Config, Optional[str]]:
     except (OSError, UnicodeError, yaml.YAMLError) as e:
         return Config(), f"配置文件读取或解析失败（{config_path}）：{e}"
 
-    return parse_config(data), None
+    try:
+        return parse_config(data), None
+    except (ValueError, TypeError) as exc:
+        return Config(), f"配置文件内容无效（{config_path}）：{exc}"
 
 
 def load_config() -> Config:
@@ -539,6 +553,20 @@ def _parse_optional_reasoning_field(raw: Any) -> Optional[str]:
         return validate_reasoning_field(raw, required=False)
     except ValueError:
         return None
+
+
+def _normalize_yaml_reasoning_effort(raw: Any) -> Optional[str]:
+    # YAML 1.1 会将未加引号的 `off` 解析为布尔值 False
+    if raw is False:
+        return "off"
+    return normalize_reasoning_effort(raw)
+
+
+def _normalize_yaml_reasoning_values(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    normalized = {("off" if k is False else k): v for k, v in raw.items()}
+    return parse_reasoning_values_map(normalized)
 
 
 def parse_config(data: dict) -> Config:
@@ -574,9 +602,9 @@ def parse_config(data: dict) -> Config:
                     else None
                 ),
                 reasoning_preset=normalize_reasoning_preset(model_data.get("reasoning_preset")),
-                reasoning_effort=normalize_reasoning_effort(model_data.get("reasoning_effort")),
+                reasoning_effort=_normalize_yaml_reasoning_effort(model_data.get("reasoning_effort")),
                 reasoning_field=_parse_optional_reasoning_field(model_data.get("reasoning_field")),
-                reasoning_values=parse_reasoning_values_map(model_data.get("reasoning_values")),
+                reasoning_values=_normalize_yaml_reasoning_values(model_data.get("reasoning_values")),
             )
 
     role_configs: dict[str, RoleConfig] = {}
@@ -616,10 +644,10 @@ def parse_config(data: dict) -> Config:
                         if isinstance(role_data.get("api_version"), str)
                         else None
                     ),
-                    reasoning_effort=normalize_reasoning_effort(role_data.get("reasoning_effort")),
+                    reasoning_effort=_normalize_yaml_reasoning_effort(role_data.get("reasoning_effort")),
                     reasoning_preset=normalize_reasoning_preset(role_data.get("reasoning_preset")),
                     reasoning_field=_parse_optional_reasoning_field(role_data.get("reasoning_field")),
-                    reasoning_values=parse_reasoning_values_map(role_data.get("reasoning_values")),
+                    reasoning_values=_normalize_yaml_reasoning_values(role_data.get("reasoning_values")),
                 )
 
     raw_mode = data.get("default_work_mode") or "fast"
@@ -627,7 +655,7 @@ def parse_config(data: dict) -> Config:
     raw_dir = data.get("working_directory")
     working_directory = str(raw_dir).strip() if isinstance(raw_dir, str) and raw_dir.strip() else None
     if "default_reasoning_effort" in data:
-        default_reasoning_effort = normalize_reasoning_effort(data.get("default_reasoning_effort"))
+        default_reasoning_effort = _normalize_yaml_reasoning_effort(data.get("default_reasoning_effort"))
     else:
         default_reasoning_effort = "high"
 
@@ -889,6 +917,7 @@ models:
     max_tokens: 4096
 """
 
+    config_path.parent.mkdir(parents=True, exist_ok=True)
     with open(config_path, "w", encoding="utf-8") as f:
         f.write(sample_config)
     _apply_private_file_permissions(config_path)

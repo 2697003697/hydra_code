@@ -433,7 +433,8 @@ class SessionPersistenceAndPipeTests(IsolatedAsyncioTestCase):
         with (
             TemporaryDirectory() as root,
             patch.object(Path, "home", return_value=Path(root)),
-            patch.dict(os.environ, {"HYDRA_TEST_KEY": "test-key"}),
+            # 仅替换测试读取的环境副本。Windows 下 patch.dict 清空再恢复会丢失空值环境变量。
+            patch.object(os, "environ", os.environ | {"HYDRA_TEST_KEY": "test-key"}),
         ):
             cfg = parse_config({
                 "working_directory": root,

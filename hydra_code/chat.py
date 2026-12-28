@@ -5,6 +5,7 @@
 import json
 import time
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from pathlib import Path
 from typing import Optional
 
@@ -33,7 +34,13 @@ from .orchestration.loop_guard import (
     is_interactive_terminal,
     resolve_max_turns,
 )
-from .orchestration.utils import clip_head_tail
+from .orchestration.utils import (
+    _estimate_message_tokens,
+    clip_head_tail,
+    estimate_tool_tokens,
+    fit_model_request,
+    guard_messages_for_window,
+)
 from .prompts import (
     build_main_system_prompt,
     build_plan_system_prompt,
@@ -75,6 +82,16 @@ def _format_compact_user_text(text: str, limit: int = 3000) -> str:
     )
 
 
+def _with_session_stats(method):
+    """模型调用及其派生的异步协作者都记入当前会话。"""
+    @wraps(method)
+    async def wrapped(self, *args, **kwargs):
+        with self.usage.activate():
+            return await method(self, *args, **kwargs)
+
+    return wrapped
+
+
 @dataclass
 class ChatSession:
     config: Config
@@ -85,6 +102,7 @@ class ChatSession:
     leader_role: ModelRole = ModelRole.OPUS
     work_history: WorkHistory = field(default_factory=WorkHistory)
     memory: ConversationMemory = field(default_factory=ConversationMemory)
+    usage: stats.StatsScope = field(default_factory=stats.StatsScope, init=False, repr=False)
     last_error: Optional[str] = field(init=False, default=None)
     last_save_error: Optional[str] = field(init=False, default=None)
     last_response: str = field(init=False, default="")
@@ -96,6 +114,7 @@ class ChatSession:
     role_reasoning_efforts: dict[str, str] = field(default_factory=dict)
     _turn_mutated_code_files: list[str] = field(init=False, default_factory=list)
     _turn_code_mutated_since_last_cmd: bool = field(init=False, default=False)
+    _last_plan_streamed: bool = field(init=False, default=False)
 
     @property
     def plan_mode(self) -> bool:
@@ -130,7 +149,7 @@ class ChatSession:
                 self.mode = ModelRole.FAST.value
         elif self.config.default_work_mode in ("auto", "leader", "parallel"):
             self.mode = self.config.default_work_mode
-        stats.configure_pricing(self.config.get_all_role_pricing())
+        self.usage.configure_pricing(self.config.get_all_role_pricing())
         self.coordinator.apply_reasoning_overrides(
             self.reasoning_effort,
             self.role_reasoning_efforts,
@@ -223,6 +242,8 @@ class ChatSession:
         non_system = [m for m in self.messages if m.role != Role.SYSTEM]
         if not non_system:
             return None
+        with self.usage.activate():
+            usage_snapshot = stats.snapshot_session_stats()
         payload = {
             "working_dir": str(Path(self.working_dir).resolve()),
             "mode": self.mode,
@@ -232,7 +253,7 @@ class ChatSession:
             "messages": [session_store.serialize_message(m) for m in non_system],
             "work_history": session_store.serialize_work_history(self.work_history),
             "memory": session_store.serialize_memory(self.memory),
-            "stats": stats.snapshot_session_stats(),
+            "stats": usage_snapshot,
         }
         try:
             return session_store.save_session(self.session_id, payload)
@@ -320,7 +341,8 @@ class ChatSession:
         )
         self._setup_system_prompt()
         self.messages.extend(restored_messages)
-        stats.restore_session_stats(data.get("stats"))
+        with self.usage.activate():
+            stats.restore_session_stats(data.get("stats"))
         self.last_response = ""
         self.last_error = None
         self.last_save_error = None
@@ -355,6 +377,7 @@ class ChatSession:
                 continue
             self.coordinator.tool_registry.mark_file_read(rel, self.working_dir)
 
+    @_with_session_stats
     async def process_message(self, user_input: str):
         self.last_error = None
         self.last_response = ""
@@ -474,24 +497,30 @@ class ChatSession:
                 return agent
         return None
 
+    @_with_session_stats
     async def generate_plan(
         self,
         task_text: str,
         *,
         revision_feedback: str = "",
         previous_plan: str = "",
+        expand_mentions: bool = True,
     ) -> str:
         """在临时只读规划门禁下调研工作区并生成结构化中文执行方案。"""
         self.last_error = None
         self.last_response = ""
+        self._last_plan_streamed = False
         agent = self._select_plan_agent()
         if agent is None:
             self.last_error = "没有可用于规划的模型，请检查配置。"
             return f"错误：{self.last_error}"
 
-        expanded_task, attached = expand_at_mentions(task_text, self.working_dir)
-        if attached:
-            self._mark_attached_files_read(attached)
+        if expand_mentions:
+            expanded_task, attached = expand_at_mentions(task_text, self.working_dir)
+            if attached:
+                self._mark_attached_files_read(attached)
+        else:
+            expanded_task = task_text
         ctx = get_smart_context(Path(self.working_dir), self.work_history)
         context_str = ctx.get_lightweight_context()
         instructions, loaded_files = load_project_instructions(Path(self.working_dir))
@@ -564,15 +593,24 @@ class ChatSession:
                 )
                 pending_nudge = None
 
-                stats.record_call(role=agent.role.value)
+                plan_stream_buf: list[str] = []
                 try:
+                    req_messages, max_tokens = fit_model_request(
+                        req_messages, tools, self.config.get_role_context_window(agent.role.value),
+                        agent.max_tokens or self.config.max_tokens,
+                    )
+                    stats.record_call(role=agent.role.value)
                     with ui.create_live_session() as session:
+                        def _on_plan_content(chunk: str) -> None:
+                            plan_stream_buf.append(chunk)
+                            session.update_content(chunk)
+
                         response = await agent.client.chat_stream(
                             messages=req_messages,
                             tools=tools,
-                            max_tokens=agent.max_tokens or self.config.max_tokens,
+                            max_tokens=max_tokens,
                             temperature=self.config.temperature,
-                            on_content=session.update_content,
+                            on_content=_on_plan_content,
                             on_thinking=session.update_thinking,
                             on_tool_update=session.update_tool,
                         )
@@ -586,6 +624,7 @@ class ChatSession:
                         self.last_error = "未生成有效方案。"
                         return f"错误：{self.last_error}"
                     succeeded = True
+                    self._last_plan_streamed = bool(plan_stream_buf)
                     self.last_response = response.content
                     return response.content
 
@@ -674,9 +713,10 @@ class ChatSession:
     async def _process_plan(self, task_text: str) -> str:
         ui.print_turn_header("只读规划模式 (/plan)")
         started_at = time.time()
-        plan_text = await self.generate_plan(task_text)
+        plan_text = await self.generate_plan(task_text, expand_mentions=False)
         console.print()
-        console.print(Markdown(plan_text))
+        if plan_text and not self._last_plan_streamed:
+            console.print(Markdown(plan_text))
         ui.print_turn_footer(time.time() - started_at, stats.get_stats(), extra="只读规划")
         self.memory.add_message(MessageType.ASSISTANT, plan_text)
         self.messages.append(Message(role=Role.ASSISTANT, content=plan_text))
@@ -716,6 +756,7 @@ class ChatSession:
         lines.append(last_assistant)
         return "\n".join(lines)
 
+    @_with_session_stats
     async def compact_conversation(self, focus: str = "") -> tuple[bool, str]:
         """优先调用最经济的模型对历史对话执行结构化中文语义压缩。"""
         non_sys = [m for m in self.messages if m.role != Role.SYSTEM]
@@ -802,15 +843,20 @@ class ChatSession:
         used_label = "本地规则"
         if agent is not None:
             try:
+                request, max_tokens = fit_model_request(
+                    [
+                        Message(role=Role.SYSTEM, content="你是精炼的技术会话压缩助手，只输出结构化中文摘要。"),
+                        Message(role=Role.USER, content=compact_prompt),
+                    ],
+                    [], self.config.get_role_context_window(agent.role.value),
+                    min(agent.max_tokens or self.config.max_tokens, 2048),
+                )
                 stats.record_call(role=agent.role.value)
                 with use_reasoning_effort_override("off"):
                     response = await agent.client.chat_stream(
-                        messages=[
-                            Message(role=Role.SYSTEM, content="你是精炼的技术会话压缩助手，只输出结构化中文摘要。"),
-                            Message(role=Role.USER, content=compact_prompt),
-                        ],
+                        messages=request,
                         tools=[],
-                        max_tokens=min(agent.max_tokens or self.config.max_tokens, 2048),
+                        max_tokens=max_tokens,
                         temperature=0.0,
                     )
                 stats.record_usage(agent.role.value, getattr(response, "usage", None))
@@ -851,6 +897,7 @@ class ChatSession:
         interactive = self._is_interactive()
         loop_detector = LoopDetector()
         pending_nudge: Optional[str] = None
+        transient_messages: Optional[list[Message]] = None
         wrapping_up = False
         hit_limit = False
         step = 0
@@ -860,7 +907,7 @@ class ChatSession:
         self._turn_code_mutated_since_last_cmd = False
         verification_nudged = False
 
-        while max_turns is None or step < max_turns:
+        while max_turns is None or step < max_turns or wrapping_up:
             step += 1
             stream_buffer: list[str] = []
 
@@ -878,17 +925,14 @@ class ChatSession:
 
                     tools = [] if wrapping_up else self.coordinator.tool_registry.get_all_definitions()
                     window = self.config.get_role_context_window(role)
-                    # 各模型对工具定义的计费格式不同，按紧凑 JSON 估算，最多预留四分之一窗口。
-                    tool_tokens = 0
-                    if tools:
-                        schema = json.dumps(
-                            [tool.to_dict() for tool in tools], ensure_ascii=False, separators=(",", ":")
-                        )
-                        tool_tokens = min(count_tokens(schema), window // 4)
+                    tool_tokens = estimate_tool_tokens(tools)
                     request_messages = self._get_compact_messages(
-                        pending_nudge=pending_nudge, tool_tokens=tool_tokens
+                        pending_nudge=pending_nudge,
+                        transient_messages=transient_messages,
+                        tool_tokens=tool_tokens,
                     )
                     pending_nudge = None
+                    transient_messages = None
                     # 当前轮和系统提示必须保留。必要时缩小输出上限，避免发送超窗请求。
                     remaining = window - tool_tokens - sum(self._message_tokens(m) for m in request_messages)
                     if remaining <= 0:
@@ -915,31 +959,40 @@ class ChatSession:
                         console.print("[yellow]模型返回了空响应，已停止。[/yellow]")
                     break
 
+                if reply_text.strip():
+                    last_reply_text = reply_text
+                    self.last_response = reply_text
+
+                should_verify_nudge = (
+                    not wrapping_up
+                    and not response.tool_calls
+                    and reply_text.strip()
+                    and self.config.verify_after_edit
+                    and not verification_nudged
+                    and self._turn_code_mutated_since_last_cmd
+                    and not self.plan_mode
+                    and (max_turns is None or step < max_turns)
+                )
+                if should_verify_nudge:
+                    verification_nudged = True
+                    # 过早收尾文本仅作为瞬时上下文发给下一轮，避免历史出现连续 ASSISTANT 消息
+                    transient_messages = [
+                        response,
+                        Message(
+                            role=Role.USER,
+                            content=build_verify_after_edit_nudge(self._turn_mutated_code_files),
+                        ),
+                    ]
+                    continue
+
                 self.memory.add_message(
                     MessageType.ASSISTANT,
                     reply_text,
                     tool_calls=response.tool_calls,
                 )
-
                 self.messages.append(response)
-                if reply_text.strip():
-                    last_reply_text = reply_text
-                    self.last_response = reply_text
 
                 if wrapping_up or not response.tool_calls:
-                    if (
-                        not wrapping_up
-                        and not response.tool_calls
-                        and reply_text.strip()
-                        and self.config.verify_after_edit
-                        and not verification_nudged
-                        and self._turn_code_mutated_since_last_cmd
-                        and not self.plan_mode
-                        and (max_turns is None or step < max_turns)
-                    ):
-                        verification_nudged = True
-                        pending_nudge = build_verify_after_edit_nudge(self._turn_mutated_code_files)
-                        continue
                     break
 
                 any_succeeded, any_mutated = await self._process_tool_calls(response.tool_calls)
@@ -1051,18 +1104,7 @@ class ChatSession:
                 size += len(str(tc))
         return size
 
-    @classmethod
-    def _message_tokens(cls, msg: Message) -> int:
-        parts = [msg.content or ""]
-        if msg.reasoning_content:
-            parts.append(msg.reasoning_content)
-        for tc in msg.tool_calls or []:
-            parts.append(tc.name)
-            try:
-                parts.append(json.dumps(tc.arguments, ensure_ascii=False))
-            except (TypeError, ValueError, AttributeError):
-                parts.append(str(tc))
-        return count_tokens("\n".join(parts)) + 4
+    _message_tokens = staticmethod(_estimate_message_tokens)
 
     def _get_history_token_budget(self, role: Optional[str] = None, *, tool_tokens: int = 0) -> int:
         active_role = role or (self.mode if self.mode in ("fast", "pro", "sonnet", "opus") else self.leader_role.value)
@@ -1079,12 +1121,16 @@ class ChatSession:
         return max(0, min(int(usable * 0.75), usable - tool_tokens))
 
     def _get_compact_messages(
-        self, *, pending_nudge: Optional[str] = None, tool_tokens: int = 0
+        self,
+        *,
+        pending_nudge: Optional[str] = None,
+        transient_messages: Optional[list[Message]] = None,
+        tool_tokens: int = 0,
     ) -> list[Message]:
         """以 self.messages 为唯一来源按当前模型 Token 预算构建上下文。
 
         始终保留系统提示词；历史超出 Token 预算时按整轮丢弃（绝不拆分工具调用配对）；
-        当前轮完整保留，仅对较早且超长的工具结果进行截断。
+        保留当前任务和工具配对，必要时缩短工具结果。
         """
         msgs = self._sanitize_messages(self.messages)
         system: list[Message] = []
@@ -1103,6 +1149,8 @@ class ChatSession:
             history, current = body[:last_user], list(body[last_user:])
 
         # 瞬时提示参与预算计算，但不写入历史，也不改变当前轮的边界。
+        if transient_messages:
+            current.extend(transient_messages)
         if pending_nudge:
             current.append(Message(role=Role.USER, content=pending_nudge))
         tool_positions = [i for i, m in enumerate(current) if m.role == Role.TOOL]
@@ -1147,15 +1195,25 @@ class ChatSession:
                 if used + count_tokens(summary_block) <= budget:
                     system = [replace(system[0], content=(system[0].content or "") + summary_block)]
 
-        return system + history_msgs + current
+        prepared = system + history_msgs + current
+        if tool_positions:
+            return guard_messages_for_window(
+                prepared, self.config.get_role_context_window(self.mode),
+                task_index=len(system) + len(history_msgs), tool_tokens=tool_tokens,
+            )
+        return prepared
 
     async def _process_tool_calls(self, tool_calls: list[ToolCall]) -> tuple[bool, bool]:
+        from .orchestration.utils import did_command_actually_run
+
         any_succeeded = False
         any_mutated = False
         results = await self.coordinator.tool_registry.execute_batch(
             tool_calls, self.working_dir, role=self.mode
         )
         for tool_call, result in zip(tool_calls, results):
+            if tool_call.name == "run_command" and did_command_actually_run(tool_call, result):
+                self._turn_code_mutated_since_last_cmd = False
             if result.success:
                 any_succeeded = True
                 if tool_call.name in _MUTATING_TOOLS:
@@ -1199,7 +1257,6 @@ class ChatSession:
                         if src:
                             self.work_history.add_file_deleted(src)
                 elif tool_call.name == "run_command":
-                    self._turn_code_mutated_since_last_cmd = False
                     self.work_history.add_command(args.get("command", ""))
 
             message = result.to_message(tool_call.id)
@@ -1213,7 +1270,8 @@ class ChatSession:
         self.memory.clear()
         self.work_history = WorkHistory()
         self.coordinator.reset_context(self.work_history)
-        stats.reset_session_stats()
+        with self.usage.activate():
+            stats.reset_session_stats()
         self._setup_system_prompt()
 
     def get_collaboration_status(self) -> dict:

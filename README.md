@@ -1,5 +1,7 @@
 # Hydra Code
 
+当前版本 **v2.4.1** · [更新日志](CHANGELOG.md) · [架构决策](docs/ARCHITECTURE_DECISIONS.md)
+
 Hydra Code 是一个在本地终端运行的 AI 编程助手。它通过 OpenAI 兼容接口调用模型，支持按角色选择模型、自动路由、Leader 分工和分批并行执行。
 
 - **模型与角色解耦**：在 YAML 中维护模型库，多个角色可以引用同一个模型。
@@ -88,9 +90,15 @@ roles:
 
 `single_model_mode: true` 时按 `default_work_mode` 选择单模型角色；设为 `false` 时启动自动路由。`provider` 仅用于协议适配（支持 `openai` / `openai-compatible` / `deepseek` / `azure`，其他兼容 OpenAI 接口的服务商统一填 `openai` 并设置 `base_url`）。配置同时支持可选的 `context_window`（窗口 Token 数，未填按模型名推断）、`request_timeout`（请求超时秒数，角色 → 模型 → 全局 → 120s）、`auto_compact`（默认 `true`）、`verify_after_edit`（默认 `true`，修改源码文件后未跑验证命令时在单模型/Auto 简单路径最多提醒一次）、Azure 专用的 `api_version`，以及模型/角色/全局思考强度配置（`default_reasoning_effort`、`reasoning_preset`、`reasoning_effort`、`reasoning_field`、`reasoning_values`）：
 
-- 支持标准档位 `default`（继承）/ `off` / `low` / `medium` / `high` / `xhigh` / `max` 以及模型级自定义强度名和会话级临时值（字符串、数值、布尔、JSON 对象）。
+- 支持标准档位 `default`（继承）/ `off` / `low` / `medium` / `high` / `xhigh` / `max` 和自定义档位。自定义映射可传递布尔值、有限数值或 JSON 对象。建议在 YAML 中将 `"off"` 加上引号。若加载配置时报告数值溢出，请检查自定义映射中的 `.inf`、`1e309` 等值。
 - 协议预设支持 `auto`、`reasoning_effort`、`enable_thinking`、`thinking_budget`、`thinking_object`、`none`、`custom`；`reasoning_field` 支持点号嵌套路径与 `extra_body` 多键合并（禁止覆盖 `model`/`messages`/`tools`/`stream` 等核心协议字段）。
 - 生效优先级为：`会话角色 > 会话统一 > 角色默认 > 模型默认 > 全局默认`；无覆盖的角色仍保持简写字符串 `fast: deepseek-official`，有角色级 `reasoning_effort` 等覆盖时使用 `{ use_model: ..., reasoning_effort: ... }`。更改配置后可先运行 `hydra --roles` 核对角色映射。
+
+### 修改已有模型
+
+在工作台保存角色映射或运行 `/model use` 时，沿用原模型会保留该角色的 `max_tokens`、`context_window`、`request_timeout` 和 `api_version`。切换到另一模型时会保留角色的默认思考强度，其他覆盖项需按新模型重新设置。模型客户端初始化或配置文件写入失败时，当前会话继续使用原配置。
+
+在工作台编辑模型时，留空本机密钥输入框会保留已有密钥。要取消已有的 `env:` 引用，请在环境变量模式下清空引用并保存。即使变量尚未设置，也可以清除引用。此操作只修改模型配置，系统环境变量保持原样。
 
 ## 使用方法
 
@@ -138,6 +146,8 @@ git diff | hydra "审查这些改动"
 - `hydra -y` 或模式命令加 `-y`（如 `/leader sonnet -y`）会为当前会话开启全量自动确认。`/yes` 可随时切换，`/config` 查看当前状态。切换模式、清空历史、使用 `/model use` 更换模型均保留当前状态，不会把临时授权写回配置文件。
 - `hydra --config` 查看配置文件中的默认值；只有将 `auto_approve` 设为 `true` 才会默认跳过全部确认。
 
+`git clean` 的影响预览会忽略静默显示选项，保留支持的路径范围和排除规则。命令带有 Git 全局选项时会跳过本地预演，并提示手动核对。预览只反映当时的工作区状态。
+
 `run_command` 不读取终端输入，也不会在命令失败后自行安装依赖或重跑。工具确认不是沙箱，也不控制工作区扫描或发送给模型的上下文。请在可信的工作目录中使用，并检查命令的完整内容。
 
 ## 本地可视化工作台（`hydra web`）
@@ -174,7 +184,9 @@ hydra web -d ./demo -p 8765 --no-browser
 - **架构决策文档**：关于模式选型、KV Cache 权衡、权限约束与返工控制的设计说明详见 [docs/ARCHITECTURE_DECISIONS.md](docs/ARCHITECTURE_DECISIONS.md)。
 
 ### 并行模式
-由最强模型（优先 `Opus`）完成架构设计与模块分工，按 `target_files` 分批并行实现，并在失败时反思修复与统一整合报告。
+
+优先由 `Opus` 设计架构和分配模块，按 `target_files` 分批执行。模块修复失败后，整合阶段会逐项检查声明的目标。只有整合阶段实际写入且最终仍存在的文件才计入补救结果。目录目标需要有保留下来的文件，临时文件被删除或移出后留下的空目录不算完成。
+
 ```bash
 /parallel
 ```
@@ -237,7 +249,7 @@ Leader 会根据用户意图调整行为：
 | `/leader [role]` | 切换到 Leader 主从模式（默认 `opus`） |
 | `/parallel` | 切换到 Parallel 并行模式 |
 | `/auto` | 切换到 Auto 自动路由模式 |
-| `/clear` | 清除对话历史 |
+| `/clear` | 清空当前会话的历史、统计和检查点，并清理后台命令 |
 | `/context` | 显示代码库上下文 |
 | `/status` | 显示协作状态 |
 | `/memory` | 查看本次会话的记忆统计 |
@@ -255,9 +267,11 @@ Leader 会根据用户意图调整行为：
 
 文件工具的检查点仅在当前会话中有效，默认保留最近 20 轮有文件变更的记录。覆盖大于 2 MiB 的文件时会先在本机临时目录备份。删除操作会先移入临时回收区。无法完成所需备份时，工具会中止操作。取消任务时，已提交的文件变更仍可用 `/undo` 回滚。
 
-普通回滚会核对文件内容和目录清单。目录很大时核对可能需要一些时间。检测到外部改动或无法核实时，请先检查并另存需要保留的文件，再决定是否使用 `--force`。通过 `run_command` 产生的改动不在文件检查点内。
+普通回滚会核对文件内容和目录清单。即使工具随后写入同目录的其他文件，`/undo` 仍会检查你手动保存的改动。检测到冲突时会保留检查点。请先另存要保留的内容，再决定是否使用 `--force`。通过 `run_command` 产生的改动不在文件检查点内。
 
-`/resume` 会恢复对话和累计用量，费用按当前价格配置重新估算。没有用量记录的旧会话从零开始统计。恢复历史会话不会恢复文件检查点或临时备份。
+同一轮中移动目录、修改子文件、再删除整个目录时，`/undo` 会把子文件恢复到原目录。如果文件被占用导致部分恢复失败，解除占用后可再次执行 `/undo`。
+
+`/resume` 会恢复对话和本会话的累计用量，重置本轮计数，并按当前单价重新估算费用。没有用量记录的旧会话从零开始统计。清空或恢复会话时会清理旧会话的后台命令与日志。存档不包含运行中的进程、文件检查点或临时备份。
 
 ## 协作与上下文
 
@@ -265,7 +279,8 @@ Leader 会根据用户意图调整行为：
 - 命令与文件安全精修：`command_guard.py` 对复合与嵌套命令做引号感知解析并收紧 `auto` 模式安全命令白名单，高危命令执行前创建零侵入 Git 安全快照；无 shell 元字符的纯只读查询命令默认免确认，常规命令选 `a` 仅在本会话放行该命令前缀；`edit_file`/覆盖写入启用 Read-before-Edit 硬护栏、分块流式指纹二次校验（`FileWriteGuard`）、按路径串行锁与取消落盘收敛，避免等待确认或并发写入覆盖新改动；`delete_file` 回收区移入失败时直接中止删除，且同轮大文件/目录移动后由工具重建源路径仍可无损 `/undo`（外部新建同名文件继续受保护）。
 - 自动工作区工具链画像与统一提示词内核：轻量上下文零子进程识别 Git 分支、Python `.venv`/`pytest`/`unittest`、Node 包管理器与脚本、Go/Rust/Java/.NET 等工具链提示；全模式共用 `hydra_code/prompts.py` 工程纪律与工具/并发路由策略（静态前置保护前缀缓存），并在单模型与 Auto 简单路径提供可关闭的 `verify_after_edit` 单次验证闭环提醒。
 - 轻量 AST 符号级 Repo Map：`/context` 与各模式轻量上下文会自动附带 Python AST / 多语言正则顶层符号索引，降低前期探索轮数。
-- 模型感知上下文预算与自动压缩：单模型上下文改按当前模型窗口（配置 `context_window` 或按模型名推断）扣除预留输出与系统提示后的 Token 预算裁剪；交互会话达预算 80% 时默认自动调用 `compact_conversation()`（设 `auto_compact: false` 可关闭，非交互单次模式不额外触发压缩调用）。
+- **上下文窗口** 按角色设置、模型设置、模型名推断的顺序确定。单模型、Auto、Leader、Worker、Parallel 和只读规划会在请求前估算消息、工具定义与回复所需的空间。预算紧张时优先保留当前需求和最近的工具调用配对，必要时缩短工具结果。若仍超出窗口，请缩短输入、减少附件或改用更大窗口的模型。
+- **自动压缩** 在交互式单模型会话接近历史预算的 80% 且消息足够时触发。设置 `auto_compact: false` 可关闭，非交互单次模式不会额外调用模型压缩历史。
 - 超长工具输出落盘与分页回读：超过 8000 字符的工具输出自动落盘至会话临时目录（仅向 `read_file` 开放只读白名单，写/改/删仍严守工作区边界），消息内展示头尾预览与 `read_file` 分页路径，会话重置或退出时自动销毁清理。
 - 搜索、编码、批量编辑与后台长任务：`search_code` 优先调用 `rg`（无 `rg` 或中文零命中时回退 Python 扫描，支持 `offset`/`max_matches` 分页）；统一编码识别（`codebase/encoding.py`）支持 BOM（含 UTF-16/UTF-32 字节序保留） / UTF-8 / GB18030 / 系统编码并按原编码写回，`edit_file` 保留原有 `CRLF`/`CR`/`LF` 行尾且支持 `edits` 数组同文件原子批量编辑；`run_command` 支持 `background=true` 配合 `check_command`/`stop_command` 执行长耗时测试或构建（退出自动清理残留进程）；`todo_write` 仅对单模型/Auto 简单路径开放（与 Leader/Parallel 协作看板隔离），并在回合结束或取消时自动收口未完成项。
 - API 重试与超时控制：支持可配置 `request_timeout`（连接/读超时分离）以及带 jitter、优先遵循 `Retry-After` 并受总时长上限（30s）约束的指数退避重试。

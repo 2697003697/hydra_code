@@ -22,10 +22,16 @@ from .loop_guard import (
     resolve_max_turns,
 )
 from .roles import ModelRole, ROLE_PROFILES
-from .utils import clip_head_tail, is_within_target_files
+from .utils import (
+    clip_head_tail,
+    fit_model_request,
+    guard_messages_for_window,
+    is_within_target_files,
+    normalize_workspace_rel_path,
+)
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..tools import ToolRegistry, ToolResult
-from ..tools.base import is_readonly_command
+from ..tools.base import READ_ONLY_TOOLS as BASE_READ_ONLY_TOOLS, is_readonly_command
 from ..prompts import build_leader_system_prompt, build_worker_system_prompt
 from ..tools.command_tools import get_shell_syntax_rules
 from ..ui import ui
@@ -41,14 +47,7 @@ LEADER_TOOL_TRUNCATE_AT = 3000
 LEADER_TOOL_KEEP_CHARS = 2500
 LEADER_KEEP_RECENT_MSGS = 6
 
-READONLY_TOOLS = frozenset({
-    "read_file",
-    "list_directory",
-    "search_files",
-    "search_code",
-    "get_file_info",
-    "fetch_url",
-})
+READONLY_TOOLS = (BASE_READ_ONLY_TOOLS - {"todo_write"}) | {"fetch_url"}
 
 META_TOOLS = frozenset({
     "delegate_task",
@@ -142,39 +141,38 @@ def _normalize_target_files(raw: Any) -> list[str]:
     return [item.strip() for item in items if item.strip()]
 
 
-def _norm_rel_path(path_str: str) -> str:
-    p = path_str.strip().replace("\\", "/")
-    p = re.sub(r"/+", "/", p)
-    while p.startswith("./"):
-        p = p[2:]
-    p = p.rstrip("/")
-    if not p or p == ".":
-        return "."
-    if sys.platform == "win32":
-        p = p.lower()
-    return p
+def _norm_rel_path(path_str: str, working_dir: Optional[str | Path] = None) -> str:
+    normalized = normalize_workspace_rel_path(path_str, working_dir=working_dir)
+    return normalized if normalized is not None else ".."
 
 
-def _paths_conflict(files_a: list[str], files_b: list[str]) -> bool:
-    norm_a = [_norm_rel_path(p) for p in files_a]
-    norm_b = [_norm_rel_path(p) for p in files_b]
+def _paths_conflict(
+    files_a: list[str],
+    files_b: list[str],
+    working_dir: Optional[str | Path] = None,
+) -> bool:
+    norm_a = [normalize_workspace_rel_path(p, working_dir=working_dir) for p in files_a]
+    norm_b = [normalize_workspace_rel_path(p, working_dir=working_dir) for p in files_b]
     for a in norm_a:
         for b in norm_b:
-            if a == "." or b == ".":
+            if a is None or b is None or a == "." or b == ".":
                 return True
             if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
                 return True
     return False
 
 
-def _can_run_parallel(file_lists: list[list[str]]) -> bool:
+def _can_run_parallel(
+    file_lists: list[list[str]],
+    working_dir: Optional[str | Path] = None,
+) -> bool:
     if len(file_lists) < 2:
         return False
     if any(not fl for fl in file_lists):
         return False
     for i in range(len(file_lists)):
         for j in range(i + 1, len(file_lists)):
-            if _paths_conflict(file_lists[i], file_lists[j]):
+            if _paths_conflict(file_lists[i], file_lists[j], working_dir=working_dir):
                 return False
     return True
 
@@ -284,6 +282,7 @@ class LeaderCollaborator:
         self._taken_over = False
         self._take_over_reason = ""
         self._shared_changes: list[str] = []
+        self._mutation_count: int = 0
         self.last_error: Optional[str] = None
 
     def _compute_workers(self) -> dict[ModelRole, Any]:
@@ -465,8 +464,12 @@ class LeaderCollaborator:
         tools.append(finish_tool)
         return tools
 
-    def _prepare_leader_messages(self, messages: list[Message]) -> list[Message]:
-        """未超过极高阈值时原样透传消息以保护前缀缓存，仅超限后做温和截断保底。"""
+    def _prepare_leader_messages(
+        self, messages: list[Message], *, context_window: Optional[int] = None
+    ) -> list[Message]:
+        """预先缩短特大历史结果，随后在调用前按各角色的实际窗口核算预算。"""
+        if context_window is not None:
+            messages = guard_messages_for_window(messages, context_window, task_index=1)
         total_chars = sum(_estimate_message_chars(m) for m in messages)
         if total_chars <= LEADER_CONTEXT_GUARD_CHARS:
             return messages
@@ -507,6 +510,7 @@ class LeaderCollaborator:
         self._taken_over = False
         self._take_over_reason = ""
         self._shared_changes = []
+        self._mutation_count = 0
         self.last_error = None
 
         leader_agent = self._pick_leader()
@@ -618,7 +622,7 @@ class LeaderCollaborator:
             return f"{last_text}\n\n{prefix}" if last_text else prefix
 
         with ui.live_monitor(monitor, refresh_per_second=4):
-            while self.max_steps is None or step < self.max_steps:
+            while self.max_steps is None or step < self.max_steps or wrapping_up:
                 step += 1
                 monitor.update_round(step, self.max_steps)
                 monitor.set_phase(f"第 {step} 轮：Leader 思考中...")
@@ -777,12 +781,12 @@ class LeaderCollaborator:
         """执行 Leader 本轮的一批工具调用；无路径冲突的委派自动并发执行。"""
         results_by_id: dict[str, Message] = {}
         valid_delegations: list[_PendingDelegation] = []
-        prev_shared_len = len(self._shared_changes)
+        prev_mutation_count = self._mutation_count
         asked_user = False
         any_succeeded = False
         any_mutated = False
 
-        if self.workers:
+        if self.workers and not self.tool_registry.plan_mode:
             for tc in tool_calls:
                 if tc.name != "delegate_task" or tc.parse_error:
                     continue
@@ -801,7 +805,7 @@ class LeaderCollaborator:
 
         parallel_ids: set[str] = set()
         if len(valid_delegations) >= 2:
-            if _can_run_parallel([d.target_files for d in valid_delegations]):
+            if _can_run_parallel([d.target_files for d in valid_delegations], working_dir=self.working_dir):
                 parallel_ids = {d.tool_call.id for d in valid_delegations}
                 prepared: list[tuple[_PendingDelegation, SubTask]] = []
                 for d in valid_delegations:
@@ -896,6 +900,12 @@ class LeaderCollaborator:
                 results_by_id[tc.id] = Message(
                     role=Role.TOOL, content=content, tool_call_id=tc.id
                 )
+            elif tool_name in ("take_over", "delegate_task", "review_task") and self.tool_registry.plan_mode:
+                results_by_id[tc.id] = Message(
+                    role=Role.TOOL,
+                    content=f"Error: 当前处于只读规划模式 (/plan)，禁止调用 '{tool_name}'。",
+                    tool_call_id=tc.id,
+                )
             elif tool_name == "take_over":
                 reason = str(args.get("reason") or "").strip() or "Leader 接管执行"
                 self._taken_over = True
@@ -956,7 +966,7 @@ class LeaderCollaborator:
                 monitor.add_log(f"工具：{tool_name}")
                 results_by_id[tc.id] = result.to_message(tc.id)
 
-        if len(self._shared_changes) > prev_shared_len:
+        if self._mutation_count > prev_mutation_count:
             any_mutated = True
         ordered = [results_by_id[tc.id] for tc in tool_calls]
         turn_meta = {
@@ -1194,11 +1204,10 @@ class LeaderCollaborator:
             if isinstance(val, str) and val.strip():
                 candidates.append(val.strip())
         else:
-            for key in ("file_path", "path", "directory_path"):
+            for key in ("directory_path", "file_path", "path"):
                 val = args.get(key)
                 if isinstance(val, str) and val.strip():
                     candidates.append(val.strip())
-                    break
 
         root = Path(self.working_dir).resolve()
         for raw in candidates:
@@ -1212,7 +1221,7 @@ class LeaderCollaborator:
                     f"并发写保护：路径 '{raw}' 超出工作区或当前任务 target_files 范围 "
                     f"({', '.join(allowed_write_files)})。请勿越界修改，直接在汇报中上报 Leader。"
                 )
-            if not is_within_target_files(rel, allowed_write_files):
+            if not is_within_target_files(rel, allowed_write_files, working_dir=self.working_dir):
                 return (
                     f"并发写保护：路径 '{raw}' 不在当前任务声明的 target_files 范围内 "
                     f"({', '.join(allowed_write_files)})。请勿越界修改共享文件，直接在汇报中上报 Leader。"
@@ -1253,13 +1262,18 @@ class LeaderCollaborator:
                 elif not result.success:
                     _append_unique(record.failed_tools, f"run_command({short_cmd})")
                     record.last_error_detail = self._extract_error_tail(result.error or result.output)
-            _append_unique(self._shared_changes, f"[{role}] 命令 `{short_cmd}` ({status})")
-            if result.success and self.work_history is not None and cmd:
-                self.work_history.add_command(cmd)
+            if result.success:
+                _append_unique(self._shared_changes, f"[{role}] 命令 `{short_cmd}` ({status})")
+                if not is_readonly_command(cmd):
+                    self._mutation_count += 1
+                if self.work_history is not None and cmd:
+                    self.work_history.add_command(cmd)
         elif result.success:
             meta = result.metadata if isinstance(result.metadata, dict) else {}
             is_created = bool(meta.get("created", True))
             actual_target = str(meta.get("target_path") or path)
+            if tool_call.name in _WRITE_GUARD_TOOLS:
+                self._mutation_count += 1
             if tool_call.name == "write_file" and path:
                 if record is not None:
                     _append_unique(record.files_created if is_created else record.files_modified, path)
@@ -1461,6 +1475,10 @@ class LeaderCollaborator:
         from .. import stats
         client = agent.client
         role_name = agent.role.value
+        messages, max_tokens = fit_model_request(
+            messages, tools, int(getattr(agent, "context_window", 0) or 64000),
+            agent.max_tokens or self.max_tokens,
+        )
         stats.record_call(role=role_name)
 
         if is_worker:
@@ -1475,7 +1493,7 @@ class LeaderCollaborator:
             response = await client.chat_stream(
                 messages=messages,
                 tools=tools,
-                max_tokens=agent.max_tokens or self.max_tokens,
+                max_tokens=max_tokens,
                 temperature=self.temperature,
                 on_content=lambda _c: set_worker_state("生成中"),
                 on_thinking=lambda _t: set_worker_state("思考中"),
@@ -1508,7 +1526,7 @@ class LeaderCollaborator:
             response = await client.chat_stream(
                 messages=messages,
                 tools=tools,
-                max_tokens=agent.max_tokens or self.max_tokens,
+                max_tokens=max_tokens,
                 temperature=self.temperature,
                 on_content=on_content,
                 on_thinking=on_thinking,

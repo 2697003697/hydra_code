@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import base64
 import fnmatch
 import json
 import os
@@ -12,9 +13,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..clients.base import ToolDefinition
-from ..codebase.encoding import detect_text_encoding
+from ..codebase.encoding import decode_preview, detect_text_encoding
 from ..codebase.ignore import GitIgnoreMatcher, is_binary_file
-from .base import Tool, ToolResult
+from .base import Tool, ToolResult, _is_sensitive_file_path, _targets_sensitive_file
 from .file_tools import _resolve_safe_path, is_within_working_dir
 
 MAX_SEARCH_FILE_SIZE = 1024 * 1024  # 1 MB
@@ -170,7 +171,9 @@ class SearchCodebaseTool(Tool):
                 *cmd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                cwd=str(base),
+                limit=4 * 1024 * 1024,
             )
         except OSError:
             return None
@@ -182,11 +185,13 @@ class SearchCodebaseTool(Tool):
         cur_display = ""
         cur_match_lines: list[int] = []
         cur_line_texts: dict[int, str] = {}
+        skip_sensitive_in_dir = target.is_dir()
 
         def _flush_file() -> None:
             nonlocal total_matches, capped, cur_file, cur_display, cur_match_lines, cur_line_texts
             if cur_file is not None and cur_match_lines and not capped:
-                if is_within_working_dir(cur_file, base):
+                is_sensitive = skip_sensitive_in_dir and _targets_sensitive_file(str(cur_file), str(base))
+                if not is_sensitive and is_within_working_dir(cur_file, base):
                     total_matches, capped = _format_rg_file_blocks(
                         cur_display, cur_match_lines, cur_line_texts,
                         offset, max_matches, total_matches, results,
@@ -199,7 +204,22 @@ class SearchCodebaseTool(Tool):
         try:
             assert proc.stdout is not None
             while True:
-                raw_line = await proc.stdout.readline()
+                try:
+                    raw_line = await proc.stdout.readline()
+                except ValueError:
+                    # 单行超过 4MB 时丢弃剩余字节直到换行，避免中断整个搜索
+                    while True:
+                        try:
+                            chunk = await proc.stdout.readuntil(b"\n")
+                            break
+                        except asyncio.LimitOverrunError as exc:
+                            await proc.stdout.readexactly(exc.consumed)
+                        except asyncio.IncompleteReadError:
+                            chunk = b""
+                            break
+                    if not chunk:
+                        break
+                    continue
                 if not raw_line:
                     break
                 try:
@@ -210,7 +230,13 @@ class SearchCodebaseTool(Tool):
                 data = event.get("data") or {}
                 if ev_type == "begin":
                     _flush_file()
-                    raw_path = (data.get("path") or {}).get("text")
+                    path_obj = data.get("path") or {}
+                    raw_path = path_obj.get("text")
+                    if not raw_path and path_obj.get("bytes"):
+                        try:
+                            raw_path = decode_preview(base64.b64decode(path_obj["bytes"]))
+                        except (ValueError, TypeError):
+                            raw_path = None
                     if raw_path:
                         p = Path(raw_path)
                         cur_file = p if p.is_absolute() else (base / p)
@@ -221,7 +247,15 @@ class SearchCodebaseTool(Tool):
                             cur_display = cur_file.name
                 elif ev_type in ("match", "context") and cur_file is not None:
                     line_no = data.get("line_number")
-                    text = (data.get("lines") or {}).get("text", "")
+                    lines_obj = data.get("lines") or {}
+                    text = lines_obj.get("text")
+                    if text is None and lines_obj.get("bytes"):
+                        try:
+                            text = decode_preview(base64.b64decode(lines_obj["bytes"]))
+                        except (ValueError, TypeError):
+                            text = ""
+                    if text is None:
+                        text = ""
                     if isinstance(line_no, int):
                         cur_line_texts[line_no] = text
                         if ev_type == "match":
@@ -304,6 +338,8 @@ class SearchCodebaseTool(Tool):
             for file_name in files:
                 file_path = root_path / file_name
                 if file_path.is_symlink() and not is_within_working_dir(file_path, base):
+                    continue
+                if _is_sensitive_file_path(file_name) or _targets_sensitive_file(str(file_path), str(base)):
                     continue
                 rel_base = file_path.relative_to(base).as_posix()
                 if matcher.is_ignored(rel_base, is_dir=False):

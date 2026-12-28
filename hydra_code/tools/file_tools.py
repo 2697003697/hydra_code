@@ -9,21 +9,44 @@ import os
 import re
 import threading
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Optional
 
 from ..clients.base import ToolDefinition
 from ..codebase.encoding import detect_text_encoding
-from ..codebase.ignore import GitIgnoreMatcher, is_binary_file
+from ..codebase.ignore import GitIgnoreMatcher, _translate_glob_char_class, is_binary_file
 from .base import FileWriteGuard, FileWriteTool, Tool, ToolResult
 
 MAX_LINE_CHARS = 4000
 MAX_READ_OUTPUT_CHARS = 7800
+MAX_COUNTED_BYTES = 2 * 1024 * 1024
 MAX_COLLECTED_FILE_MATCHES = 1000
 MAX_COUNTED_FILE_MATCHES = 5000
 
 _EXTRA_READ_LOCK = threading.Lock()
 _EXTRA_READ_DIRS: set[Path] = set()
+_EXTRA_READ_UNSET = object()
+_ACTIVE_EXTRA_READ_DIR: ContextVar[Any] = ContextVar(
+    "hydra_active_extra_read_dir", default=_EXTRA_READ_UNSET
+)
+
+
+@contextmanager
+def use_extra_read_dir(path: Optional[Path]):
+    """在当前异步上下文内限定 read_file 允许访问的落盘临时目录，避免跨会话串读。"""
+    resolved: Optional[Path] = None
+    if path is not None:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = None
+    token = _ACTIVE_EXTRA_READ_DIR.set(resolved)
+    try:
+        yield
+    finally:
+        _ACTIVE_EXTRA_READ_DIR.reset(token)
 
 
 def register_extra_read_dir(path: Path) -> None:
@@ -92,17 +115,16 @@ def _glob_pattern_to_regex(pattern: str) -> re.Pattern[str]:
             parts.append("[^/]")
             i += 1
         elif ch == "[":
-            end = normalized.find("]", i + 1)
-            if end == -1:
-                parts.append(re.escape(ch))
-                i += 1
-            else:
-                parts.append(normalized[i:end + 1].replace("\\", "\\\\"))
-                i = end + 1
+            piece, i = _translate_glob_char_class(normalized, i)
+            parts.append(piece)
         else:
             parts.append(re.escape(ch))
             i += 1
-    return re.compile("^" + "".join(parts) + "$", re.IGNORECASE if os.name == "nt" else 0)
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    try:
+        return re.compile("^" + "".join(parts) + "$", flags)
+    except re.error:
+        return re.compile("^" + re.escape(normalized) + "$", flags)
 
 
 def _match_glob(rel_posix: str, regex: re.Pattern[str]) -> bool:
@@ -131,11 +153,39 @@ def _resolve_safe_path(file_path: str, working_dir: str, *, allow_extra_read: bo
     if base in path.parents or path == base:
         return path
     if allow_extra_read:
-        with _EXTRA_READ_LOCK:
-            extra_dirs = tuple(_EXTRA_READ_DIRS)
-        for extra in extra_dirs:
-            if extra in path.parents:
+        scoped = _ACTIVE_EXTRA_READ_DIR.get()
+        if scoped is not _EXTRA_READ_UNSET:
+            if scoped is not None and scoped in path.parents:
                 return path
+        else:
+            with _EXTRA_READ_LOCK:
+                extra_dirs = tuple(_EXTRA_READ_DIRS)
+            for extra in extra_dirs:
+                if extra in path.parents:
+                    return path
+    return f"Path traversal denied: {file_path} is outside working directory"
+
+
+def _resolve_safe_link_path(file_path: str, working_dir: str) -> Path | str:
+    """校验父目录位于工作区内，但保留末级符号链接本身不解引用。"""
+    raw = Path(file_path)
+    if raw.name in ("", ".", ".."):
+        return _resolve_safe_path(file_path, working_dir)
+    if not raw.is_absolute():
+        raw = Path(working_dir) / raw
+    try:
+        base = Path(working_dir).resolve()
+        parent = raw.parent.resolve()
+        if parent != base and base not in parent.parents:
+            return f"Path traversal denied: {file_path} is outside working directory"
+        entry = parent / raw.name
+        if entry.is_symlink():
+            return entry
+        resolved = entry.resolve()
+        if resolved == base or base in resolved.parents:
+            return resolved
+    except OSError as exc:
+        return str(exc)
     return f"Path traversal denied: {file_path} is outside working directory"
 
 
@@ -221,9 +271,11 @@ class ReadFileTool(Tool):
 
             for try_enc, try_err in attempts:
                 total_lines = 0
+                lines_capped = False
                 selected_lines = []
                 used_chars = 0
                 budget_stopped = False
+                file_size = path.stat().st_size
                 try:
                     with open(path, "r", encoding=try_enc, errors=try_err) as f:
                         i = 0
@@ -265,23 +317,42 @@ class ReadFileTool(Tool):
                                 break
                             i += 1
                         if i >= end or budget_stopped:
-                            for _ in f:
-                                total_lines += 1
+                            if file_size <= MAX_COUNTED_BYTES:
+                                for _ in f:
+                                    total_lines += 1
+                            else:
+                                counted_chars = 0
+                                saw_tail_text = False
+                                last_char = ""
+                                while True:
+                                    if counted_chars >= MAX_COUNTED_BYTES:
+                                        lines_capped = True
+                                        break
+                                    rem_chunk = f.read(65536)
+                                    if not rem_chunk:
+                                        if saw_tail_text and last_char != "\n":
+                                            total_lines += 1
+                                        break
+                                    saw_tail_text = True
+                                    last_char = rem_chunk[-1]
+                                    total_lines += rem_chunk.count("\n")
+                                    counted_chars += len(rem_chunk)
                     used_encoding, used_err_mode = try_enc, try_err
                     break
                 except UnicodeDecodeError:
                     continue
 
             next_offset = start + len(selected_lines) + 1
-            has_more = budget_stopped or (end < total_lines)
+            has_more = budget_stopped or lines_capped or (end < total_lines)
             has_prev = start > 0
 
             output = "".join(formatted for _, formatted in selected_lines)
+            total_label = f"{total_lines}+" if lines_capped else str(total_lines)
 
             if selected_lines:
-                info_parts = [f"第 {start + 1}-{start + len(selected_lines)} 行 / 共 {total_lines} 行"]
+                info_parts = [f"第 {start + 1}-{start + len(selected_lines)} 行 / 共 {total_label} 行"]
             else:
-                info_parts = [f"共 {total_lines} 行（offset={offset} 超出范围）"]
+                info_parts = [f"共 {total_label} 行（offset={offset} 超出范围）"]
             if used_err_mode == "replace":
                 info_parts.append("编码: utf-8(含无法解码字符)")
             elif used_encoding not in ("utf-8", "utf-8-sig"):
@@ -930,7 +1001,7 @@ class DeleteFileTool(Tool):
         if not file_path:
             return ToolResult(success=False, output="", error="No file path provided")
 
-        resolved = _resolve_safe_path(file_path, working_dir)
+        resolved = _resolve_safe_link_path(file_path, working_dir)
         if isinstance(resolved, str):
             return ToolResult(success=False, output="", error=resolved)
         path = resolved
@@ -938,7 +1009,7 @@ class DeleteFileTool(Tool):
         if path == Path(working_dir).resolve():
             return ToolResult(success=False, output="", error="Cannot delete the working directory itself")
 
-        if not path.exists():
+        if not path.exists() and not path.is_symlink():
             return ToolResult(success=False, output="", error=f"Path not found: {path}")
 
         try:
@@ -953,7 +1024,7 @@ class DeleteFileTool(Tool):
                     output=f"Successfully deleted (moved to recoverable trash): {path}",
                     metadata={"trashed_to": str(trashed)},
                 )
-            if path.is_file():
+            if path.is_symlink() or path.is_file():
                 path.unlink()
             elif path.is_dir():
                 import shutil
@@ -1049,27 +1120,34 @@ class MoveFileTool(Tool):
         if not source or not destination:
             return ToolResult(success=False, output="", error="Both source and destination are required")
 
-        src_resolved = _resolve_safe_path(source, working_dir)
+        src_resolved = _resolve_safe_link_path(source, working_dir)
         if isinstance(src_resolved, str):
             return ToolResult(success=False, output="", error=src_resolved)
         src_path = src_resolved
 
-        dst_resolved = _resolve_safe_path(destination, working_dir)
+        dst_resolved = _resolve_safe_link_path(destination, working_dir)
         if isinstance(dst_resolved, str):
             return ToolResult(success=False, output="", error=dst_resolved)
         dst_path = dst_resolved
+        base = Path(working_dir).resolve()
+        if dst_path.is_symlink() and not is_within_working_dir(dst_path, base):
+            return ToolResult(
+                success=False,
+                output="",
+                error=f"Path traversal denied: {destination} is outside working directory",
+            )
 
-        if src_path == Path(working_dir).resolve():
+        if src_path == base:
             return ToolResult(success=False, output="", error="Cannot move the working directory itself")
 
-        if not src_path.exists():
+        if not src_path.exists() and not src_path.is_symlink():
             return ToolResult(success=False, output="", error=f"Source not found: {src_path}")
 
         try:
             import shutil
             actual_dst = (
                 dst_path / src_path.name
-                if dst_path.exists() and dst_path.is_dir() and dst_path != src_path
+                if dst_path.exists() and dst_path.is_dir() and not dst_path.is_symlink() and dst_path != src_path
                 else dst_path
             )
             dst_existed = actual_dst.exists()
@@ -1149,16 +1227,38 @@ class CopyFileTool(Tool):
                 shutil.copy2(str(src_path), str(dst_path))
             else:
                 base = Path(working_dir).resolve()
-                for root, dirs, files in os.walk(src_path, followlinks=False):
-                    root_p = Path(root)
-                    for name in (*dirs, *files):
-                        item = root_p / name
-                        if item.is_symlink() and not is_within_working_dir(item, base):
-                            return ToolResult(
-                                success=False,
-                                output="",
-                                error="Path traversal denied: source directory contains symlink outside working directory",
-                            )
+                if dst_path == src_path or src_path in dst_path.parents:
+                    return ToolResult(
+                        success=False,
+                        output="",
+                        error="Cannot copy a directory into itself",
+                    )
+
+                # copytree 默认解引用符号链接，必须递归校验可达目录并防范目录环
+                def _validate_copy_tree(cur_dir: Path, ancestors: set[Path]) -> Optional[str]:
+                    for item in cur_dir.iterdir():
+                        if item.is_symlink():
+                            if not is_within_working_dir(item, base):
+                                return "Path traversal denied: source directory contains symlink outside working directory"
+                            resolved_item = item.resolve()
+                            if resolved_item.is_dir():
+                                if resolved_item in ancestors:
+                                    return "Cannot copy directory: cyclic symlink detected"
+                                nested_err = _validate_copy_tree(resolved_item, ancestors | {resolved_item})
+                                if nested_err:
+                                    return nested_err
+                        elif item.is_dir():
+                            resolved_item = item.resolve()
+                            if resolved_item in ancestors:
+                                return "Cannot copy directory: cyclic symlink detected"
+                            nested_err = _validate_copy_tree(item, ancestors | {resolved_item})
+                            if nested_err:
+                                return nested_err
+                    return None
+
+                tree_err = _validate_copy_tree(src_path, {src_path.resolve()})
+                if tree_err:
+                    return ToolResult(success=False, output="", error=tree_err)
                 actual_dst = dst_path
                 dst_existed = actual_dst.exists()
                 shutil.copytree(str(src_path), str(dst_path))

@@ -393,7 +393,7 @@ class UIInteractionAndCLITests(IsolatedAsyncioTestCase):
         with (
             TemporaryDirectory() as root,
             patch.object(Path, "home", return_value=Path(root)),
-            patch.dict(os.environ, {"HYDRA_TEST_KEY": "test-key"}),
+            patch.object(os, "environ", os.environ | {"HYDRA_TEST_KEY": "test-key"}),
         ):
             cfg = parse_config({
                 "working_directory": root,

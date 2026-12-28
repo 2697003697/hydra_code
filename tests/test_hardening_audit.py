@@ -662,6 +662,21 @@ class GitIgnoreAndScanTests(TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
+    def test_reincluded_parent_does_not_hide_children_without_a_file_rule(self):
+        for rules, hidden in (
+            ("*/\n!src/\n", False),
+            ("src/\n!src/\n", False),
+            ("/src/\n!/src/\n", False),
+            ("src\n!src/\n", False),
+            ("*\n!src/\n", True),
+            ("*/\n!src/\n*.py\n", True),
+        ):
+            with self.subTest(rules=rules):
+                (self.root / ".gitignore").write_text(rules, encoding="utf-8")
+                matcher = GitIgnoreMatcher(self.root)
+                self.assertFalse(matcher.is_ignored("src", is_dir=True))
+                self.assertEqual(matcher.is_ignored("src/demo.py"), hidden)
+
     def test_nested_gitignore_negation_parent_rule_and_escaped_space(self):
         (self.root / ".git" / "info").mkdir(parents=True)
         (self.root / ".git" / "info" / "exclude").write_text("local_only.tmp\n", encoding="utf-8")

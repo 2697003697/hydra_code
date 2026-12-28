@@ -3,7 +3,11 @@
 实现滑动窗口、摘要压缩与关键决策提取。
 """
 
+import hashlib
+import json
+import os
 import re
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -11,14 +15,33 @@ from enum import Enum
 
 import tiktoken
 
+_CL100K_CACHE_KEY = hashlib.sha1(
+    b"https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+).hexdigest()
 _encoder = None
 _encoder_failed = False
 
 
+def _has_local_cl100k_cache() -> bool:
+    """仅当本地缓存已存在编码表时才初始化 tiktoken，避免离线环境联网阻塞启动。"""
+    if "TIKTOKEN_CACHE_DIR" in os.environ:
+        cache_dir = os.environ["TIKTOKEN_CACHE_DIR"]
+    elif "DATA_GYM_CACHE_DIR" in os.environ:
+        cache_dir = os.environ["DATA_GYM_CACHE_DIR"]
+    else:
+        cache_dir = os.path.join(tempfile.gettempdir(), "data-gym-cache")
+    if not cache_dir:
+        return False
+    return os.path.isfile(os.path.join(cache_dir, _CL100K_CACHE_KEY))
+
+
 def _get_encoder():
-    """返回 tiktoken 编码器；若无法加载则缓存失败状态并返回 None。"""
+    """返回 tiktoken 编码器；若本地无缓存或加载失败则缓存失败状态并返回 None。"""
     global _encoder, _encoder_failed
     if _encoder is None and not _encoder_failed:
+        if not _has_local_cl100k_cache():
+            _encoder_failed = True
+            return None
         try:
             _encoder = tiktoken.get_encoding("cl100k_base")
         except Exception:
@@ -32,7 +55,10 @@ def count_tokens(text: str) -> int:
     encoder = _get_encoder()
     if encoder is not None:
         try:
-            return len(encoder.encode(text))
+            try:
+                return len(encoder.encode(text, disallowed_special=()))
+            except TypeError:
+                return len(encoder.encode(text))
         except Exception:
             pass
     return max(1, len(text) // 2)
@@ -63,7 +89,20 @@ class MemoryMessage:
             self.token_count = self._estimate_tokens()
     
     def _estimate_tokens(self) -> int:
-        return count_tokens(self.content)
+        parts = [self.content or ""]
+        for tc in self.tool_calls or []:
+            if isinstance(tc, dict):
+                try:
+                    parts.append(json.dumps(tc, ensure_ascii=False))
+                except (TypeError, ValueError):
+                    parts.append(str(tc))
+            else:
+                parts.append(str(getattr(tc, "name", "") or ""))
+                try:
+                    parts.append(json.dumps(getattr(tc, "arguments", None), ensure_ascii=False))
+                except (TypeError, ValueError):
+                    parts.append(str(tc))
+        return count_tokens("\n".join(parts))
 
 
 @dataclass
@@ -96,7 +135,8 @@ class ConversationMemory:
 
         if importance == 0:
             if role == MessageType.USER:
-                msg.importance = 10
+                # 最新一条 USER 仍由 _message_groups 固定保留，历史旧 USER 允许随窗口压缩
+                msg.importance = 5
             elif role == MessageType.TOOL:
                 msg.importance = 3
 

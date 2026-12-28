@@ -6,7 +6,12 @@ import json
 import posixpath
 import re
 import sys
-from typing import Optional, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+from ..clients.base import Message, Role, ToolDefinition
+from ..memory import count_tokens
 
 
 def clip_head_tail(text: str, limit: int, *, head_ratio: float = 0.6) -> str:
@@ -31,30 +36,232 @@ def clip_head_tail(text: str, limit: int, *, head_ratio: float = 0.6) -> str:
     return text[:head_len] + marker + text[-tail_len:]
 
 
-def _norm_target_path(path_str: str) -> str:
-    p = path_str.strip().replace("\\", "/")
-    p = re.sub(r"/+", "/", p)
-    p = posixpath.normpath(p)
-    while p.startswith("./"):
-        p = p[2:]
-    p = p.rstrip("/")
-    if not p or p == ".":
-        return "."
+_WIN_ABS_PATH_RE = re.compile(r"^[a-zA-Z]:/")
+
+
+def normalize_workspace_rel_path(
+    path_str: str,
+    working_dir: Optional[str | Path] = None,
+) -> Optional[str]:
+    """将工作区相对或绝对路径统一归一化为 POSIX 相对路径；越界或无法安全解析时返回 None。"""
+    raw = (path_str or "").strip()
+    if not raw:
+        return None
+    raw_posix = raw.replace("\\", "/")
+    is_abs = (
+        raw_posix.startswith("/")
+        or bool(_WIN_ABS_PATH_RE.match(raw_posix))
+        or Path(raw).is_absolute()
+    )
+    if is_abs:
+        if working_dir is None:
+            return None
+        try:
+            root = Path(working_dir).resolve()
+            resolved = Path(raw).resolve()
+            if resolved == root:
+                return "."
+            if not resolved.is_relative_to(root):
+                return None
+            p = resolved.relative_to(root).as_posix()
+        except (OSError, ValueError):
+            return None
+    else:
+        p = re.sub(r"/+", "/", raw_posix)
+        p = posixpath.normpath(p)
+        while p.startswith("./"):
+            p = p[2:]
+        p = p.rstrip("/")
+        if p == ".." or p.startswith("../"):
+            return None
+        if not p or p == ".":
+            return "."
     if sys.platform == "win32":
         p = p.lower()
     return p
 
 
-def is_within_target_files(rel_path: str, target_files: Sequence[str]) -> bool:
-    """校验待写路径是否位于声明的 `target_files` 范围内（禁止 `..` 穿越与反向写父目录）。"""
+_BLOCKED_CMD_MARKERS = (
+    "denied by user",
+    "只读规划模式",
+    "非交互模式禁止",
+    "并发写冲突",
+    "工具未执行",
+    "unknown tool",
+    "no command provided",
+    "not allowed",
+)
+
+
+def did_command_actually_run(tool_call: Any, result: Any) -> bool:
+    """判断 run_command 是否实际执行过（非零退出码仍视为已执行，门禁拒绝或解析错误视为未执行）。"""
+    if getattr(tool_call, "parse_error", None):
+        return False
+    if getattr(result, "success", False):
+        return True
+    err_text = str(getattr(result, "error", "") or "").lower()
+    if not err_text:
+        return True
+    return not any(marker in err_text for marker in _BLOCKED_CMD_MARKERS)
+
+
+def _estimate_message_tokens(msg: Message) -> int:
+    parts = [getattr(msg, "content", None) or ""]
+    rc = getattr(msg, "reasoning_content", None)
+    if rc:
+        parts.append(rc)
+    if msg.tool_call_id:
+        parts.append(msg.tool_call_id)
+    for tc in getattr(msg, "tool_calls", None) or []:
+        parts.append(tc.id or "")
+        parts.append(getattr(tc, "name", "") or "")
+        try:
+            parts.append(json.dumps(getattr(tc, "arguments", None), ensure_ascii=False))
+        except (TypeError, ValueError, AttributeError):
+            parts.append(str(tc))
+    return count_tokens("\n".join(parts)) + 4
+
+
+def guard_messages_for_window(
+    messages: Sequence[Message],
+    context_window: int,
+    *,
+    task_index: Optional[int] = None,
+    tool_tokens: int = 0,
+    keep_recent_tools: int = 4,
+    old_tool_limit: int = 2000,
+) -> list[Message]:
+    """保留系统提示、当前任务与最近的调用结果，按完整轮次淘汰旧历史。"""
+    if not messages:
+        return []
+    window = int(context_window or 64000)
+    # 工具定义占用输入空间。小窗口也必须给回复留出空间。
+    budget = min(int(window * 0.72), window - tool_tokens - max(1, min(1024, window // 8)))
+    if sum(_estimate_message_tokens(m) for m in messages) <= budget:
+        return messages if isinstance(messages, list) else list(messages)
+
+    result = list(messages)
+    tool_indices = [i for i, m in enumerate(result) if m.role == Role.TOOL]
+    for i in tool_indices[:max(0, len(tool_indices) - keep_recent_tools)]:
+        content = result[i].content or ""
+        if len(content) > old_tool_limit:
+            result[i] = replace(
+                result[i], content=content[:old_tool_limit] + "\n...[已为控制上下文长度而截断]"
+            )
+    for i, msg in enumerate(result):
+        if msg.reasoning_content and i < len(result) - 2:
+            result[i] = replace(msg, reasoning_content=None)
+
+    sizes = [_estimate_message_tokens(m) for m in result]
+    used = sum(sizes)
+    if used <= budget:
+        return result
+
+    # 自动提醒和返工反馈也使用 USER 角色。调用方可显式指定真正的任务起点。
+    first = int(result[0].role == Role.SYSTEM)
+    users = [i for i, m in enumerate(result) if m.role == Role.USER]
+    if task_index is None:
+        task_index = users[-1] if users else first
+    start = first
+    for boundary in users:
+        if boundary > task_index or used <= budget:
+            break
+        used -= sum(sizes[start:boundary])
+        start = boundary
+    current = result[:first] + result[start:]
+    if used <= budget:
+        return current
+
+    # 当前任务可能已连续调用工具多轮。仅整组移除旧调用及其结果，保留最新一组。
+    calls = [i for i, m in enumerate(current) if m.role == Role.ASSISTANT and m.tool_calls]
+    discard: set[int] = set()
+    for i in calls[:-1]:
+        if used <= budget:
+            break
+        end = i + 1
+        while end < len(current) and current[end].role == Role.TOOL:
+            end += 1
+        used -= sum(_estimate_message_tokens(m) for m in current[i:end])
+        discard.update(range(i, end))
+    current = [m for i, m in enumerate(current) if i not in discard]
+    if used <= budget:
+        return current
+
+    # 最后一组也可能单独超窗。不给调用参数截断 JSON，只压缩结果正文。
+    current = [replace(m, reasoning_content=None) if m.reasoning_content else m for m in current]
+    fixed = sum(_estimate_message_tokens(m) for m in current if m.role != Role.TOOL)
+    outputs = [m for m in current if m.role == Role.TOOL]
+    remaining = budget - fixed
+    if sum(_estimate_message_tokens(m) for m in outputs) <= remaining:
+        return current
+    marker = "[工具输出已截断]"
+
+    def shorten(msg: Message, limit: int) -> Message:
+        value = msg.content or ""
+        if len(value) <= limit + len(marker):
+            return msg
+        head = limit // 2
+        tail = limit - head
+        content = value[:head] + marker + (value[-tail:] if tail else "")
+        return replace(msg, content=content)
+
+    # 不同编码下字符数与 token 数比例不同，用实际估算器核定可保留的头尾长度。
+    if not outputs or sum(_estimate_message_tokens(shorten(m, 0)) for m in outputs) > remaining:
+        raise ValueError(f"当前任务和必要上下文超出模型上下文窗口（{window} tokens），请缩短输入或减少附件。")
+    lo, hi = 0, max(len(m.content or "") for m in outputs)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if sum(_estimate_message_tokens(shorten(m, mid)) for m in outputs) <= remaining:
+            lo = mid
+        else:
+            hi = mid - 1
+    return [shorten(m, lo) if m.role == Role.TOOL else m for m in current]
+
+
+def estimate_tool_tokens(tools: Optional[Sequence[ToolDefinition]]) -> int:
+    """用发送给客户端的完整工具定义估算输入开销。"""
+    if not tools:
+        return 0
+    return count_tokens(json.dumps(
+        [tool.to_dict() for tool in tools], ensure_ascii=False, separators=(",", ":")
+    ))
+
+
+def fit_model_request(
+    messages: list[Message], tools: Optional[Sequence[ToolDefinition]], window: int, max_tokens: int,
+    *, task_index: int = 1,
+) -> tuple[list[Message], int]:
+    """同一预算下核算工具定义、消息和本轮最大输出。"""
+    tool_tokens = estimate_tool_tokens(tools)
+    guarded = guard_messages_for_window(
+        messages, window, task_index=task_index, tool_tokens=tool_tokens
+    )
+    remaining = window - tool_tokens - sum(_estimate_message_tokens(m) for m in guarded)
+    if remaining <= 0:
+        raise ValueError(f"上下文窗口（{window} tokens）不足，无法生成回复。")
+    return guarded, min(remaining, max_tokens)
+
+
+def _norm_target_path(path_str: str, working_dir: Optional[str | Path] = None) -> str:
+    normalized = normalize_workspace_rel_path(path_str, working_dir=working_dir)
+    return normalized if normalized is not None else ".."
+
+
+def is_within_target_files(
+    rel_path: str,
+    target_files: Sequence[str],
+    *,
+    working_dir: Optional[str | Path] = None,
+) -> bool:
+    """校验待写路径是否位于声明的 `target_files` 范围内（禁止 `..` 穿越、根斜杠通配与反向写父目录）。"""
     if not target_files:
         return True
-    rel = _norm_target_path(rel_path)
-    if rel == ".." or rel.startswith("../"):
+    rel = normalize_workspace_rel_path(rel_path, working_dir=working_dir)
+    if rel is None:
         return False
     for raw_target in target_files:
-        target = _norm_target_path(raw_target)
-        if target == ".." or target.startswith("../"):
+        target = normalize_workspace_rel_path(raw_target, working_dir=working_dir)
+        if target is None:
             continue
         if target == "." or rel == target or rel.startswith(target + "/"):
             return True
@@ -86,33 +293,17 @@ def extract_json(text: str) -> Optional[str]:
         except json.JSONDecodeError:
             continue
 
-    in_string = False
-    escape_next = False
-    depth = 0
-    start = -1
-    for i, c in enumerate(text):
-        if in_string:
-            if escape_next:
-                escape_next = False
-            elif c == '\\':
-                escape_next = True
-            elif c == '"':
-                in_string = False
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            return None
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            idx = start + 1
             continue
-        if depth > 0 and c == '"':
-            in_string = True
-        elif c == '{':
-            if depth == 0:
-                start = i
-            depth += 1
-        elif c == '}' and depth > 0:
-            depth -= 1
-            if depth == 0 and start >= 0:
-                candidate = text[start:i + 1]
-                try:
-                    if isinstance(json.loads(candidate), dict):
-                        return candidate
-                except json.JSONDecodeError:
-                    pass
-                start = -1
-    return None
+        if isinstance(obj, dict):
+            return text[start:end]
+        idx = start + 1

@@ -167,19 +167,29 @@ def _dpapi_unprotect(blob: bytes) -> bytes:
             kernel32.LocalFree(out_blob.pbData)
 
 
-def _load_dpapi_store() -> dict[str, str]:
+def _load_dpapi_store(*, strict: bool = False) -> dict[str, str]:
     path = get_secrets_path()
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+    except OSError:
+        if strict:
+            raise
         return {}
-    if not isinstance(data, dict):
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        if strict:
+            raise RuntimeError(
+                f"加密凭据文件 {path} 损坏或无法解析，已中止写入以防覆盖已有密钥。"
+            ) from exc
         return {}
-    raw_secrets = data.get("secrets")
-    if not isinstance(raw_secrets, dict):
+    if not isinstance(data, dict) or not isinstance(data.get("secrets"), dict):
+        if strict:
+            raise RuntimeError(
+                f"加密凭据文件 {path} 结构异常，已中止写入以防覆盖已有密钥。"
+            )
         return {}
+    raw_secrets = data["secrets"]
     return {
         str(k): str(v)
         for k, v in raw_secrets.items()
@@ -268,7 +278,7 @@ class CredentialStore:
                 raise RuntimeError("当前系统不支持 Windows DPAPI，请使用 env:<变量名> 或安装 keyring。")
             encrypted = _dpapi_protect(value.encode("utf-8"))
             encoded = base64.b64encode(encrypted).decode("ascii")
-            store = _load_dpapi_store()
+            store = _load_dpapi_store(strict=True)
             store[safe_id] = encoded
             _save_dpapi_store(store)
             return f"{REF_PREFIX_DPAPI}{safe_id}"
@@ -314,7 +324,7 @@ class CredentialStore:
             return False
         scheme, target = parsed
         if scheme == "dpapi":
-            store = _load_dpapi_store()
+            store = _load_dpapi_store(strict=True)
             if target not in store:
                 return False
             store.pop(target, None)

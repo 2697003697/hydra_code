@@ -31,6 +31,82 @@ class CheckpointSequenceTests(IsolatedAsyncioTestCase):
         result = await self.call(name, **kwargs)
         self.assertTrue(result.success, result.error)
 
+    async def move_and_edit_large_tree(self, *, large_child=False):
+        source = self.root / "old"
+        source.mkdir()
+        for n in range(MAX_DIR_SNAPSHOT_FILES + 1):
+            (source / f"{n}.txt").write_text(f"orig-{n}", encoding="utf-8")
+        (source / "pkg").mkdir()
+        (source / "pkg" / "data").write_bytes(LARGE_TEXT if large_child else b"payload")
+        originals = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        await self.ok("move_file", source="old", destination="new")
+        await self.ok("read_file", file_path="new/0.txt")
+        await self.ok("edit_file", file_path="new/0.txt", old_content="orig-0", new_content="modified")
+        return originals
+
+    def assert_tree_restored(self, originals):
+        source = self.root / "old"
+        actual = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        self.assertEqual(actual.keys(), originals.keys())
+        for name, content in originals.items():
+            self.assertEqual(actual[name], content, str(name))
+        self.assertFalse((self.root / "new").exists())
+        self.assertEqual(self.cp.checkpoint_count, 0)
+
+    async def test_sibling_write_after_move_does_not_absorb_manual_edit(self):
+        originals = await self.move_and_edit_large_tree()
+        target = self.root / "new" / "0.txt"
+        target.write_bytes(b"manual")
+        await self.ok("write_file", file_path="new/extra.txt", content="generated")
+        self.assertFalse(self.cp.undo()[0])
+        self.assertEqual(target.read_bytes(), b"manual")
+        self.assertEqual(self.cp.checkpoint_count, 1)
+        target.write_bytes(b"modified")
+        self.assertTrue(self.cp.undo()[0])
+        self.assert_tree_restored(originals)
+
+    async def test_move_edit_and_quarantine_tree_restores_children_in_place(self):
+        originals = await self.move_and_edit_large_tree()
+        await self.ok("delete_file", file_path="new/pkg")
+        await self.ok("write_file", file_path="new/generated.txt", content="generated")
+        await self.ok("delete_file", file_path="new")
+        with patch.object(Path, "write_bytes", side_effect=OSError("busy")):
+            self.assertFalse(self.cp.undo()[0])
+        self.assertFalse((self.root / "new").exists())
+        self.assertEqual(self.cp.checkpoint_count, 1)
+        ok, logs = self.cp.undo()
+        self.assertTrue(ok, logs)
+        self.assert_tree_restored(originals)
+
+    async def test_recreated_destination_does_not_overwrite_quarantined_tree(self):
+        originals = await self.move_and_edit_large_tree()
+        await self.ok("delete_file", file_path="new")
+        await self.ok("write_file", file_path="new/1.txt", content="different tree")
+        self.assertTrue(self.cp.undo()[0])
+        self.assert_tree_restored(originals)
+
+    async def test_large_child_moved_out_before_parent_delete_returns_inside_original_tree(self):
+        originals = await self.move_and_edit_large_tree(large_child=True)
+        await self.ok("move_file", source="new/pkg/data", destination="outside.bin")
+        await self.ok("delete_file", file_path="new")
+        ok, logs = self.cp.undo()
+        self.assertTrue(ok, logs)
+        self.assert_tree_restored(originals)
+        self.assertFalse((self.root / "outside.bin").exists())
+
+    async def test_nested_large_move_failure_preserves_parent_for_retry(self):
+        originals = await self.move_and_edit_large_tree(large_child=True)
+        await self.ok("move_file", source="new/pkg/data", destination="new/renamed.bin")
+        await self.ok("delete_file", file_path="new")
+        with patch("hydra_code.tools.checkpoints.shutil.move", side_effect=OSError("busy")):
+            self.assertFalse(self.cp.undo()[0])
+        self.assertFalse((self.root / "new").exists())
+        self.assertFalse((self.root / "old").exists())
+        self.assertEqual(self.cp.checkpoint_count, 1)
+        ok, logs = self.cp.undo()
+        self.assertTrue(ok, logs)
+        self.assert_tree_restored(originals)
+
     async def test_new_child_does_not_hide_external_sibling_across_turns(self):
         await self.ok("create_directory", directory_path="pkg")
         sibling = self.root / "pkg" / "manual.txt"

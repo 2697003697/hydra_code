@@ -46,7 +46,7 @@ class NewResetAndNoColorTests(IsolatedAsyncioTestCase):
         with (
             TemporaryDirectory() as root,
             patch.object(Path, "home", return_value=Path(root)),
-            patch.dict(os.environ, {"HYDRA_TEST_KEY": "test-key"}),
+            patch.object(os, "environ", os.environ | {"HYDRA_TEST_KEY": "test-key"}),
         ):
             workdir = Path(root) / "proj"
             workdir.mkdir()
@@ -108,7 +108,7 @@ class NewResetAndNoColorTests(IsolatedAsyncioTestCase):
         prev_no_color = console.no_color
         prev_color_system = console._color_system
         try:
-            with patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False):
+            with patch.object(os, "environ", os.environ | {"NO_COLOR": "1"}):
                 plain = input_handler.build_prompt_message("fast", True, True)
                 self.assertIsInstance(plain, str)
                 self.assertEqual(plain, "[fast | 规划 | 自动确认] > ")
@@ -116,7 +116,7 @@ class NewResetAndNoColorTests(IsolatedAsyncioTestCase):
                 self.assertTrue(console.no_color)
                 self.assertIsNone(console.color_system)
 
-            with patch.dict(os.environ, {}, clear=False):
+            with patch.object(os, "environ", os.environ.copy()):
                 os.environ.pop("NO_COLOR", None)
                 plain_flag = input_handler.build_prompt_message("pro", no_color=True)
                 self.assertIsInstance(plain_flag, str)

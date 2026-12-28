@@ -100,7 +100,10 @@ def _collect_workspace_files(working_dir: Path, prefix: str, limit: int = 30) ->
     """扫描工作区中匹配前缀的相对文件路径（遵循 .gitignore 规则）。"""
     base = working_dir.resolve()
     matcher = GitIgnoreMatcher(base)
-    normalized_prefix = prefix.replace("\\", "/").lstrip("./").lower()
+    normalized_prefix = prefix.replace("\\", "/")
+    while normalized_prefix.startswith("./"):
+        normalized_prefix = normalized_prefix[2:]
+    normalized_prefix = normalized_prefix.lstrip("/").lower()
     matched: list[str] = []
 
     for root, dirs, files in os.walk(base):
@@ -266,7 +269,8 @@ class HydraCompleter(Completer):  # type: ignore[misc]
                             for name, profile in self.config.models.items()
                             if name.startswith(current)
                         ]
-            return []
+            if cmd not in ("/plan", "/compact") or (len(parts) == 1 and not ends_with_space):
+                return []
 
         # @文件路径补全，分隔符与后端展开及 Web 端保持一致
         at_match = re.search(
@@ -297,7 +301,10 @@ def create_prompt_session(
     if not _PROMPT_TOOLKIT_AVAILABLE:
         return None
 
-    history_path = Path.home() / ".hydra-code-history"
+    from .config import get_config_path
+
+    history_path = get_config_path().parent / ".hydra-code-history"
+    history_path.parent.mkdir(parents=True, exist_ok=True)
     kb = KeyBindings()
 
     @kb.add("enter")
