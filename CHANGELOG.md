@@ -2,6 +2,18 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.4.2] - 2026-12-28
+
+### 工作台修复
+
+- 修复 Web 工作台设置弹窗中模型列表的渲染异常：已保存但尚未执行连通性测试的模型不再因读取未定义的 `testRes.ok` 而报错中断渲染。
+- 将模型连通性状态渲染提取为 `renderModelTestResult()`（`hydra_code/web/static/render.js`），统一处理未测试、测试中、成功与失败状态，并对耗时、回复预览和错误信息做 HTML 转义；同时将 `appState.modelTests` 改为无原型对象（`Object.create(null)`），避免模型名与 `Object.prototype` 属性冲突。
+- 在 `tests/test_web_frontend_behavior.mjs` 中补充 `renderModelTestResult()` 的行为回归测试，替换原先对旧实现行内表达式的正则断言。
+
+### 回归验证
+
+Windows 上通过 Python **344/344** 项测试及 Node.js **14/14** 项前端测试。可在项目根目录运行 `python -m unittest discover -s tests -q -b` 和 `node tests/test_web_frontend_behavior.mjs` 复查。
+
 ## [2.4.1] - 2026-12-28
 
 ### 文件回滚与工作区操作

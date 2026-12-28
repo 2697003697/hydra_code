@@ -4,6 +4,7 @@ import {
   formatNumber,
   renderDiffLines,
   renderMarkdownBlock,
+  renderModelTestResult,
   splitMarkdownBlocks,
 } from "./render.js";
 import {
@@ -201,7 +202,7 @@ const appState = {
   monitorTimerId: null,
   todoSnapshot: null,
   todoCollapsed: false,
-  modelTests: {},
+  modelTests: Object.create(null),
   thinkRolesExpanded: false,
   thinkRoleCustomEditing: {},
   reasoningMappingExpanded: false,
@@ -2648,16 +2649,6 @@ function renderModelList() {
         : `<span class="chip chip-yellow">未配置密钥</span>`;
       const testRes = appState.modelTests[m.name];
       const isTesting = Boolean(testRes?.loading);
-      const resultCls = isTesting ? "loading" : (testRes.ok ? "ok" : "fail");
-      const testHtml = testRes
-        ? `<div class="model-test-result ${resultCls}">${
-            isTesting
-              ? "正在测试连通性..."
-              : testRes.ok
-                ? `连通正常（${testRes.latency_ms}ms）${testRes.reply_preview ? " · " + escapeHtml(testRes.reply_preview) : ""}`
-                : `测试失败：${escapeHtml(testRes.error)}`
-          }</div>`
-        : "";
       const thinkChipLabel = m.reasoning_preset === "none"
         ? "不支持思考"
         : `思考:${m.reasoning_preset === "auto" ? `auto→${m.inferred_preset}` : m.reasoning_preset}${m.reasoning_effort ? ` (${getReasoningLabel(m.reasoning_effort)})` : ""}`;
@@ -2676,7 +2667,7 @@ function renderModelList() {
             <button type="button" class="btn btn-xs" data-edit-model="${escapeHtml(m.name)}">编辑</button>
             <button type="button" class="btn btn-xs btn-danger" data-delete-model="${escapeHtml(m.name)}">删除</button>
           </div>
-          ${testHtml}
+          ${renderModelTestResult(testRes)}
         </div>
       `;
     })

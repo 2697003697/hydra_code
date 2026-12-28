@@ -1,6 +1,6 @@
 # Hydra Code
 
-当前版本 **v2.4.1** · [更新日志](CHANGELOG.md) · [架构决策](docs/ARCHITECTURE_DECISIONS.md)
+当前版本 **v2.4.2** · [更新日志](CHANGELOG.md) · [架构决策](docs/ARCHITECTURE_DECISIONS.md)
 
 Hydra Code 是一个在本地终端运行的 AI 编程助手。它通过 OpenAI 兼容接口调用模型，支持按角色选择模型、自动路由、Leader 分工和分批并行执行。
 

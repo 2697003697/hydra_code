@@ -7,6 +7,19 @@ export function escapeHtml(raw) {
     .replace(/'/g, "&#39;");
 }
 
+export function renderModelTestResult(result) {
+  // 连通性测试只在用户点击后执行，已保存的模型首次加载时没有结果。
+  if (!result) return "";
+  if (result.loading) {
+    return '<div class="model-test-result loading">正在测试连通性...</div>';
+  }
+  if (!result.ok) {
+    return `<div class="model-test-result fail">测试失败：${escapeHtml(result.error)}</div>`;
+  }
+  const preview = result.reply_preview ? ` · ${escapeHtml(result.reply_preview)}` : "";
+  return `<div class="model-test-result ok">连通正常（${escapeHtml(result.latency_ms)}ms）${preview}</div>`;
+}
+
 function safeHref(escapedUrl) {
   const trimmed = String(escapedUrl || "").trim();
   if (/^https?:\/\//i.test(trimmed) && !trimmed.includes("\u0000")) {

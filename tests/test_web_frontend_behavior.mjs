@@ -13,7 +13,7 @@ import {
   parseStoredUserMessage,
   resolveStoredToolCall,
 } from "../hydra_code/web/static/projection.js";
-import { renderMarkdown } from "../hydra_code/web/static/render.js";
+import { renderMarkdown, renderModelTestResult } from "../hydra_code/web/static/render.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATIC_DIR = path.resolve(__dirname, "../hydra_code/web/static");
@@ -410,7 +410,6 @@ test("app.js guards cancelled fallback, Escape during @ debounce, cross-tab owne
   assert.match(appJs, /updateWorkspaceBadges\(\{\s*refreshMenus:\s*false\s*\}\)/);
   assert.match(appJs, /input\.addEventListener\("blur",\s*\(\)\s*=>\s*\{\s*hideAtPopup\(\);/);
   assert.match(appJs, /!ev\.target\.closest\("\.composer-card-wrap"\)/);
-  assert.match(appJs, /const resultCls = isTesting \? "loading" : \(testRes\.ok \? "ok" : "fail"\);/);
   assert.match(appJs, /if \(\$\("editingModelName"\)\.value\.trim\(\) === name\) resetModelForm\(\);/);
   assert.match(appJs, /syncProviderUI\(model\.reasoning_effort \|\| ""\)/);
   assert.doesNotMatch(appJs, /addEventListener\("(?:change|input)",\s*sync(?:Provider|ReasoningForm)UI\)/);
@@ -439,6 +438,21 @@ test("app.js avoids unintended permission_mode changes on form submit", () => {
     appJs,
     /const nextAutoApprove = \$\("sAutoApprove"\)\.checked;\s*const prevAutoApprove = Boolean\(appState\.config\?\.settings\?\.auto_approve\);\s*if \(nextAutoApprove !== prevAutoApprove\)\s*\{\s*payload\.auto_approve = nextAutoApprove;/
   );
+});
+
+test("saved models render without a connectivity result and show only their own test status", () => {
+  const results = {
+    running: { loading: true },
+    ready: { ok: true, latency_ms: 12, reply_preview: "ok <1>" },
+    failed: { ok: false, error: "offline & retry" },
+  };
+  const [initial, running, ready, failed] = ["untested", "running", "ready", "failed"]
+    .map((name) => renderModelTestResult(results[name]));
+  assert.equal(initial, "");
+  assert.equal(renderModelTestResult(null), "");
+  assert.match(running, /class="model-test-result loading">正在测试连通性/);
+  assert.match(ready, /class="model-test-result ok">连通正常（12ms） · ok &lt;1&gt;/);
+  assert.match(failed, /class="model-test-result fail">测试失败：offline &amp; retry/);
 });
 
 test("model form distinguishes clearing an env reference from leaving local credentials alone", () => {
