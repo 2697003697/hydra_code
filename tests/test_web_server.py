@@ -586,17 +586,19 @@ class WebServerTests(unittest.TestCase):
         self.assertTrue(registry._needs_approval("run_command", "standard", {"command": "pytest"}))
         self.assertTrue(registry._needs_approval("delete_file", "high", {"file_path": "main.py"}))
 
-        # 自动模式（方案 A）：放行非高危常规操作，仍拦截敏感读取与高危操作
+        # 自动模式：放行常规编辑与常用测试/构建命令，仍拦截未知命令、敏感读取与高危操作
         r_auto = client.put("/api/session/mode", json={"permission_mode": "auto"})
         self.assertEqual(r_auto.status_code, 200)
         self.assertEqual(r_auto.json()["state"]["permission_mode"], "auto")
-        self.assertFalse(registry._needs_approval("write_file", "standard", {"file_path": "main.py"}))
-        self.assertFalse(registry._needs_approval("edit_file", "standard", {"file_path": "main.py"}))
-        self.assertFalse(registry._needs_approval("run_command", "standard", {"command": "pytest"}))
-        self.assertFalse(registry._needs_approval("fetch_url", "standard", {"url": "https://example.com"}))
-        self.assertTrue(registry._needs_approval("read_file", "standard", {"file_path": ".env"}))
-        self.assertTrue(registry._needs_approval("delete_file", "high", {"file_path": "main.py"}))
-        self.assertTrue(registry._needs_approval("run_command", "high", {"command": "git reset --hard"}))
+        self.assertFalse(registry._needs_approval("write_file", "standard", {"file_path": "main.py"}, wd))
+        self.assertFalse(registry._needs_approval("edit_file", "standard", {"file_path": "main.py"}, wd))
+        self.assertFalse(registry._needs_approval("run_command", "standard", {"command": "pytest"}, wd))
+        self.assertTrue(registry._needs_approval("run_command", "standard", {"command": "python custom_script.py"}, wd))
+        self.assertTrue(registry._needs_approval("run_command", "high", {"command": "rm main.py"}, wd))
+        self.assertFalse(registry._needs_approval("fetch_url", "standard", {"url": "https://example.com"}, wd))
+        self.assertTrue(registry._needs_approval("read_file", "standard", {"file_path": ".env"}, wd))
+        self.assertTrue(registry._needs_approval("delete_file", "high", {"file_path": "main.py"}, wd))
+        self.assertTrue(registry._needs_approval("run_command", "high", {"command": "git reset --hard"}, wd))
 
         # 极速模式：全量免确认
         r_turbo = client.put("/api/session/mode", json={"permission_mode": "turbo"})

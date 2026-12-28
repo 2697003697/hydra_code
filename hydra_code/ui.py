@@ -604,12 +604,25 @@ def build_tool_preview(
     lines: list[str] = []
     preview_lines: list[tuple[str, str]] = []
     if name == "run_command":
-        lines.append(f"完整命令：{args.get('command', '')}")
+        cmd_text = str(args.get("command", ""))
+        lines.append(f"完整命令：{cmd_text}")
+        from .tools.command_guard import preview_command_impact
+
+        extra_details, extra_preview = preview_command_impact(cmd_text, working_dir)
+        lines.extend(extra_details)
+        preview_lines.extend(extra_preview)
     else:
         for key in ("file_path", "path", "directory_path", "source", "destination", "pattern", "url"):
             if key in args:
                 lines.append(f"{key}：{args[key]}")
-        if name == "write_file":
+        if name == "delete_file":
+            from .tools.command_guard import preview_delete_file_impact
+
+            target = args.get("file_path") or args.get("path") or ""
+            extra_details, extra_preview = preview_delete_file_impact(str(target), working_dir)
+            lines.extend(extra_details)
+            preview_lines.extend(extra_preview)
+        elif name == "write_file":
             target = args.get("file_path") or args.get("path")
             new_content = args.get("content")
             if isinstance(target, str) and target:
@@ -621,7 +634,9 @@ def build_tool_preview(
                 if exists and isinstance(new_content, str):
                     try:
                         if target_path.is_file() and target_path.stat().st_size <= 100_000:
-                            old_text = target_path.read_text(encoding="utf-8", errors="replace")
+                            from .codebase.encoding import decode_preview
+
+                            old_text = decode_preview(target_path.read_bytes())
                             preview_lines = _build_diff_preview(old_text, new_content, max_lines=20)
                     except OSError:
                         pass

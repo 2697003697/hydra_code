@@ -6,6 +6,7 @@
 import re
 from pathlib import Path
 
+from .encoding import detect_text_encoding
 from .ignore import GitIgnoreMatcher, is_binary_file
 
 # 仅在行首、空白或常见中英文分隔符后触发 @ 提及，避免误伤邮箱地址（如 user@example.com）
@@ -113,7 +114,8 @@ def expand_at_mentions(
             continue
 
         try:
-            content = target.read_text(encoding="utf-8", errors="replace")
+            encoding, _ = detect_text_encoding(target)
+            content = target.read_text(encoding=encoding, errors="replace")
         except OSError:
             continue
 

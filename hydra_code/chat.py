@@ -232,6 +232,7 @@ class ChatSession:
             "messages": [session_store.serialize_message(m) for m in non_system],
             "work_history": session_store.serialize_work_history(self.work_history),
             "memory": session_store.serialize_memory(self.memory),
+            "stats": stats.snapshot_session_stats(),
         }
         try:
             return session_store.save_session(self.session_id, payload)
@@ -319,6 +320,10 @@ class ChatSession:
         )
         self._setup_system_prompt()
         self.messages.extend(restored_messages)
+        stats.restore_session_stats(data.get("stats"))
+        self.last_response = ""
+        self.last_error = None
+        self.last_save_error = None
         count = sum(1 for m in self.messages if m.role != Role.SYSTEM)
         if cross_dir:
             return (
@@ -362,21 +367,25 @@ class ChatSession:
         self.memory.add_message(MessageType.USER, user_input)
         self.messages.append(Message(role=Role.USER, content=expanded_input))
 
-        if self.plan_mode:
-            stats.reset_stats()
-            self.coordinator.tool_registry.begin_turn(user_input[:60])
-            await self._process_plan(expanded_input)
-        elif self.mode in ("auto", "parallel"):
-            await self._process_dynamic_collaboration(expanded_input)
-        else:
-            stats.reset_stats()
-            self.coordinator.tool_registry.begin_turn(user_input[:60])
-            if self.mode == "leader":
-                await self._process_leader(expanded_input)
+        registry = self.coordinator.tool_registry
+        succeeded = False
+        try:
+            if self.plan_mode:
+                stats.reset_stats()
+                registry.begin_turn(user_input[:60])
+                await self._process_plan(expanded_input)
+            elif self.mode in ("auto", "parallel"):
+                await self._process_dynamic_collaboration(expanded_input)
             else:
-                await self._process_single_model()
-
-        self.coordinator.tool_registry.finalize_todo(succeeded=(self.last_error is None))
+                stats.reset_stats()
+                registry.begin_turn(user_input[:60])
+                if self.mode == "leader":
+                    await self._process_leader(expanded_input)
+                else:
+                    await self._process_single_model()
+            succeeded = self.last_error is None
+        finally:
+            registry.finalize_todo(succeeded=succeeded)
 
     async def _process_dynamic_collaboration(self, user_input: str):
         title = "Parallel 并行协作" if self.mode == "parallel" else "Auto 动态协作"
@@ -474,6 +483,7 @@ class ChatSession:
     ) -> str:
         """在临时只读规划门禁下调研工作区并生成结构化中文执行方案。"""
         self.last_error = None
+        self.last_response = ""
         agent = self._select_plan_agent()
         if agent is None:
             self.last_error = "没有可用于规划的模型，请检查配置。"
@@ -533,18 +543,17 @@ class ChatSession:
         )
 
         registry = self.coordinator.tool_registry
-        prev_plan_mode = registry.plan_mode
-        registry.plan_mode = True
-        registry.reset_todo()
         interactive = self._is_interactive()
         max_limit = resolve_max_turns(self._raw_max_turns(), interactive=interactive)
         loop_detector = LoopDetector()
         pending_nudge: Optional[str] = None
-        last_plan_text = ""
         step = 0
-        interrupted = False
+        succeeded = False
 
+        previous_mode = registry.permission_mode
+        registry.plan_mode = True
         try:
+            registry.reset_todo()
             while max_limit is None or step < max_limit:
                 step += 1
                 tools = registry.get_all_definitions() + [ask_user_tool]
@@ -569,16 +578,16 @@ class ChatSession:
                         )
                     stats.record_usage(agent.role.value, getattr(response, "usage", None))
                 except Exception as exc:
-                    self.last_error = str(exc)
-                    return f"错误：规划调用失败（{exc}）"
-
-                if response.content and response.content.strip():
-                    last_plan_text = response.content
+                    self.last_error = str(exc) or type(exc).__name__
+                    return f"错误：规划调用失败（{self.last_error}）"
 
                 if not response.tool_calls:
-                    final_plan = response.content or last_plan_text or "未生成有效方案。"
-                    self.last_response = final_plan
-                    return final_plan
+                    if not (response.content or "").strip():
+                        self.last_error = "未生成有效方案。"
+                        return f"错误：{self.last_error}"
+                    succeeded = True
+                    self.last_response = response.content
+                    return response.content
 
                 messages.append(response)
                 asked_user = False
@@ -652,17 +661,15 @@ class ChatSession:
                     if action == "warn":
                         pending_nudge = build_loop_warning_message(reason, allow_ask_user=True)
                     elif action == "halt":
-                        break
-        except BaseException:
-            interrupted = True
-            raise
+                        self.last_error = f"规划时检测到循环或停滞：{reason}"
+                        return f"错误：{self.last_error}"
+            self.last_error = f"规划已达到最大轮数 ({max_limit})，未生成完整方案。"
+            return f"错误：{self.last_error}"
         finally:
-            registry.plan_mode = prev_plan_mode
-            registry.finalize_todo(succeeded=(not interrupted and self.last_error is None))
-
-        final_plan = last_plan_text or "规划轮次已结束，请补充更具体的要求或直接切换执行。"
-        self.last_response = final_plan
-        return final_plan
+            # 规划期间若用户已主动切换权限，保留最新选择。
+            if registry.plan_mode:
+                registry.permission_mode = previous_mode
+            registry.finalize_todo(succeeded=succeeded)
 
     async def _process_plan(self, task_text: str) -> str:
         ui.print_turn_header("只读规划模式 (/plan)")
@@ -858,7 +865,6 @@ class ChatSession:
             stream_buffer: list[str] = []
 
             try:
-                stats.record_call(role=role)
                 with ui.create_live_session() as session:
                     def on_thinking(chunk: str):
                         session.update_thinking(chunk)
@@ -871,20 +877,30 @@ class ChatSession:
                         session.update_tool(tool_name, args_chunk)
 
                     tools = [] if wrapping_up else self.coordinator.tool_registry.get_all_definitions()
-                    compact_messages = self._get_compact_messages()
-                    # 一级软纠偏与收尾提示仅作为瞬时消息随请求发送，不写入 self.messages 以免破坏轮次切分
-                    if pending_nudge:
-                        request_messages = list(compact_messages) + [
-                            Message(role=Role.USER, content=pending_nudge)
-                        ]
-                        pending_nudge = None
-                    else:
-                        request_messages = compact_messages
+                    window = self.config.get_role_context_window(role)
+                    # 各模型对工具定义的计费格式不同，按紧凑 JSON 估算，最多预留四分之一窗口。
+                    tool_tokens = 0
+                    if tools:
+                        schema = json.dumps(
+                            [tool.to_dict() for tool in tools], ensure_ascii=False, separators=(",", ":")
+                        )
+                        tool_tokens = min(count_tokens(schema), window // 4)
+                    request_messages = self._get_compact_messages(
+                        pending_nudge=pending_nudge, tool_tokens=tool_tokens
+                    )
+                    pending_nudge = None
+                    # 当前轮和系统提示必须保留。必要时缩小输出上限，避免发送超窗请求。
+                    remaining = window - tool_tokens - sum(self._message_tokens(m) for m in request_messages)
+                    if remaining <= 0:
+                        raise ValueError(
+                            f"本轮输入估计已达到模型上下文窗口（{window} tokens），请缩短输入或减少附件。"
+                        )
 
+                    stats.record_call(role=role)
                     response = await agent.client.chat_stream(
                         messages=request_messages,
                         tools=tools,
-                        max_tokens=agent.max_tokens or self.config.max_tokens,
+                        max_tokens=min(agent.max_tokens or self.config.max_tokens, remaining),
                         temperature=self.config.temperature,
                         on_content=on_content,
                         on_thinking=on_thinking,
@@ -969,6 +985,7 @@ class ChatSession:
                         break
 
             except KeyboardInterrupt:
+                self.last_error = "操作已取消"
                 console.print("\n[yellow]操作已取消[/yellow]")
                 break
             except Exception as e:
@@ -987,7 +1004,7 @@ class ChatSession:
         non_sys_tokens = sum(self._message_tokens(m) for m in non_sys)
         budget = self._get_history_token_budget(role)
         footer_extra = ""
-        if non_sys_tokens >= int(budget * 0.8):
+        if budget > 0 and non_sys_tokens >= int(budget * 0.8):
             if self.config.auto_compact and interactive and len(non_sys) >= 4:
                 ok_compact, _ = await self.compact_conversation()
                 footer_extra = "上下文接近阈值，已自动压缩" if ok_compact else "上下文较长，可 /compact 压缩"
@@ -1037,6 +1054,8 @@ class ChatSession:
     @classmethod
     def _message_tokens(cls, msg: Message) -> int:
         parts = [msg.content or ""]
+        if msg.reasoning_content:
+            parts.append(msg.reasoning_content)
         for tc in msg.tool_calls or []:
             parts.append(tc.name)
             try:
@@ -1045,20 +1064,23 @@ class ChatSession:
                 parts.append(str(tc))
         return count_tokens("\n".join(parts)) + 4
 
-    def _get_history_token_budget(self, role: Optional[str] = None) -> int:
+    def _get_history_token_budget(self, role: Optional[str] = None, *, tool_tokens: int = 0) -> int:
         active_role = role or (self.mode if self.mode in ("fast", "pro", "sonnet", "opus") else self.leader_role.value)
         window = self.config.get_role_context_window(active_role)
         _, _, _, _, role_max_tokens = self.config.get_role_config(active_role)
-        reserve_output = min(role_max_tokens or self.config.max_tokens, max(512, window // 3))
+        reserve_output = role_max_tokens or self.config.max_tokens
         sys_tokens = (
             self._message_tokens(self.messages[0])
             if (self.messages and self.messages[0].role == Role.SYSTEM)
             else 0
         )
-        usable = max(1024, window - reserve_output - sys_tokens)
-        return max(1024, int(usable * 0.75))
+        usable = max(0, window - reserve_output - sys_tokens)
+        # 工具说明与原有的协议余量共用一份预算。
+        return max(0, min(int(usable * 0.75), usable - tool_tokens))
 
-    def _get_compact_messages(self) -> list[Message]:
+    def _get_compact_messages(
+        self, *, pending_nudge: Optional[str] = None, tool_tokens: int = 0
+    ) -> list[Message]:
         """以 self.messages 为唯一来源按当前模型 Token 预算构建上下文。
 
         始终保留系统提示词；历史超出 Token 预算时按整轮丢弃（绝不拆分工具调用配对）；
@@ -1080,6 +1102,15 @@ class ChatSession:
         else:
             history, current = body[:last_user], list(body[last_user:])
 
+        # 瞬时提示参与预算计算，但不写入历史，也不改变当前轮的边界。
+        if pending_nudge:
+            current.append(Message(role=Role.USER, content=pending_nudge))
+        tool_positions = [i for i, m in enumerate(current) if m.role == Role.TOOL]
+        for i in tool_positions[:-KEEP_FULL_TOOL_RESULTS]:
+            content = current[i].content or ""
+            if len(content) > TOOL_RESULT_LIMIT:
+                current[i] = replace(current[i], content=content[:TOOL_RESULT_LIMIT] + "\n...[已截断]")
+
         turns: list[list[Message]] = []
         for m in history:
             if m.role == Role.USER or not turns:
@@ -1087,18 +1118,17 @@ class ChatSession:
             else:
                 turns[-1].append(m)
 
-        budget = self._get_history_token_budget()
+        budget = self._get_history_token_budget(tool_tokens=tool_tokens)
         kept: list[list[Message]] = []
-        used = 0
+        used = sum(self._message_tokens(m) for m in current)
         for turn in reversed(turns):
+            turn = [replace(m, reasoning_content=None) for m in turn]
             size = sum(self._message_tokens(m) for m in turn)
             if used + size > budget:
                 break
             kept.append(turn)
             used += size
-        history_msgs = [
-            replace(m, reasoning_content=None) for turn in reversed(kept) for m in turn
-        ]
+        history_msgs = [m for turn in reversed(kept) for m in turn]
 
         # 仅当早期对话确实被裁掉时，把紧凑记忆摘要注入系统提示副本（未裁剪时保持原对象不变以保护前缀缓存）
         if system and len(kept) < len(turns):
@@ -1114,16 +1144,8 @@ class ChatSession:
                     summary_parts.append(files_info)
             if summary_parts:
                 summary_block = "\n\n## 已压缩的历史记忆\n" + "\n\n".join(summary_parts)
-                system = [replace(system[0], content=(system[0].content or "") + summary_block)]
-
-        tool_positions = [i for i, m in enumerate(current) if m.role == Role.TOOL]
-        protected = set(tool_positions[-KEEP_FULL_TOOL_RESULTS:])
-        for i, m in enumerate(current):
-            if (m.role == Role.TOOL and i not in protected
-                    and len(m.content or "") > TOOL_RESULT_LIMIT):
-                current[i] = replace(
-                    m, content=m.content[:TOOL_RESULT_LIMIT] + "\n...[已截断]"
-                )
+                if used + count_tokens(summary_block) <= budget:
+                    system = [replace(system[0], content=(system[0].content or "") + summary_block)]
 
         return system + history_msgs + current
 

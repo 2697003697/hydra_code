@@ -4,7 +4,7 @@ API 调用与 Token 统计跟踪。
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Optional
 
 
@@ -257,6 +257,44 @@ def reset_session_stats():
     """同时重置本轮与会话累计统计。"""
     _global_stats.reset()
     _session_stats.reset()
+
+
+def snapshot_session_stats() -> dict[str, Any]:
+    """仅保存累计用量，恢复时按当前配置重新计算费用。"""
+    return {
+        "usage_by_role": {key: asdict(usage) for key, usage in _session_stats.usage_by_role.items()},
+        "total_tokens_estimate": _session_stats.total_tokens_estimate,
+    }
+
+
+def restore_session_stats(snapshot: Any) -> None:
+    """恢复会话累计用量，旧存档或无效记录从零开始，本轮统计始终清零。"""
+    reset_session_stats()
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("usage_by_role"), dict):
+        return
+    for role, data in snapshot["usage_by_role"].items():
+        if not isinstance(role, str) or not isinstance(data, dict):
+            continue
+        if not all(type(n) is int and 0 <= n < 2**63 for n in data.values()):
+            continue
+        try:
+            usage = RoleUsage(**data)
+        except TypeError:
+            continue
+        _session_stats.usage_by_role[role] = usage
+        _session_stats.calls_by_role[role] = usage.calls
+        _session_stats.total_calls += usage.calls
+        _session_stats.total_prompt_tokens += usage.prompt_tokens
+        _session_stats.total_completion_tokens += usage.completion_tokens
+        _session_stats.total_cached_tokens += usage.cached_tokens
+        _session_stats.has_estimated |= usage.estimated_calls > 0
+    estimate = snapshot.get("total_tokens_estimate")
+    if type(estimate) is int and 0 <= estimate < 2**63:
+        _session_stats.total_tokens_estimate = estimate
+    else:
+        _session_stats.total_tokens_estimate = (
+            _session_stats.total_prompt_tokens + _session_stats.total_completion_tokens
+        )
 
 
 def get_combined_summary() -> str:

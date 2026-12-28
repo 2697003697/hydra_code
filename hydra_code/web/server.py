@@ -42,7 +42,7 @@ from ..reasoning import (
     parse_reasoning_values_map,
     validate_reasoning_field,
 )
-from ..credentials import credential_store, is_valid_secret_ref, mask_secret
+from ..credentials import _sanitize_key_id, credential_store, is_valid_secret_ref, mask_secret
 from ..input_handler import _collect_workspace_files
 from ..orchestration import ModelRole
 from ..ui import use_ui
@@ -466,9 +466,7 @@ class WorkbenchState:
         self.active_adapter: Optional[WebUIAdapter] = None
         self.active_task: Optional[asyncio.Task[Any]] = None
         self.session = self._build_session()
-        self.last_non_plan_permission_mode: str = (
-            "turbo" if self.session.auto_approve else "review"
-        )
+        self.last_non_plan_permission_mode = self.session.permission_mode
 
     def _build_session(self) -> ChatSession:
         session = ChatSession(
@@ -491,11 +489,20 @@ class WorkbenchState:
             if adapter is not exclude:
                 adapter.emit({"type": "state_update", "state": snapshot})
 
-    def reload_config_and_agents(self) -> None:
-        self.session.config = self.config
-        self.session.coordinator.config = self.config
+    def commit_config(self, candidate: Config, *, created_ref: Optional[str] = None) -> None:
+        """先保存独立副本，再让工作台、会话和协调器同时使用新配置。"""
+        try:
+            save_config(candidate)
+        except OSError as exc:
+            if created_ref and not self.is_secret_ref_shared(created_ref):
+                with suppress(OSError):
+                    credential_store.delete_secret(created_ref)
+            raise HTTPException(status_code=400, detail=_format_storage_error(exc)) from exc
+        self.config = candidate
+        self.session.config = candidate
+        self.session.coordinator.config = candidate
         self.session.coordinator.reload_agents()
-        stats.configure_pricing(self.config.get_all_role_pricing())
+        stats.configure_pricing(candidate.get_all_role_pricing())
 
     def _serialize_model(self, model: ModelProfile) -> dict[str, Any]:
         profile = self.config.get_model_reasoning_profile(model.name)
@@ -601,19 +608,31 @@ class WorkbenchState:
             "work_history": _serialize_work_history(self.session.work_history),
         }
 
-    def is_secret_ref_shared(self, ref: Optional[str], *, exclude_model: Optional[str] = None) -> bool:
+    def is_secret_ref_shared(self, ref: Optional[str]) -> bool:
         if not ref:
             return False
         target = ref.strip()
-        for name, model in self.config.models.items():
-            if name == exclude_model:
-                continue
+        for model in self.config.models.values():
             if (model.api_key_ref or "").strip() == target:
                 return True
         for role_cfg in self.config.role_configs.values():
             if not role_cfg.use_model and (role_cfg.api_key_ref or "").strip() == target:
                 return True
         return False
+
+    def stage_model_secret(self, name: str, value: str) -> str:
+        """配置提交前使用独立的存储位置，保留旧配置仍引用的凭据。"""
+        key_id = _sanitize_key_id(name)
+        if not key_id or any(
+            self.is_secret_ref_shared(f"{backend}:{key_id}") for backend in ("dpapi", "keyring")
+        ):
+            key_id = f"{key_id or 'model'}-{secrets.token_hex(8)}"
+        try:
+            return credential_store.set_secret(key_id, value)
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=_format_storage_error(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     async def switch_workspace(self, new_dir: str) -> None:
         raw = (new_dir or "").strip()
@@ -626,9 +645,7 @@ class WorkbenchState:
         self.working_dir = candidate
         stats.reset_session_stats()
         self.session = self._build_session()
-        self.last_non_plan_permission_mode: str = (
-            "turbo" if self.session.auto_approve else "review"
-        )
+        self.last_non_plan_permission_mode = self.session.permission_mode
         await old_session.aclose()
 
     def apply_mode(
@@ -662,17 +679,23 @@ class WorkbenchState:
         if role_reasoning_efforts:
             for r_key, r_val in role_reasoning_efforts.items():
                 self.session.set_reasoning_effort(r_val, role=r_key)
+        # 规划时更新全局开关仅改变之后的执行权限，不能解除正在生效的只读模式。
+        execution_mode = (
+            self.last_non_plan_permission_mode if self.session.plan_mode
+            else self.session.permission_mode
+        )
         if permission_mode is not None:
             self.session.permission_mode = permission_mode
-            if self.session.permission_mode != "plan":
-                self.last_non_plan_permission_mode = self.session.permission_mode
-            return
-        if plan_mode is not None:
-            self.session.plan_mode = bool(plan_mode)
-        if auto_approve is not None:
-            self.session.auto_approve = bool(auto_approve)
-        if self.session.permission_mode != "plan":
-            self.last_non_plan_permission_mode = self.session.permission_mode
+        elif plan_mode is not None or auto_approve is not None:
+            if auto_approve is True:
+                execution_mode = "turbo"
+            elif auto_approve is False and execution_mode == "turbo":
+                execution_mode = "review"
+            planning = self.session.plan_mode if plan_mode is None else bool(plan_mode)
+            self.session.permission_mode = "plan" if planning else execution_mode
+        self.last_non_plan_permission_mode = (
+            execution_mode if self.session.plan_mode else self.session.permission_mode
+        )
 
     async def aclose(self) -> None:
         if self.active_adapter is not None:
@@ -801,23 +824,6 @@ def create_app(
         if not base_url or not model_name:
             raise HTTPException(status_code=400, detail="base_url 与 model_name 不能为空。")
 
-        api_key_ref: Optional[str] = None
-        created_secret_ref: Optional[str] = None
-        raw_key = (body.api_key or "").strip()
-        raw_ref = (body.api_key_ref or "").strip()
-        if raw_key:
-            try:
-                api_key_ref = credential_store.set_secret(name, raw_key)
-                created_secret_ref = api_key_ref
-            except OSError as exc:
-                raise HTTPException(status_code=400, detail=_format_storage_error(exc))
-            except (ValueError, RuntimeError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
-        elif raw_ref:
-            if not is_valid_secret_ref(raw_ref):
-                raise HTTPException(status_code=400, detail="api_key_ref 格式非法，仅支持 dpapi:/keyring:/env: 引用。")
-            api_key_ref = raw_ref
-
         try:
             reasoning_preset = normalize_reasoning_preset(body.reasoning_preset, strict=True)
             reasoning_effort = normalize_reasoning_effort(body.reasoning_effort, strict=True)
@@ -829,10 +835,16 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+        raw_key = (body.api_key or "").strip()
+        raw_ref = (body.api_key_ref or "").strip()
+        if not raw_key and raw_ref and not is_valid_secret_ref(raw_ref):
+            raise HTTPException(status_code=400, detail="api_key_ref 格式非法，仅支持 dpapi:/keyring:/env: 引用。")
+        candidate = copy.deepcopy(state.config)
+        created_ref = state.stage_model_secret(name, raw_key) if raw_key else None
         profile = ModelProfile(
             name=name,
             provider=provider,
-            api_key_ref=api_key_ref,
+            api_key_ref=created_ref or raw_ref or None,
             base_url=base_url,
             model_name=model_name,
             max_tokens=body.max_tokens,
@@ -849,16 +861,8 @@ def create_app(
             reasoning_field=reasoning_field,
             reasoning_values=reasoning_values,
         )
-        state.config.models[name] = profile
-        try:
-            save_config(state.config)
-        except OSError as exc:
-            state.config.models.pop(name, None)
-            if created_secret_ref and not state.is_secret_ref_shared(created_secret_ref):
-                with suppress(OSError):
-                    credential_store.delete_secret(created_secret_ref)
-            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
-        state.reload_config_and_agents()
+        candidate.models[name] = profile
+        state.commit_config(candidate, created_ref=created_ref)
         return {
             "ok": True,
             "model": state._serialize_model(profile),
@@ -868,11 +872,11 @@ def create_app(
     @app.put("/api/models/{name}")
     async def api_update_model(request: Request, name: str, body: ModelUpdateRequest):
         _require_auth(state, request)
-        profile = state.config.models.get(name)
+        candidate = copy.deepcopy(state.config)
+        profile = candidate.models.get(name)
         if profile is None:
             raise HTTPException(status_code=404, detail=f"未找到模型 '{name}'。")
 
-        backup = copy.deepcopy(profile)
         fields_set = body.model_fields_set
         try:
             if "provider" in fields_set and body.provider is not None:
@@ -919,27 +923,14 @@ def create_app(
             if profile.reasoning_preset == "custom":
                 profile.reasoning_field = validate_reasoning_field(profile.reasoning_field, required=True)
         except ValueError as exc:
-            state.config.models[name] = backup
             raise HTTPException(status_code=400, detail=str(exc))
-        except HTTPException:
-            state.config.models[name] = backup
-            raise
         old_ref = profile.api_key_ref
-        delete_old_ref: Optional[str] = None
+        created_ref = None
         if body.clear_api_key:
             profile.api_key_ref = None
-            if old_ref and not state.is_secret_ref_shared(old_ref, exclude_model=name):
-                delete_old_ref = old_ref
         elif body.api_key and body.api_key.strip():
-            try:
-                new_ref = credential_store.set_secret(name, body.api_key.strip())
-            except OSError as exc:
-                raise HTTPException(status_code=400, detail=_format_storage_error(exc))
-            except (ValueError, RuntimeError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
-            profile.api_key_ref = new_ref
-            if old_ref and old_ref != new_ref and not state.is_secret_ref_shared(old_ref, exclude_model=name):
-                delete_old_ref = old_ref
+            created_ref = state.stage_model_secret(name, body.api_key.strip())
+            profile.api_key_ref = created_ref
         elif "api_key_ref" in fields_set:
             raw_ref = (body.api_key_ref or "").strip()
             if not raw_ref:
@@ -949,15 +940,10 @@ def create_app(
             else:
                 profile.api_key_ref = raw_ref
 
-        try:
-            save_config(state.config)
-        except OSError as exc:
-            state.config.models[name] = backup
-            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
-        if delete_old_ref:
+        state.commit_config(candidate, created_ref=created_ref)
+        if (body.clear_api_key or created_ref) and old_ref and not state.is_secret_ref_shared(old_ref):
             with suppress(OSError):
-                credential_store.delete_secret(delete_old_ref)
-        state.reload_config_and_agents()
+                credential_store.delete_secret(old_ref)
         return {
             "ok": True,
             "model": state._serialize_model(profile),
@@ -967,23 +953,17 @@ def create_app(
     @app.delete("/api/models/{name}")
     async def api_delete_model(request: Request, name: str):
         _require_auth(state, request)
-        profile = state.config.models.pop(name, None)
+        candidate = copy.deepcopy(state.config)
+        profile = candidate.models.pop(name, None)
         if profile is None:
             raise HTTPException(status_code=404, detail=f"未找到模型 '{name}'。")
-        old_roles = [r for r, cfg in state.config.role_configs.items() if cfg.use_model == name]
-        for role_name in old_roles:
-            state.config.role_configs[role_name].use_model = None
-        try:
-            save_config(state.config)
-        except OSError as exc:
-            state.config.models[name] = profile
-            for role_name in old_roles:
-                state.config.role_configs[role_name].use_model = name
-            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
+        for role in candidate.role_configs.values():
+            if role.use_model == name:
+                role.use_model = None
+        state.commit_config(candidate)
         if profile.api_key_ref and not state.is_secret_ref_shared(profile.api_key_ref):
             with suppress(OSError):
                 credential_store.delete_secret(profile.api_key_ref)
-        state.reload_config_and_agents()
         return {"ok": True, "config": state.serialize_config()}
 
     @app.post("/api/models/{name}/test")
@@ -1039,92 +1019,66 @@ def create_app(
     @app.put("/api/roles")
     async def api_update_roles(request: Request, body: RolesUpdateRequest):
         _require_auth(state, request)
-        prev_roles = {k: v.use_model for k, v in state.config.role_configs.items()}
-        prev_efforts = {k: v.reasoning_effort for k, v in state.config.role_configs.items()}
+        candidate = copy.deepcopy(state.config)
         try:
             for role_name, model_name in body.roles.items():
                 role_key = role_name.strip().lower()
                 if role_key not in VALID_ROLES:
                     raise HTTPException(status_code=400, detail=f"无效的角色名：{role_name}")
                 cleaned_model = (model_name or "").strip() if model_name is not None else ""
-                if cleaned_model and cleaned_model not in state.config.models:
+                if cleaned_model and cleaned_model not in candidate.models:
                     raise HTTPException(status_code=400, detail=f"未找到模型 '{cleaned_model}'。")
-                state.config.role_configs[role_key].use_model = cleaned_model or None
+                candidate.role_configs[role_key].use_model = cleaned_model or None
             if body.role_reasoning_efforts is not None:
                 for role_name, raw_effort in body.role_reasoning_efforts.items():
                     role_key = role_name.strip().lower()
                     if role_key not in VALID_ROLES:
                         raise HTTPException(status_code=400, detail=f"无效的角色名：{role_name}")
-                    state.config.role_configs[role_key].reasoning_effort = normalize_reasoning_effort(
+                    candidate.role_configs[role_key].reasoning_effort = normalize_reasoning_effort(
                         raw_effort, strict=True
                     )
         except ValueError as exc:
-            for role_key, old_model in prev_roles.items():
-                state.config.role_configs[role_key].use_model = old_model
-            for role_key, old_effort in prev_efforts.items():
-                state.config.role_configs[role_key].reasoning_effort = old_effort
             raise HTTPException(status_code=400, detail=str(exc))
-        except HTTPException:
-            for role_key, old_model in prev_roles.items():
-                state.config.role_configs[role_key].use_model = old_model
-            for role_key, old_effort in prev_efforts.items():
-                state.config.role_configs[role_key].reasoning_effort = old_effort
-            raise
-        try:
-            save_config(state.config)
-        except OSError as exc:
-            for role_key, old_model in prev_roles.items():
-                state.config.role_configs[role_key].use_model = old_model
-            for role_key, old_effort in prev_efforts.items():
-                state.config.role_configs[role_key].reasoning_effort = old_effort
-            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
-        state.reload_config_and_agents()
+        state.commit_config(candidate)
         return {"ok": True, "config": state.serialize_config()}
 
     @app.put("/api/settings")
     async def api_update_settings(request: Request, body: SettingsUpdateRequest):
         _require_auth(state, request)
-        prev_cfg = copy.deepcopy(state.config)
-        prev_auto_approve = state.session.auto_approve
+        candidate = copy.deepcopy(state.config)
         fields_set = body.model_fields_set
         if "default_work_mode" in fields_set and body.default_work_mode is not None:
             mode = body.default_work_mode.strip().lower()
             if mode not in (*VALID_ROLES, "auto", "leader", "parallel"):
                 raise HTTPException(status_code=400, detail=f"无效的默认模式：{mode}")
-            state.config.default_work_mode = mode
+            candidate.default_work_mode = mode
         if "single_model_mode" in fields_set and body.single_model_mode is not None:
-            state.config.single_model_mode = bool(body.single_model_mode)
+            candidate.single_model_mode = bool(body.single_model_mode)
         if "max_tokens" in fields_set and body.max_tokens is not None:
-            state.config.max_tokens = body.max_tokens
+            candidate.max_tokens = body.max_tokens
         if "temperature" in fields_set and body.temperature is not None:
-            state.config.temperature = body.temperature
+            candidate.temperature = body.temperature
         if "auto_approve" in fields_set and body.auto_approve is not None:
-            state.config.auto_approve = bool(body.auto_approve)
-            state.session.auto_approve = bool(body.auto_approve)
+            candidate.auto_approve = body.auto_approve
         if "max_turns" in fields_set and body.max_turns is not None:
-            state.config.max_turns = body.max_turns
+            candidate.max_turns = body.max_turns
         if "request_timeout" in fields_set:
-            state.config.request_timeout = body.request_timeout
+            candidate.request_timeout = body.request_timeout
         if "auto_compact" in fields_set and body.auto_compact is not None:
-            state.config.auto_compact = bool(body.auto_compact)
+            candidate.auto_compact = bool(body.auto_compact)
         if "verify_after_edit" in fields_set and body.verify_after_edit is not None:
-            state.config.verify_after_edit = bool(body.verify_after_edit)
+            candidate.verify_after_edit = bool(body.verify_after_edit)
         if "default_reasoning_effort" in fields_set:
             try:
-                state.config.default_reasoning_effort = normalize_reasoning_effort(
+                candidate.default_reasoning_effort = normalize_reasoning_effort(
                     body.default_reasoning_effort, strict=True
                 )
             except ValueError as exc:
-                state.config = prev_cfg
-                state.session.auto_approve = prev_auto_approve
                 raise HTTPException(status_code=400, detail=str(exc))
-        try:
-            save_config(state.config)
-        except OSError as exc:
-            state.config = prev_cfg
-            state.session.auto_approve = prev_auto_approve
-            raise HTTPException(status_code=400, detail=_format_storage_error(exc))
-        state.reload_config_and_agents()
+        state.commit_config(candidate)
+        if body.auto_approve is not None:
+            state.apply_mode(auto_approve=body.auto_approve)
+            state.broadcast_state()
         return {"ok": True, "config": state.serialize_config(), "state": state.get_session_snapshot()}
 
     @app.get("/api/state")
@@ -1204,6 +1158,7 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        state.broadcast_state()
         return {"ok": True, "state": state.get_session_snapshot()}
 
     @app.get("/api/sessions")
@@ -1427,6 +1382,8 @@ def create_app(
                 try:
                     with use_ui(adapter, suppress_console=True), stats.listen_stats_updates(_emit_live_metrics):
                         stats.reset_stats()
+                        state.session.last_response = ""
+                        state.session.last_save_error = None
                         state.session.coordinator.tool_registry.begin_turn(requirement[:60])
                         adapter.print_turn_header("只读规划模式 (/plan)")
                         feedback = ""
@@ -1437,11 +1394,17 @@ def create_app(
                                 revision_feedback=feedback,
                                 previous_plan=prev_plan,
                             )
+                            if state.session.last_error or not plan_text.strip():
+                                state.session.last_error = state.session.last_error or "未生成有效方案。"
+                                state.session.last_response = ""
+                                adapter.emit({"type": "error", "message": state.session.last_error})
+                                break
                             adapter.emit({"type": "plan_ready", "plan_text": plan_text})
                             choice, feedback = await adapter.confirm_plan_execution(plan_text)
                             if choice == "execute":
-                                state.session.permission_mode = state.last_non_plan_permission_mode
-                                adapter.emit({"type": "state_update", "state": state.get_session_snapshot()})
+                                if state.session.plan_mode:
+                                    state.apply_mode(permission_mode=state.last_non_plan_permission_mode)
+                                state.broadcast_state()
                                 exec_prompt = (
                                     f"{requirement}\n\n"
                                     f"请严格按以下已批准方案执行并完成验证：\n{plan_text}"
@@ -1529,6 +1492,7 @@ def create_app(
                             "reason": "mode_switch",
                             "state": state.get_session_snapshot(),
                         })
+                        state.broadcast_state(exclude=adapter)
                     except ValueError as exc:
                         adapter.emit({"type": "error", "message": str(exc)})
 

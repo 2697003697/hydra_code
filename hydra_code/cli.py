@@ -934,6 +934,9 @@ async def run_interactive(
                                     previous_plan=prev_plan,
                                 )
                                 console.print()
+                                if session.last_error is not None:
+                                    console.print(plan_text, style="red", markup=False)
+                                    break
                                 console.print(Markdown(plan_text))
                                 choice, feedback = await ui.confirm_plan_execution(plan_text)
                                 if choice == "execute":

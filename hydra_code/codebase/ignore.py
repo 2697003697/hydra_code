@@ -3,11 +3,14 @@
 统一服务于代码库上下文扫描、文件搜索与代码检索。
 """
 
+import codecs
 import fnmatch
 import re
 import subprocess
 from pathlib import Path
 from typing import Optional
+
+from .encoding import bom_encoding
 
 DEFAULT_IGNORE_DIRS = frozenset({
     ".git", ".svn", ".hg", "__pycache__", "node_modules",
@@ -284,10 +287,16 @@ def list_git_workspace_files(root_path: Path, *, timeout: float = 2.5) -> Option
 
 
 def is_binary_file(path: Path, sample_size: int = 8192) -> bool:
-    """通过读取文件头部字节是否含空字节（NUL）判断是否为二进制文件。"""
+    """UTF-16/32 中的零字节可能是文本编码的一部分，按 BOM 解码后再检查。"""
     try:
         with open(path, "rb") as f:
             chunk = f.read(sample_size)
+        encoding = bom_encoding(chunk)
+        if encoding in ("utf-16", "utf-32"):
+            decoder = codecs.getincrementaldecoder(encoding)()
+            return "\x00" in decoder.decode(chunk, final=len(chunk) < sample_size)
         return b"\x00" in chunk
+    except UnicodeError:
+        return True
     except OSError:
         return False

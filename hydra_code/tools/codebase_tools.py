@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..clients.base import ToolDefinition
+from ..codebase.encoding import detect_text_encoding
 from ..codebase.ignore import GitIgnoreMatcher, is_binary_file
 from .base import Tool, ToolResult
-from .file_tools import _detect_text_encoding, _resolve_safe_path, is_within_working_dir
+from .file_tools import _resolve_safe_path, is_within_working_dir
 
 MAX_SEARCH_FILE_SIZE = 1024 * 1024  # 1 MB
 MAX_SHOWN_MATCHES = 50
@@ -121,7 +122,7 @@ class SearchCodebaseTool(Tool):
                 return total_matches, False
             if file_path.suffix.lower() in _BINARY_EXTENSIONS or is_binary_file(file_path):
                 return total_matches, False
-            encoding, _ = _detect_text_encoding(file_path)
+            encoding, _ = detect_text_encoding(file_path)
             with open(file_path, "r", encoding=encoding, errors="replace") as f:
                 lines = f.readlines()
         except Exception:
@@ -366,7 +367,7 @@ class SearchCodebaseTool(Tool):
             if rg_bin:
                 use_rg = True
                 if path.is_file():
-                    enc, _ = await asyncio.to_thread(_detect_text_encoding, path)
+                    enc, _ = await asyncio.to_thread(detect_text_encoding, path)
                     use_rg = enc in ("utf-8", "utf-8-sig")
                 if use_rg:
                     rg_outcome = await self._search_with_ripgrep(

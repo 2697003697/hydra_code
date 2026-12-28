@@ -544,3 +544,25 @@ flowchart TD
 4. **单次还原渲染管线与元数据刷新防误绘约定**：
    - `render.js` 在 `formatInline()` 中按 `extractCodeSpans()` → 语法字符反斜杠占位 → `replaceLinks()` 开标签占位 → 行内强调 → 单次还原（`CODE`/`ESC`/`LINK`）的固定顺序执行，使代码跨度、链接 `href` 与转义字面量互不穿刺，同时保持 Windows 路径反斜杠原样展示；`splitTableCells()` 与之共享相同的反斜杠与闭合反引号语义。
    - `web/server.py` 通过 `WorkbenchState.get_session_key()` 为快照与 `turn_complete` 提供一致的 4 段会话指纹，并在 `mode_switch` 的 `state_update` 中显式标注 `reason: "mode_switch"`，保证权限/思考/协作等轻量元数据变更与后台 `stats_update` 不会误触发时间线重绘或打断打开中的底栏弹窗，而跨标签切会话、切目录与 `/api/compact` 则通过 `broadcast_state()` 完整同步。
+
+---
+
+## 31. 命令安全护栏（P0+P1）、事务化文件提交与配置原子性
+
+针对“命令误删与嵌套绕过”“审批后并发/外部改动覆盖”“大文件及复杂操作序列 `/undo` 失真”以及“Web 配置/凭据部分提交污染运行态”四类底层可靠性风险，系统补充了确定性安全与事务边界：
+
+1. **复合/嵌套命令解析、自动模式白名单与执行前安全网（`hydra_code/tools/command_guard.py`）**：
+   - 使用引号感知分段器与嵌套 Shell 解包器检查 `cmd /c`、`powershell -Command`、`bash/sh -c`、`xargs` 与 `ForEach-Object` 内部载荷，将全部删除/清空/镜像同步、破坏性 Git 命令、`-EncodedCommand`/`iex`、内联脚本删除及工作区外写重定向统一归类为 `high` 风险，防止包装层绕过红色确认。
+   - `auto` 模式仅自动放行白名单内的常规开发/测试/构建命令，未知命令与后台命令仍需确认；确认面板为 `run_command` 与 `delete_file` 提供 dry-run 影响面预览；已批准高危命令执行前通过 `git stash create`（或记录 `HEAD`）创建零侵入恢复点。
+   - `DeleteFileTool` 默认将目标移入会话隔离回收区，移入失败时直接中止删除（Fail-Closed），杜绝无备份直删唯一副本。
+
+2. **事务化文件提交与全量目录回滚状态机（`tools/base.py`、`tools/checkpoints.py`）**：
+   - 引入 `FileWriteGuard`、`FileWriteTool`、按路径 `asyncio.Lock` 串行提交与 `asyncio.shield` 取消收敛机制：在原子替换前二次核对审批时的分块流式 SHA-256 指纹（移除 2 MiB 上限），防止等待确认期间的外部改动或同版本并发双写被覆盖；任务在落盘途中被取消时会等待线程收敛并登记检查点。
+   - `CheckpointManager` 取消冲突检测的 50 文件/2 MiB 盲区（采用全量路径+哈希清单 `DiskState`，不可读或特殊文件拒绝无确认回滚），并用 `_merge_disk_state()` 精确合并同轮父子路径状态；针对超限覆盖与链式操作维护 `disk_backups`、`moved_backups` 与 `recreated_move_sources`，仅在同轮由工具重建源路径时执行换位无损移回，外部新建同名文件仍严格受保护（即使 `--force`）。
+
+3. **跨模块编码与原行尾一致性（`codebase/encoding.py`、`tools/file_tools.py`）**：
+   - 统一提取 `bom_encoding()` / `detect_text_encoding()` / `decode_preview()` 供文件工具、代码搜索、`@文件`、Repo Map 与 Diff 预览共用，在 NUL 字节检测前优先识别 UTF-16/UTF-32 BOM，并在 `edit_file` 中完整保留原文件字节序、BOM 与 `CRLF`/`CR`/`LF` 行尾。
+
+4. **Web 配置副本事务、规划权限隔离与精确预算记账（`web/server.py`、`chat.py`、`stats.py`）**：
+   - Web 模型/角色/全局设置接口统一改为修改独立 `Config` 副本并通过 `commit_config()` 原子写盘后统一切换 `state`/`session`/`coordinator` 引用；更新 API 密钥时经 `stage_model_secret()` 写入独立键位，失败仅清理新建暂存引用，绝不破坏旧配置仍在引用的凭据。
+   - 规划期间修改全局 `auto_approve` 仅更新 `last_non_plan_permission_mode` 而不提前解除只读门禁；`generate_plan()` 失败/空响应/停滞/超限统一置 `last_error` 并恢复原权限模式；`process_message()` 在 `finally` 中收敛 `finalize_todo()`；上下文预算纳入当前轮、瞬时提示、工具 Schema 与 `reasoning_content` 并动态封顶输出 `max_tokens`（预算为 `0` 时跳过阈值告警与自动压缩）；累计用量随会话快照持久化并按会话隔离恢复。

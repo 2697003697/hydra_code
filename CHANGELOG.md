@@ -2,6 +2,24 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.4.0] - 2026-12-28
+
+### 命令安全护栏、事务化文件回滚与配置原子性加固
+
+- **命令行安全护栏（P0 + P1，`hydra_code/tools/command_guard.py` 等）**：
+  - 新增引号感知复合命令拆分（`&&` / `||` / `;` / `|` / `&`）与嵌套 Shell 解包（`cmd /c`、`powershell -Command`、`bash/sh -c`、`xargs`、`ForEach-Object`），将全部删除/清空/镜像同步（`rm`/`del`/`rmdir`/`Remove-Item`/`Clear-Content`/`robocopy /mir`/`git clean` 等）、破坏性 Git 操作、不透明编码/内联执行（`-EncodedCommand`/`iex`）、内联脚本删除（`python -c`/`node -e`）以及工作区外写重定向统一归类为 `high` 风险强制红色确认。
+  - `auto` 自动模式收紧命令放行范围为开发/测试/构建白名单（`pytest`、`unittest`、`npm test`、`cargo test`、`go test`、`tsc`、`node --check` 等），未知命令与后台命令仍须确认；同时在 `prompts.py` 与 `command_tools.py` 强化优先使用专用文件工具、禁用编码脚本与多步 PowerShell `$ErrorActionPreference = 'Stop'` 约束。
+  - `ui.py` 为 `run_command` 与 `delete_file` 确认面板增加 dry-run 影响面预览（如 `git clean -ndx`、待删文件数与清单预览）；`ToolRegistry.execute()` 在已批准的高危命令执行前自动创建零侵入 Git 安全快照（`git stash create` 或记录当前 `HEAD`）并附带恢复指令。
+  - `DeleteFileTool` 默认将待删文件/目录移入会话隔离回收区，回收区移动失败时中止删除而非直接 `unlink`/`rmtree`，防止唯一副本丢失。
+- **事务化文件提交、大文件/目录无损回滚与编码/行尾保护**：
+  - `ToolRegistry` 新增 `FileWriteGuard`、`FileWriteTool`、按路径 `asyncio.Lock` 串行提交与 `asyncio.shield` 取消收敛机制：审批后提交前再次校验目标版本（拦截等待确认期间的外部修改与同版本并发双写），取消正在落盘的文件写入时会等待完成并登记检查点；`_compute_file_fingerprint` 改为 256 KB 分块流式哈希，移除 2 MB 上限使大文本文件可正常先读后改。
+  - `CheckpointManager` 取消冲突核对的 50 文件/2 MB 盲区（全量目录清单比对，不可读/特殊文件拒绝无确认回滚），新增 `_merge_disk_state()` 精确合并同轮父目录与子文件状态、新增 `disk_backups`（>2 MiB 覆盖前磁盘备份）、`moved_backups` 与 `recreated_move_sources`（支持链式移动、移动后删除/覆盖以及同轮移动后重建源路径的无损换位回滚，并保留外部新建同名文件的安全保护）。
+  - 新增共享编码识别模块 `hydra_code/codebase/encoding.py`（`bom_encoding`/`detect_text_encoding`/`decode_preview`），修复 UTF-16/UTF-32 BOM 文本被误判二进制，并在 `edit_file` 中保留原文件字节序、BOM 与原有行尾（`CRLF`/`CR`/`LF`）。
+- **Web 配置原子事务、规划生命周期、上下文预算与会话统计隔离**：
+  - `WorkbenchState`（`hydra_code/web/server.py`）改为基于独立配置副本的事务提交 `commit_config()` 与独立凭据暂存 `stage_model_secret()`：模型/角色/全局设置校验或写盘失败时彻底回滚工作台、会话与协调器配置且不污染旧凭据；`PUT /api/settings` 更新 `auto_approve` 同步维护 `last_non_plan_permission_mode` 并广播状态。
+  - 修复 `generate_plan()` 失败/空回复/停滞/超限时误弹审批卡与丢失原权限模式（`auto`/`turbo`）的问题，同步修复 `process_message()` 被取消时跳过 `finalize_todo()` 的遗留；单模型上下文预算 `_get_compact_messages()` 计入当前轮、瞬时提示、工具定义与 `reasoning_content`，请求前动态封顶输出 `max_tokens` 并在预算为 `0` 时避免误报超长/误触发自动压缩；`stats.py` 与 `chat.py` 支持会话级累计用量持久化与恢复隔离。
+- **测试补齐**：新增 `tests/test_command_safety_guard.py`、`tests/test_workflow_regressions.py`、`tests/test_checkpoint_sequences.py`、`tests/test_chat_lifecycle.py`、`tests/test_web_config_transactions.py` 并更新 `tests/test_web_server.py`；全量测试 Python **279/279** + Node **8/8** 通过。
+
 ## [2.3.2] - 2026-12-27
 
 ### `@文件` 补全、Markdown 解析与 `hydra web` 状态一致性修复

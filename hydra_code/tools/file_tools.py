@@ -3,14 +3,24 @@
 """
 
 import asyncio
+import codecs
 import difflib
-import locale
 import os
 import re
 import threading
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+
+from ..clients.base import ToolDefinition
+from ..codebase.encoding import detect_text_encoding
+from ..codebase.ignore import GitIgnoreMatcher, is_binary_file
+from .base import FileWriteGuard, FileWriteTool, Tool, ToolResult
+
+MAX_LINE_CHARS = 4000
+MAX_READ_OUTPUT_CHARS = 7800
+MAX_COLLECTED_FILE_MATCHES = 1000
+MAX_COUNTED_FILE_MATCHES = 5000
 
 _EXTRA_READ_LOCK = threading.Lock()
 _EXTRA_READ_DIRS: set[Path] = set()
@@ -35,61 +45,10 @@ def unregister_extra_read_dir(path: Path) -> None:
     with _EXTRA_READ_LOCK:
         _EXTRA_READ_DIRS.discard(resolved)
 
-from ..clients.base import ToolDefinition
-from ..codebase.ignore import GitIgnoreMatcher, is_binary_file
-from .base import Tool, ToolResult
 
-MAX_LINE_CHARS = 4000
-MAX_READ_OUTPUT_CHARS = 7800
-MAX_COLLECTED_FILE_MATCHES = 1000
-MAX_COUNTED_FILE_MATCHES = 5000
-
-
-def _detect_text_encoding(path: Path, sample_bytes: int = 65536) -> tuple[str, str]:
-    """按 BOM、UTF-8、GB18030 与系统编码顺序探测文本文件编码。"""
-    try:
-        with open(path, "rb") as f:
-            raw = f.read(sample_bytes)
-    except OSError:
-        return "utf-8", "strict"
-
-    if not raw:
-        return "utf-8", "strict"
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return "utf-8-sig", "strict"
-    if raw.startswith(b"\xff\xfe\x00\x00") or raw.startswith(b"\x00\x00\xfe\xff"):
-        return "utf-32", "strict"
-    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-        return "utf-16", "strict"
-
-    candidates: list[str] = ["utf-8", "gb18030"]
-    preferred = locale.getpreferredencoding(False) or ""
-    if preferred and preferred.lower() not in ("utf-8", "utf8", "gb18030", "gbk", "gb2312", "cp936"):
-        candidates.append(preferred)
-
-    truncated = len(raw) == sample_bytes
-    for enc in candidates:
-        try:
-            raw.decode(enc, errors="strict")
-            return enc, "strict"
-        except LookupError:
-            continue
-        except UnicodeDecodeError as exc:
-            # 样本边界恰好切断多字节字符时裁去末尾残字节再试一次
-            if truncated and (exc.reason == "unexpected end of data" or len(raw) - exc.start <= 4):
-                trimmed = raw[:exc.start]
-                if trimmed:
-                    try:
-                        trimmed.decode(enc, errors="strict")
-                        return enc, "strict"
-                    except (LookupError, UnicodeDecodeError):
-                        pass
-            continue
-
-    return "utf-8", "replace"
-
-
-def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+def _atomic_write_text(
+    path: Path, content: str, encoding: str = "utf-8", *, guard: Optional[FileWriteGuard] = None
+) -> None:
     """先在内存中编码再经同目录临时文件原子替换目标，防止写失败截断旧文件。"""
     data = content.encode(encoding)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,6 +58,8 @@ def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> Non
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if guard:
+            guard.verify(path)
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -243,7 +204,7 @@ class ReadFileTool(Tool):
             )
 
         try:
-            encoding, err_mode = _detect_text_encoding(path)
+            encoding, err_mode = detect_text_encoding(path)
             attempts: list[tuple[str, str]] = [(encoding, err_mode)]
             if err_mode == "strict":
                 if encoding.lower() not in ("gb18030", "gbk", "cp936"):
@@ -343,7 +304,7 @@ class ReadFileTool(Tool):
             return ToolResult(success=False, output="", error=str(e))
 
 
-class WriteFileTool(Tool):
+class WriteFileTool(FileWriteTool):
     name = "write_file"
     description = (
         "Create a new file or overwrite an entire existing file. "
@@ -371,10 +332,9 @@ class WriteFileTool(Tool):
             },
         )
 
-    async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
-
-    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+    def _execute_sync(
+        self, arguments: dict[str, Any], working_dir: str, *, guard: Optional[FileWriteGuard] = None
+    ) -> ToolResult:
         file_path = arguments.get("file_path", "")
         if not file_path:
             file_path = arguments.get("path", "")
@@ -414,7 +374,7 @@ class WriteFileTool(Tool):
 
         try:
             existed_before = path.exists()
-            _atomic_write_text(path, content)
+            _atomic_write_text(path, content, guard=guard)
 
             return ToolResult(
                 success=True,
@@ -526,6 +486,8 @@ def _locate_edit_line_span(
 ) -> Optional[tuple[int, int]]:
     if not old_content:
         return None
+    content = _normalize_newlines(content)
+    old_content = _normalize_newlines(old_content)
     if old_content in content:
         idx = content.find(old_content)
         start_line = content.count("\n", 0, idx) + 1
@@ -543,6 +505,10 @@ def _locate_edit_line_span(
     return None
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _apply_edit_spec(
     content: str,
     old_content: str,
@@ -553,16 +519,34 @@ def _apply_edit_spec(
 ) -> tuple[Optional[str], Optional[str]]:
     """在内存中应用单段替换（精确匹配优先，失败时回退忽略首尾空白匹配）。"""
     tag = f"{label}: " if label else ""
-    if old_content in content:
+    # read_file 返回统一的 LF。匹配时兼容三种行尾，但只改动匹配范围。
+    old_content = _normalize_newlines(old_content)
+    new_content = _normalize_newlines(new_content)
+    pattern = None
+    if "\r" in content and "\n" in old_content:
+        line_break = r"(?:\r\n|\r(?!\n)|(?<!\r)\n)"
+        pattern = re.compile(line_break.join(re.escape(part) for part in old_content.split("\n")))
+        match_count = sum(1 for _ in pattern.finditer(content))
+    else:
         match_count = content.count(old_content)
-        if match_count > 1 and not replace_all:
-            return None, (
-                f"{tag}old_content 在 {path} 中匹配到 {match_count} 处，存在歧义未修改。"
-                "请提供更多前后文使其唯一匹配，或设置 replace_all=true 全部替换。"
-            )
-        return content.replace(old_content, new_content, -1 if replace_all else 1), None
+    if match_count > 1 and not replace_all:
+        return None, (
+            f"{tag}old_content 在 {path} 中匹配到 {match_count} 处，存在歧义未修改。"
+            "请提供更多前后文使其唯一匹配，或设置 replace_all=true 全部替换。"
+        )
+    first_break = re.search(r"\r\n?|\n", content)
+    newline = first_break.group() if first_break else "\n"
+    if match_count:
+        if pattern is None:
+            return content.replace(old_content, new_content.replace("\n", newline)), None
 
-    lines = content.splitlines()
+        def replace_block(match: re.Match[str]) -> str:
+            sep = re.search(r"\r\n?|\n", match.group())
+            return new_content.replace("\n", sep.group() if sep else newline)
+
+        return pattern.sub(replace_block, content), None
+
+    lines = content.splitlines(keepends=True)
     old_lines = old_content.splitlines()
     norm_lines = [l.strip() for l in lines]
     norm_old_lines = [l.strip() for l in old_lines]
@@ -584,11 +568,14 @@ def _apply_edit_spec(
             "请提供更多前后文使其唯一匹配，或设置 replace_all=true 全部替换。"
         )
     if matches:
-        updated = list(lines)
-        replacement_lines = new_content.splitlines() if new_content else []
+        replacement_lines = new_content.splitlines()
         for found_idx in reversed(matches):
-            updated[found_idx:found_idx + len(old_lines)] = replacement_lines
-        return "\n".join(updated) + ("\n" if content.endswith("\n") else ""), None
+            end = found_idx + len(old_lines)
+            last = lines[end - 1]
+            tail = last[len(last.rstrip("\r\n")):]
+            replacement = (tail or newline).join(replacement_lines) + tail
+            lines[found_idx:end] = [replacement] if replacement_lines else []
+        return "".join(lines), None
 
     hint = _find_near_match_hint(content, old_content, path)
     return None, (
@@ -598,7 +585,7 @@ def _apply_edit_spec(
     )
 
 
-class EditFileTool(Tool):
+class EditFileTool(FileWriteTool):
     name = "edit_file"
     description = (
         "Edit an existing file by exact replacement (read the file first via read_file). "
@@ -647,10 +634,9 @@ class EditFileTool(Tool):
             },
         )
 
-    async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
-        return await asyncio.to_thread(self._execute_sync, arguments, working_dir)
-
-    def _execute_sync(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+    def _execute_sync(
+        self, arguments: dict[str, Any], working_dir: str, *, guard: Optional[FileWriteGuard] = None
+    ) -> ToolResult:
         file_path = arguments.get("file_path")
         if file_path is None or file_path == "":
             file_path = arguments.get("path")
@@ -697,20 +683,27 @@ class EditFileTool(Tool):
             return ToolResult(success=False, output="", error=f"File not found: {path}")
 
         try:
-            encoding, err_mode = _detect_text_encoding(path)
+            encoding, err_mode = detect_text_encoding(path)
             content: Optional[str] = None
+            bom = ""
             if err_mode == "strict":
                 attempts = [encoding]
-                if encoding.lower() not in ("gb18030", "gbk", "cp936"):
+                if encoding == "utf-8":
                     attempts.append("gb18030")
+                raw = path.read_bytes()
                 for try_enc in attempts:
                     try:
-                        with open(path, "r", encoding=try_enc, errors="strict") as f:
-                            content = f.read()
+                        content = raw.decode(try_enc)
                         encoding = try_enc
                         break
                     except UnicodeDecodeError:
                         continue
+                if encoding in ("utf-16", "utf-32"):
+                    # 通用 utf-16/32 编码器会写入本机字节序，需显式保留原文件的 BOM。
+                    big_endian = raw.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF32_BE))
+                    encoding += "-be" if big_endian else "-le"
+                    bom = "\ufeff"
+                del raw
             if content is None:
                 return ToolResult(
                     success=False,
@@ -731,7 +724,7 @@ class EditFileTool(Tool):
                     spans.append(f"第 {s_line} 行" if s_line == e_line else f"第 {s_line}-{e_line} 行")
                 working_content = updated
 
-            _atomic_write_text(path, working_content, encoding=encoding)
+            _atomic_write_text(path, bom + working_content, encoding=encoding, guard=guard)
             span_note = f"（约 {', '.join(spans[:4])}{' 等' if len(spans) > 4 else ''}）" if spans else ""
 
             if is_batch:
@@ -908,7 +901,10 @@ class SearchFilesTool(Tool):
 
 class DeleteFileTool(Tool):
     name = "delete_file"
-    description = "Delete a file or directory. Use with caution."
+    description = "Delete a file or directory within the workspace (recoverable via /undo quarantine trash). Use with caution."
+
+    def __init__(self, checkpoints: Any = None):
+        self.checkpoints = checkpoints
 
     def get_definition(self) -> ToolDefinition:
         return ToolDefinition(
@@ -946,6 +942,17 @@ class DeleteFileTool(Tool):
             return ToolResult(success=False, output="", error=f"Path not found: {path}")
 
         try:
+            if self.checkpoints is not None and hasattr(self.checkpoints, "quarantine_path"):
+                trashed = self.checkpoints.quarantine_path(path)
+                if trashed is None:
+                    return ToolResult(
+                        False, "", f"无法将 {path} 移入隔离回收区，已中止删除。"
+                    )
+                return ToolResult(
+                    success=True,
+                    output=f"Successfully deleted (moved to recoverable trash): {path}",
+                    metadata={"trashed_to": str(trashed)},
+                )
             if path.is_file():
                 path.unlink()
             elif path.is_dir():

@@ -19,7 +19,7 @@ CORE_ENGINEERING_DISCIPLINE = """核心工程纪律：
 - 验证闭环：修改代码后主动运行最贴近改动的测试、类型或语法检查，以真实退出码与输出为准。"""
 
 TOOL_ROUTING_POLICY = """工具选择与并发策略：
-- 专用工具优于 Shell：读文件用 `read_file`、找文件用 `search_files`、搜内容用 `search_code`、局部修改用 `edit_file`、新建或整文件覆写用 `write_file`；禁止借 `run_command` 执行 `cat`/`grep`/`findstr`/`sed` 或重定向写文件。
+- 专用工具优于 Shell：读文件用 `read_file`、找文件用 `search_files`、搜内容用 `search_code`、局部修改用 `edit_file`、新建或整文件覆写用 `write_file`、删除或移动工作区文件/目录一律用 `delete_file` / `move_file`（受工作区边界与 `/undo` 回收区保护）；禁止借 `run_command` 执行 `cat`/`grep`/`findstr`/`sed`、重定向写文件或 `rm`/`del`/`Remove-Item` 等删除命令。
 - 并行只读探索：多个互相独立的只读查询（`read_file`、`search_code`、`search_files`、`list_directory`、`get_file_info`）尽量放在同一轮并行调用，减少往返轮数。
 - 精准原子编辑：小范围改动用 `edit_file`（同文件多处改动优先合并为 `edits` 数组一次性原子提交）；参数中的路径同时支持基于工作目录的相对路径与绝对路径。
 - 长输出与长任务：超长工具输出落盘后按提示用 `read_file(offset, limit)` 分页回读；耗时测试或构建用 `run_command(background=true)` 配合 `check_command`/`stop_command`。"""

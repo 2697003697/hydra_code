@@ -34,7 +34,7 @@ def get_shell_syntax_rules() -> str:
             "- `run_command` 通过 `cmd.exe` 执行；调用 PowerShell 时环境严格为 **Windows PowerShell 5.1**（不是 PowerShell 7+/pwsh，也不是 bash）。\n"
             "- 在 PowerShell 5.1 中禁止使用 `&&`、`||`、`??`、`?:` 等高版本或 bash 运算符；串联命令请改用 `;` 并检查 `$LASTEXITCODE` 或 `$?`。\n"
             "- 禁止混用 `head -n`、`tail -n`、`grep`、`rm -rf`、`ls -la`、`export` 等 POSIX 命令/参数；请改用 PowerShell 原生 cmdlet（如 `Get-Content`、`Select-Object`、`Select-String`、`Remove-Item`、`Get-ChildItem`）或优先使用内置文件/搜索工具。\n"
-            "- 通过 `powershell -NoProfile -Command \"...\"` 调用时注意外层 `cmd.exe` 引号及 `|`/`&`/`>`/`<` 特殊字符转义，复杂多行脚本优先写入临时文件或使用单引号/`-EncodedCommand`。"
+            "- 通过 `powershell -NoProfile -Command \"...\"` 调用时注意外层 `cmd.exe` 引号及 `|`/`&`/`>`/`<` 特殊字符转义；禁止使用 `-EncodedCommand` / `Invoke-Expression (iex)` 等不透明编码执行，复杂多行脚本优先写入临时文件执行，并在多步脚本开头加 `$ErrorActionPreference = 'Stop'` 防止前步失败后继续执行后续命令。"
         )
     return (
         "Shell 与命令语法约束：\n"

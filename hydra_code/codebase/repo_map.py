@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from typing import Sequence
 
+from .encoding import detect_text_encoding
 from .ignore import is_binary_file
 
 _NON_CODE_EXTENSIONS = frozenset({
@@ -120,7 +121,8 @@ def extract_file_symbols(
             return []
         if is_binary_file(file_path):
             return []
-        text = file_path.read_text(encoding="utf-8", errors="replace")
+        encoding, _ = detect_text_encoding(file_path)
+        text = file_path.read_text(encoding=encoding, errors="replace")
     except OSError:
         return []
 
