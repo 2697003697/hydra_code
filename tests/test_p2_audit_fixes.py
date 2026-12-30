@@ -51,7 +51,8 @@ class WebBackendP2Tests(TestCase):
     def test_model_name_dots_rejected_and_port80_origin_check(self):
         app = create_app(config=Config(), working_dir=self.work_dir, bootstrap_token="tok-p2")
         with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-            client.get("/api/auth/bootstrap?token=tok-p2")
+            auth = client.post("/api/auth/bootstrap", json={"token": "tok-p2"})
+            client.headers["Authorization"] = f"Bearer {auth.json()['session_token']}"
             for bad in (".", ".."):
                 r = client.post(
                     "/api/models",
@@ -101,12 +102,11 @@ class WebBackendP2Tests(TestCase):
         state = app.state.workbench
 
         with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-            client.get("/api/auth/bootstrap?token=tok-bc")
-            cookie_val = client.cookies.get("hydra_web_session")
+            auth = client.post("/api/auth/bootstrap", json={"token": "tok-bc"})
+            client.headers["Authorization"] = f"Bearer {auth.json()['session_token']}"
             headers = {
                 "host": "127.0.0.1:8765",
                 "origin": "http://127.0.0.1:8765",
-                "cookie": f"hydra_web_session={cookie_val}",
             }
             with patch.object(state, "broadcast_state", wraps=state.broadcast_state) as mock_bc:
                 r_roles = client.put("/api/roles", json={"roles": {"fast": "m1"}})
@@ -131,8 +131,9 @@ class WebBackendP2Tests(TestCase):
                 self.assertGreaterEqual(mock_bc.call_count, 5)
 
             state.session.plan_mode = True
+            ticket = client.post("/api/auth/ws-ticket").json()["ticket"]
             with (
-                client.websocket_connect("/ws/session", headers=headers) as ws,
+                client.websocket_connect(f"/ws/session?ticket={ticket}", headers=headers) as ws,
                 patch.object(state.session, "generate_plan", AsyncMock(return_value="## 执行方案\n1. 测试")),
             ):
                 ws.receive_json()

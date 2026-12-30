@@ -244,7 +244,8 @@ class WebServerP1Tests(IsolatedAsyncioTestCase):
         )
         app = create_app(config=cfg, working_dir=self.work_dir, bootstrap_token="tok-sec")
         client = TestClient(app, base_url="http://127.0.0.1:8765")
-        client.get("/api/auth/bootstrap?token=tok-sec")
+        auth = client.post("/api/auth/bootstrap", json={"token": "tok-sec"})
+        client.headers["Authorization"] = f"Bearer {auth.json()['session_token']}"
         with patch.object(credential_store, "delete_secret") as mock_del:
             resp = client.put("/api/models/m1", json={"api_key_ref": "env:DEMO_KEY"})
         self.assertEqual(resp.status_code, 200)
@@ -255,7 +256,8 @@ class WebServerP1Tests(IsolatedAsyncioTestCase):
         state = app.state.workbench
 
         with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-            client.get("/api/auth/bootstrap?token=tok-lock")
+            auth = client.post("/api/auth/bootstrap", json={"token": "tok-lock"})
+            client.headers["Authorization"] = f"Bearer {auth.json()['session_token']}"
             compact_started = threading.Event()
             release_compact = threading.Event()
 
@@ -322,14 +324,14 @@ class WebServerP1Tests(IsolatedAsyncioTestCase):
         app = create_app(config=Config(), working_dir=self.work_dir, bootstrap_token="tok-ws")
         state = app.state.workbench
         with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-            client.get("/api/auth/bootstrap?token=tok-ws")
-            cookie_val = client.cookies.get("hydra_web_session")
+            auth = client.post("/api/auth/bootstrap", json={"token": "tok-ws"})
+            client.headers["Authorization"] = f"Bearer {auth.json()['session_token']}"
+            ticket = client.post("/api/auth/ws-ticket").json()["ticket"]
             with client.websocket_connect(
-                "/ws/session",
+                f"/ws/session?ticket={ticket}",
                 headers={
                     "host": "127.0.0.1:8765",
                     "origin": "http://127.0.0.1:8765",
-                    "cookie": f"hydra_web_session={cookie_val}",
                 },
             ) as ws:
                 connected = ws.receive_json()
@@ -441,7 +443,7 @@ class SensitiveFilesAndCommandGuardP1Tests(IsolatedAsyncioTestCase):
         self.assertTrue(registry._needs_approval("copy_file", "standard", {"source": ".env", "destination": "x.txt"}, str(self.root)))
         self.assertFalse(registry._needs_approval("copy_file", "standard", {"source": "app.py", "destination": "x.py"}, str(self.root)))
 
-        with patch("hydra_code.tools.codebase_tools.shutil.which", return_value=None):
+        with patch("hydra_code.tools.codebase_tools._find_trusted_rg", return_value=None):
             res = await SearchCodebaseTool().execute({"pattern": "SECRET_TOKEN", "path": "."}, str(self.root))
         self.assertTrue(res.success)
         self.assertNotIn("supersecret", res.output)

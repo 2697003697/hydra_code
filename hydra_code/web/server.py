@@ -5,7 +5,6 @@ import copy
 import hmac
 import json
 import secrets
-import shutil
 import socket
 import subprocess
 import sys
@@ -13,12 +12,13 @@ import threading
 import time
 import webbrowser
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -46,11 +46,16 @@ from ..reasoning import (
 from ..credentials import _sanitize_key_id, credential_store, is_valid_secret_ref, mask_secret
 from ..input_handler import _collect_workspace_files
 from ..orchestration import ModelRole
+from ..security import (
+    build_isolated_python_env,
+    get_trusted_subprocess_cwd,
+    resolve_trusted_executable,
+    validate_provider_base_url,
+)
 from ..ui import use_ui
 from .ui_adapter import WebUIAdapter
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-SESSION_COOKIE_NAME = "hydra_web_session"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _MODEL_NAME_BAD_CHARS = ("/", "\\", "\x00")
@@ -87,8 +92,14 @@ if selected:
 
 
 def _run_dir_dialog_sync(initial_dir: str) -> tuple[str, str]:
-    """在独立子进程中打开系统文件夹选择器，规避主进程 Tcl 线程限制与 DPI 冲突。"""
-    kwargs: dict[str, Any] = {"capture_output": True, "timeout": 300}
+    """在独立隔离的子进程中打开系统文件夹选择器，规避 Tcl 线程限制与工作区模块劫持。"""
+    trusted_cwd = get_trusted_subprocess_cwd()
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "timeout": 300,
+        "cwd": trusted_cwd,
+        "env": build_isolated_python_env(),
+    }
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -102,7 +113,7 @@ def _run_dir_dialog_sync(initial_dir: str) -> tuple[str, str]:
 
     try:
         proc = subprocess.run(
-            [sys.executable, "-B", "-c", _TK_PICK_DIR_SCRIPT, initial_dir],
+            [sys.executable, "-I", "-B", "-c", _TK_PICK_DIR_SCRIPT, initial_dir],
             **kwargs,
         )
         parsed = _parse_proc(proc)
@@ -113,28 +124,32 @@ def _run_dir_dialog_sync(initial_dir: str) -> tuple[str, str]:
     except OSError:
         pass
 
+    extra_untrusted = (initial_dir,) if initial_dir else ()
     fallbacks: list[list[str]] = []
     if sys.platform == "darwin":
-        if shutil.which("osascript"):
+        osascript_bin = resolve_trusted_executable("osascript", extra_untrusted_dirs=extra_untrusted)
+        if osascript_bin is not None:
             fallbacks.append([
-                "osascript", "-e",
+                str(osascript_bin), "-e",
                 'POSIX path of (choose folder with prompt "选择 Hydra Code 工作目录")',
             ])
     elif sys.platform != "win32":
-        if shutil.which("zenity"):
-            cmd = ["zenity", "--file-selection", "--directory", "--title=选择 Hydra Code 工作目录"]
+        zenity_bin = resolve_trusted_executable("zenity", extra_untrusted_dirs=extra_untrusted)
+        if zenity_bin is not None:
+            cmd = [str(zenity_bin), "--file-selection", "--directory", "--title=选择 Hydra Code 工作目录"]
             if initial_dir:
                 cmd.append(f"--filename={initial_dir.rstrip('/')}/")
             fallbacks.append(cmd)
-        if shutil.which("kdialog"):
+        kdialog_bin = resolve_trusted_executable("kdialog", extra_untrusted_dirs=extra_untrusted)
+        if kdialog_bin is not None:
             fallbacks.append([
-                "kdialog", "--getexistingdirectory", initial_dir or ".",
+                str(kdialog_bin), "--getexistingdirectory", initial_dir or ".",
                 "--title", "选择 Hydra Code 工作目录",
             ])
 
     for cmd in fallbacks:
         try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=300)
+            proc = subprocess.run(cmd, capture_output=True, timeout=300, cwd=trusted_cwd)
             if proc.returncode == 0:
                 chosen = proc.stdout.decode("utf-8", errors="replace").strip()
                 return ("ok", chosen) if chosen else ("cancelled", "")
@@ -311,43 +326,138 @@ def _placeholder_html() -> str:
 </html>"""
 
 
-class WebAuthManager:
-    """管理一次性引导令牌与 HttpOnly 会话 Cookie。"""
+@dataclass
+class _SessionRecord:
+    created_at: float
+    last_seen: float
+    expires_at: float
 
-    def __init__(self, bootstrap_token: Optional[str] = None):
+
+@dataclass
+class _WsTicket:
+    session_token: str
+    expires_at: float
+
+
+class WebAuthManager:
+    """管理一次性引导令牌、同源 Bearer 会话与短寿命一次性 WebSocket 票据。"""
+
+    def __init__(
+        self,
+        bootstrap_token: Optional[str] = None,
+        *,
+        session_idle_ttl: float = 12 * 3600.0,
+        session_max_ttl: float = 24 * 3600.0,
+        ws_ticket_ttl: float = 30.0,
+    ):
         self._bootstrap_token: Optional[str] = bootstrap_token or secrets.token_urlsafe(32)
-        self._sessions: set[str] = set()
+        self._session_idle_ttl = max(1.0, float(session_idle_ttl))
+        self._session_max_ttl = max(1.0, float(session_max_ttl))
+        self._ws_ticket_ttl = max(1.0, float(ws_ticket_ttl))
+        self._sessions: dict[str, _SessionRecord] = {}
+        self._ws_tickets: dict[str, _WsTicket] = {}
 
     @property
     def bootstrap_token(self) -> Optional[str]:
         return self._bootstrap_token
 
-    def redeem_bootstrap_token(self, token: str) -> Optional[str]:
+    def _prune_expired(self, now: float) -> None:
+        expired_sessions = [
+            sid
+            for sid, rec in self._sessions.items()
+            if now >= rec.expires_at or (now - rec.last_seen) >= self._session_idle_ttl
+        ]
+        for sid in expired_sessions:
+            self._sessions.pop(sid, None)
+        expired_tickets = [
+            t
+            for t, info in self._ws_tickets.items()
+            if now >= info.expires_at or info.session_token not in self._sessions
+        ]
+        for t in expired_tickets:
+            self._ws_tickets.pop(t, None)
+
+    def redeem_bootstrap_token(self, token: str) -> Optional[tuple[str, int]]:
         if not self._bootstrap_token or not token:
             return None
         if not hmac.compare_digest(self._bootstrap_token, token):
             return None
         self._bootstrap_token = None
-        session_id = secrets.token_urlsafe(32)
-        self._sessions.add(session_id)
-        return session_id
-
-    def is_valid_session(self, cookie_val: Optional[str]) -> bool:
-        if not cookie_val:
-            return False
-        for sid in self._sessions:
-            if hmac.compare_digest(sid, cookie_val):
-                return True
-        return False
-
-    def set_session_cookie(self, response: Response, session_id: str) -> None:
-        response.set_cookie(
-            key=SESSION_COOKIE_NAME,
-            value=session_id,
-            httponly=True,
-            samesite="strict",
-            path="/",
+        now = time.monotonic()
+        self._prune_expired(now)
+        session_token = secrets.token_urlsafe(32)
+        self._sessions[session_token] = _SessionRecord(
+            created_at=now,
+            last_seen=now,
+            expires_at=now + self._session_max_ttl,
         )
+        return session_token, int(self._session_max_ttl)
+
+    def _find_session_key(self, token: Optional[str], now: float) -> Optional[str]:
+        if not token:
+            return None
+        self._prune_expired(now)
+        matched: Optional[str] = None
+        for sid in self._sessions:
+            if hmac.compare_digest(sid, token):
+                matched = sid
+        return matched
+
+    def validate_session(self, token: Optional[str]) -> bool:
+        now = time.monotonic()
+        matched = self._find_session_key(token, now)
+        if matched is None:
+            return False
+        self._sessions[matched].last_seen = now
+        return True
+
+    def revoke_session(self, token: Optional[str]) -> bool:
+        now = time.monotonic()
+        matched = self._find_session_key(token, now)
+        if matched is None:
+            return False
+        self._sessions.pop(matched, None)
+        for t in [k for k, info in self._ws_tickets.items() if info.session_token == matched]:
+            self._ws_tickets.pop(t, None)
+        return True
+
+    def revoke_all_sessions(self) -> None:
+        self._sessions.clear()
+        self._ws_tickets.clear()
+
+    def issue_ws_ticket(self, session_token: str) -> Optional[tuple[str, int]]:
+        now = time.monotonic()
+        matched = self._find_session_key(session_token, now)
+        if matched is None:
+            return None
+        self._sessions[matched].last_seen = now
+        ticket = secrets.token_urlsafe(24)
+        self._ws_tickets[ticket] = _WsTicket(
+            session_token=matched,
+            expires_at=now + self._ws_ticket_ttl,
+        )
+        return ticket, int(self._ws_ticket_ttl)
+
+    def redeem_ws_ticket(self, ticket: Optional[str]) -> Optional[str]:
+        if not ticket:
+            return None
+        now = time.monotonic()
+        self._prune_expired(now)
+        matched: Optional[str] = None
+        for key in self._ws_tickets:
+            if hmac.compare_digest(key, ticket):
+                matched = key
+        if matched is None:
+            return None
+        info = self._ws_tickets.pop(matched)
+        if info.session_token not in self._sessions:
+            return None
+        self._sessions[info.session_token].last_seen = now
+        return info.session_token
+
+
+class BootstrapAuthRequest(BaseModel):
+    token: str
 
 
 class ModelCreateRequest(BaseModel):
@@ -370,6 +480,7 @@ class ModelCreateRequest(BaseModel):
     reasoning_effort: Optional[str] = None
     reasoning_field: Optional[str] = None
     reasoning_values: Optional[dict[str, Any]] = None
+    allow_insecure_http: bool = False
 
 
 class ModelUpdateRequest(BaseModel):
@@ -392,6 +503,7 @@ class ModelUpdateRequest(BaseModel):
     reasoning_effort: Optional[str] = None
     reasoning_field: Optional[str] = None
     reasoning_values: Optional[dict[str, Any]] = None
+    allow_insecure_http: Optional[bool] = None
 
 
 class RolesUpdateRequest(BaseModel):
@@ -463,6 +575,8 @@ class WorkbenchState:
         self.browse_lock = asyncio.Lock()
         self._browsing = False
         self._ws_adapters: set[WebUIAdapter] = set()
+        self._ws_session_tokens: dict[WebUIAdapter, str] = {}
+        self._ws_sockets: dict[WebUIAdapter, WebSocket] = {}
         self.active_adapter: Optional[WebUIAdapter] = None
         self.active_task: Optional[asyncio.Task[Any]] = None
         self.session = self._build_session()
@@ -527,6 +641,7 @@ class WorkbenchState:
             "reasoning_values": dict(profile.values),
             "inferred_preset": inferred,
             "custom_levels": profile.custom_level_names(),
+            "allow_insecure_http": bool(model.allow_insecure_http),
             "secret": self.config.get_model_secret_info(model.name),
         }
 
@@ -696,7 +811,20 @@ class WorkbenchState:
             execution_mode if self.session.plan_mode else self.session.permission_mode
         )
 
+    async def close_session_sockets(self, session_token: str) -> None:
+        targets = [
+            (adapter, self._ws_sockets.get(adapter))
+            for adapter, tok in list(self._ws_session_tokens.items())
+            if tok == session_token
+        ]
+        for adapter, ws in targets:
+            adapter.close()
+            if ws is not None:
+                with suppress(Exception):
+                    await ws.close(code=4401, reason="Session revoked")
+
     async def aclose(self) -> None:
+        self.auth.revoke_all_sessions()
         if self.active_adapter is not None:
             self.active_adapter.close()
         task = self.active_task
@@ -707,10 +835,24 @@ class WorkbenchState:
         await self.session.aclose()
 
 
-def _require_auth(state: WorkbenchState, request: Request) -> None:
-    cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
-    if not state.auth.is_valid_session(cookie_val):
+def _extract_bearer_token(request: Request) -> Optional[str]:
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if not auth_header:
+        return None
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    if not token or any(ch.isspace() for ch in token):
+        return None
+    return token
+
+
+def _require_auth(state: WorkbenchState, request: Request) -> str:
+    token = _extract_bearer_token(request)
+    if not token or not state.auth.validate_session(token):
         raise HTTPException(status_code=401, detail="未登录或会话已失效，请通过启动链接重新打开工作台。")
+    return token
 
 
 def _ensure_idle(state: WorkbenchState) -> None:
@@ -725,15 +867,11 @@ def _normalize_optional_str(value: Optional[str]) -> Optional[str]:
     return stripped or None
 
 
-def _validate_model_url(value: str) -> str:
-    url = value.strip()
+def _validate_model_url(value: str, *, allow_insecure_http: bool = False) -> str:
     try:
-        parsed = urlsplit(url)
-        if parsed.scheme in ("http", "https") and parsed.hostname and parsed.port != 0:
-            return url
-    except ValueError:
-        pass
-    raise HTTPException(status_code=400, detail="base_url 必须是包含有效主机和端口的 HTTP(S) 地址。")
+        return validate_provider_base_url(value, allow_insecure_http=allow_insecure_http)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _format_storage_error(exc: OSError) -> str:
@@ -787,6 +925,7 @@ def create_app(
             return JSONResponse(status_code=403, content={"detail": error})
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
         return response
 
     @app.get("/api/health")
@@ -794,29 +933,44 @@ def create_app(
         return {"status": "ok", "version": __version__}
 
     @app.get("/", response_model=None)
-    async def index(token: Optional[str] = Query(default=None)):
-        if token is not None:
-            session_id = state.auth.redeem_bootstrap_token(token)
-            if session_id is None:
-                return JSONResponse(
-                    status_code=403,
-                    content={"detail": "引导令牌无效或已被使用。"},
-                )
-            redirect = RedirectResponse(url="/", status_code=303)
-            state.auth.set_session_cookie(redirect, session_id)
-            return redirect
+    async def index():
         index_file = STATIC_DIR / "index.html"
         if index_file.is_file():
             return FileResponse(index_file, headers={"Cache-Control": "no-store"})
         return HTMLResponse(_placeholder_html(), headers={"Cache-Control": "no-store"})
 
-    @app.get("/api/auth/bootstrap")
-    async def api_auth_bootstrap(response: Response, token: str = Query(default="")):
-        session_id = state.auth.redeem_bootstrap_token(token)
-        if session_id is None:
+    @app.post("/api/auth/bootstrap")
+    async def api_auth_bootstrap(body: BootstrapAuthRequest):
+        issued = state.auth.redeem_bootstrap_token(body.token)
+        if issued is None:
             raise HTTPException(status_code=403, detail="引导令牌无效或已被使用。")
-        state.auth.set_session_cookie(response, session_id)
-        return {"ok": True}
+        session_token, expires_in = issued
+        return JSONResponse(
+            content={"ok": True, "session_token": session_token, "expires_in": expires_in},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/auth/ws-ticket")
+    async def api_auth_ws_ticket(request: Request):
+        session_token = _require_auth(state, request)
+        issued = state.auth.issue_ws_ticket(session_token)
+        if issued is None:
+            raise HTTPException(status_code=401, detail="未登录或会话已失效，请通过启动链接重新打开工作台。")
+        ticket, expires_in = issued
+        return JSONResponse(
+            content={"ok": True, "ticket": ticket, "expires_in": expires_in},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/auth/logout")
+    async def api_auth_logout(request: Request):
+        session_token = _require_auth(state, request)
+        state.auth.revoke_session(session_token)
+        await state.close_session_sockets(session_token)
+        return JSONResponse(
+            content={"ok": True},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/config")
     async def api_get_config(request: Request):
@@ -835,7 +989,9 @@ def create_app(
         provider = body.provider.strip().lower()
         if provider not in SUPPORTED_PROVIDERS:
             raise HTTPException(status_code=400, detail=f"不支持的 provider：{body.provider}")
-        base_url = _validate_model_url(body.base_url)
+        base_url = _validate_model_url(
+            body.base_url, allow_insecure_http=bool(body.allow_insecure_http)
+        )
         model_name = body.model_name.strip()
         if not base_url or not model_name:
             raise HTTPException(status_code=400, detail="base_url 与 model_name 不能为空。")
@@ -876,6 +1032,7 @@ def create_app(
             reasoning_effort=reasoning_effort,
             reasoning_field=reasoning_field,
             reasoning_values=reasoning_values,
+            allow_insecure_http=bool(body.allow_insecure_http),
         )
         candidate.models[name] = profile
         state.commit_config(candidate, created_ref=created_ref)
@@ -902,8 +1059,16 @@ def create_app(
                 if provider not in SUPPORTED_PROVIDERS:
                     raise HTTPException(status_code=400, detail=f"不支持的 provider：{body.provider}")
                 profile.provider = provider
+            if "allow_insecure_http" in fields_set and body.allow_insecure_http is not None:
+                profile.allow_insecure_http = bool(body.allow_insecure_http)
             if "base_url" in fields_set and body.base_url is not None:
-                profile.base_url = _validate_model_url(body.base_url)
+                profile.base_url = _validate_model_url(
+                    body.base_url, allow_insecure_http=profile.allow_insecure_http
+                )
+            elif "allow_insecure_http" in fields_set and profile.base_url:
+                profile.base_url = _validate_model_url(
+                    profile.base_url, allow_insecure_http=profile.allow_insecure_http
+                )
             if "model_name" in fields_set and body.model_name is not None:
                 val = body.model_name.strip()
                 if not val:
@@ -997,15 +1162,19 @@ def create_app(
             raise HTTPException(status_code=400, detail="模型缺少 base_url 或 model_name。")
 
         timeout = min(20.0, float(profile.request_timeout or state.config.request_timeout or 20.0))
-        client = create_client(
-            api_key=secret,
-            base_url=profile.base_url,
-            model_name=profile.model_name,
-            enable_reasoning=False,
-            provider=profile.provider,
-            request_timeout=timeout,
-            api_version=profile.api_version,
-        )
+        try:
+            client = create_client(
+                api_key=secret,
+                base_url=profile.base_url,
+                model_name=profile.model_name,
+                enable_reasoning=False,
+                provider=profile.provider,
+                request_timeout=timeout,
+                api_version=profile.api_version,
+                allow_insecure_http=profile.allow_insecure_http,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         started = time.perf_counter()
         try:
             reply = await client.chat(
@@ -1291,8 +1460,9 @@ def create_app(
         if sec_error:
             await websocket.close(code=4403, reason=sec_error)
             return
-        cookie_val = websocket.cookies.get(SESSION_COOKIE_NAME)
-        if not state.auth.is_valid_session(cookie_val):
+        ticket = websocket.query_params.get("ticket")
+        session_token = state.auth.redeem_ws_ticket(ticket)
+        if not session_token:
             await websocket.close(code=4401, reason="Unauthorized")
             return
 
@@ -1314,6 +1484,8 @@ def create_app(
 
         adapter = WebUIAdapter(on_tool_result=lambda: _emit_live_metrics(include_workspace=True))
         state._ws_adapters.add(adapter)
+        state._ws_session_tokens[adapter] = session_token
+        state._ws_sockets[adapter] = websocket
         conn_task: Optional[asyncio.Task[Any]] = None
 
         async def _sender():
@@ -1502,6 +1674,9 @@ def create_app(
         try:
             while True:
                 msg = await websocket.receive_json()
+                if not state.auth.validate_session(session_token):
+                    await websocket.close(code=4401, reason="Session expired")
+                    break
                 if not isinstance(msg, dict):
                     continue
                 msg_type = str(msg.get("type") or "").strip()
@@ -1584,6 +1759,8 @@ def create_app(
             pass
         finally:
             state._ws_adapters.discard(adapter)
+            state._ws_session_tokens.pop(adapter, None)
+            state._ws_sockets.pop(adapter, None)
             adapter.close()
             if conn_task is not None and not conn_task.done():
                 conn_task.cancel()
@@ -1639,10 +1816,10 @@ def run_web_server(
     sock = _bind_loopback_socket(safe_host, port)
     actual_port = sock.getsockname()[1]
     url_host = f"[{safe_host}]" if ":" in safe_host else safe_host
-    launch_url = f"http://{url_host}:{actual_port}/?token={bootstrap_token}"
+    launch_url = f"http://{url_host}:{actual_port}/#token={bootstrap_token}"
 
     print(f"Hydra Code 本地工作台已启动（仅限本机访问）：{launch_url}")
-    print("提示：访问链接为一次性引导令牌，浏览器打开后会自动换取安全会话 Cookie。")
+    print("提示：访问链接为一次性引导令牌，浏览器打开后会自动换取同源会话令牌。")
 
     if open_browser:
         timer = threading.Timer(0.4, lambda: webbrowser.open(launch_url))

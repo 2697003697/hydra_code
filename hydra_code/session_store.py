@@ -15,6 +15,7 @@ from typing import Any, Optional
 from .clients.base import Message, Role, TokenUsage, ToolCall
 from .codebase.context import WorkHistory
 from .memory import ConversationMemory, KeyDecision, MemoryMessage, MessageType
+from .security import ensure_private_permissions, is_reparse_or_symlink
 
 _VALID_ROLE_KEYS = frozenset({"fast", "pro", "sonnet", "opus"})
 
@@ -177,12 +178,7 @@ def is_same_working_dir(dir_a: str, dir_b: str) -> bool:
 
 
 def _apply_private_permissions(path: Path, *, is_dir: bool = False) -> None:
-    if os.name == "nt":
-        return
-    try:
-        os.chmod(path, 0o700 if is_dir else 0o600)
-    except OSError:
-        pass
+    ensure_private_permissions(path, is_dir=is_dir)
 
 
 def serialize_work_history(history: WorkHistory) -> dict[str, Any]:
@@ -316,6 +312,8 @@ def deserialize_memory(data: Any) -> ConversationMemory:
 def save_session(session_id: str, data: dict[str, Any], max_sessions: int = MAX_SAVED_SESSIONS) -> Path:
     """将会话 JSON 写入磁盘，并自动清理超出上限的最旧会话文件。"""
     sessions_dir = get_sessions_dir()
+    if (sessions_dir.exists() or is_reparse_or_symlink(sessions_dir)) and is_reparse_or_symlink(sessions_dir):
+        raise PermissionError(f"拒绝使用符号链接或重解析点作为会话存储目录: {sessions_dir}")
     sessions_dir.mkdir(parents=True, exist_ok=True)
     _apply_private_permissions(sessions_dir, is_dir=True)
     safe_id = _sanitize_session_id(session_id)
@@ -324,14 +322,23 @@ def save_session(session_id: str, data: dict[str, Any], max_sessions: int = MAX_
     payload["updated_at"] = datetime.now().isoformat(timespec="seconds")
 
     target = sessions_dir / f"{safe_id}.json"
+    if (target.exists() or is_reparse_or_symlink(target)) and is_reparse_or_symlink(target):
+        raise PermissionError(f"拒绝覆盖符号链接或重解析点会话文件: {target}")
     tmp_path = sessions_dir / f".{safe_id}.{uuid.uuid4().hex[:8]}.tmp"
     content = json.dumps(payload, ensure_ascii=False, indent=2)
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
+        if os.name == "nt":
+            f = open(tmp_path, "w", encoding="utf-8")
+        else:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        with f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
         _apply_private_permissions(tmp_path, is_dir=False)
+        if (target.exists() or is_reparse_or_symlink(target)) and is_reparse_or_symlink(target):
+            raise PermissionError(f"拒绝覆盖符号链接或重解析点会话文件: {target}")
         os.replace(tmp_path, target)
         _apply_private_permissions(target, is_dir=False)
     except Exception:

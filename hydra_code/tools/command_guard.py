@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from ..security import resolve_trusted_executable
+
 _SHELL_META_RE = re.compile(r"[|&;><`\n\r]|\$\(")
 _REDIR_OP_RE = re.compile(r"(?:^|[\s;])(?:\d?>>?)\s*")
 _SIMPLE_READONLY_CMDS = frozenset({
@@ -1005,59 +1007,75 @@ def assess_command_risk(
 
     if background:
         return "standard", ""
-    if is_readonly_command(text):
+    if is_readonly_command(text, working_dir):
         return "readonly", ""
     return "standard", ""
 
 
-def is_readonly_command(cmd: str) -> bool:
-    """判断终端命令是否为无副作用的纯只读查询命令。"""
+def resolve_readonly_command(cmd: str, working_dir: str = "") -> Optional[list[str]]:
+    """校验纯只读命令并绑定到受信任绝对路径可执行文件，返回可直接 exec 的参数列表。"""
     text = (cmd or "").strip()
     if not text or _SHELL_META_RE.search(text):
-        return False
+        return None
 
     tokens = tokenize_segment(text)
     if not tokens:
-        return False
+        return None
     _, has_wrapper = _strip_command_wrappers(tokens)
     if has_wrapper:
-        return False
-    exe = _normalize_exe_name(tokens[0])
+        return None
 
+    raw_exe = _unquote_token(tokens[0])
+    # 拒绝显式路径或脚本后缀，避免只读免确认执行工作区文件或经 cmd.exe 解释批处理脚本
+    if not raw_exe or any(ch in raw_exe for ch in ("/", "\\", ":", ".")):
+        return None
+    exe = raw_exe.lower()
+    args = [_unquote_token(t) for t in tokens[1:]]
+
+    allowed = False
     if exe in _SIMPLE_READONLY_CMDS:
         # hostname 带参数在 Linux 上用于修改主机名，不能归为只读
-        if exe == "hostname" and len(tokens) > 1:
-            return False
-        return True
-
-    if len(tokens) == 2:
-        second = _unquote_token(tokens[1]).lower()
+        if exe == "hostname" and args:
+            return None
+        allowed = True
+    elif len(args) == 1:
+        second = args[0].lower()
         if (exe, second) in _VERSION_QUERY_PAIRS:
-            if exe in _PYTHON_EXES and _unquote_token(tokens[1]) == "-v":
-                return False
-            return True
-
-    if exe == "git" and len(tokens) >= 2:
-        sub = _unquote_token(tokens[1]).lower()
-        rest = [_unquote_token(t) for t in tokens[2:]]
+            if exe in _PYTHON_EXES and args[0] == "-v":
+                return None
+            allowed = True
+    if not allowed and exe == "git" and args:
+        sub = args[0].lower()
+        rest = args[1:]
         if sub in _GIT_READONLY_SUBCMDS:
             for tok in rest:
                 low = tok.lower()
-                if low in _GIT_FORBIDDEN_FLAGS or low.startswith("--output="):
-                    return False
+                if low in _GIT_FORBIDDEN_FLAGS or low.startswith(("--output=", "--ext-diff=")):
+                    return None
                 if sub == "diff" and (low == "--no-index" or low.startswith("--no-index=")):
-                    return False
+                    return None
                 if sub == "show" and _git_arg_targets_sensitive_file(tok):
-                    return False
-            return True
-        if sub == "branch":
-            return all(tok.lower() in _GIT_BRANCH_READONLY_FLAGS for tok in rest)
-        if sub == "tag":
-            return all(tok.lower() in _GIT_TAG_READONLY_FLAGS for tok in rest)
-        if sub == "remote":
-            return all(tok.lower() in _GIT_REMOTE_READONLY_FLAGS for tok in rest)
+                    return None
+            allowed = True
+        elif sub == "branch":
+            allowed = all(tok.lower() in _GIT_BRANCH_READONLY_FLAGS for tok in rest)
+        elif sub == "tag":
+            allowed = all(tok.lower() in _GIT_TAG_READONLY_FLAGS for tok in rest)
+        elif sub == "remote":
+            allowed = all(tok.lower() in _GIT_REMOTE_READONLY_FLAGS for tok in rest)
 
-    return False
+    if not allowed:
+        return None
+
+    resolved = resolve_trusted_executable(exe, working_dir=working_dir, win_exts=(".exe", ".com"))
+    if resolved is None:
+        return None
+    return [str(resolved), *args]
+
+
+def is_readonly_command(cmd: str, working_dir: str = "") -> bool:
+    """判断终端命令是否为可绑定到受信任二进制的纯只读查询命令。"""
+    return resolve_readonly_command(cmd, working_dir) is not None
 
 
 def _is_safe_single_segment(seg: str, working_dir: str) -> bool:
@@ -1071,7 +1089,7 @@ def _is_safe_single_segment(seg: str, working_dir: str) -> bool:
     honor_sq = sys.platform != "win32"
     if _extract_redirection_targets(clean) or _extract_subcommands(clean, honor_single_quotes=honor_sq):
         return False
-    if is_readonly_command(clean):
+    if is_readonly_command(clean, working_dir):
         return True
 
     tokens = tokenize_segment(clean)
@@ -1437,7 +1455,10 @@ def _preview_git_clean(tokens: list[str], working_dir: str) -> tuple[list[str], 
             continue
         pathspecs.append(tok)
         idx += 1
-    dry_args = ["git", "-c", "clean.requireForce=true", "clean", *safe_opts, "--dry-run"]
+    git_bin = resolve_trusted_executable("git", working_dir=working_dir, win_exts=(".exe", ".com"))
+    if git_bin is None:
+        return [], []
+    dry_args = [str(git_bin), "-c", "clean.requireForce=true", "clean", *safe_opts, "--dry-run"]
     if pathspecs:
         dry_args.extend(["--", *pathspecs])
     try:
@@ -1471,9 +1492,12 @@ def _preview_git_clean(tokens: list[str], working_dir: str) -> tuple[list[str], 
 
 
 def _preview_git_dirty_status(working_dir: str) -> tuple[list[str], list[tuple[str, str]]]:
+    git_bin = resolve_trusted_executable("git", working_dir=working_dir, win_exts=(".exe", ".com"))
+    if git_bin is None:
+        return [], []
     try:
         proc = subprocess.run(
-            ["git", "status", "--short"],
+            [str(git_bin), "status", "--short"],
             cwd=working_dir,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -1619,9 +1643,12 @@ def create_git_safety_snapshot(working_dir: str) -> Optional[tuple[str, str]]:
     """在执行已批准的高危命令前创建零侵入 Git 恢复点（不改工作区与 stash 栈）。"""
     if not working_dir or not _has_git_dir_in_ancestors(working_dir):
         return None
+    git_bin = resolve_trusted_executable("git", working_dir=working_dir, win_exts=(".exe", ".com"))
+    if git_bin is None:
+        return None
     try:
         stash_proc = subprocess.run(
-            ["git", "stash", "create", "hydra-safety-before-high-risk"],
+            [str(git_bin), "stash", "create", "hydra-safety-before-high-risk"],
             cwd=working_dir,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -1636,7 +1663,7 @@ def create_git_safety_snapshot(working_dir: str) -> Optional[tuple[str, str]]:
             if full_hash:
                 return full_hash[:12], "stash"
         head_proc = subprocess.run(
-            ["git", "rev-parse", "--short=12", "HEAD"],
+            [str(git_bin), "rev-parse", "--short=12", "HEAD"],
             cwd=working_dir,
             stdin=subprocess.DEVNULL,
             capture_output=True,

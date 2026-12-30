@@ -342,7 +342,8 @@ class VerifyAfterEditTests(IsolatedAsyncioTestCase):
 
                 app = create_app(config=Config(), working_dir=work_dir, bootstrap_token="tok-verify")
                 client = TestClient(app, base_url="http://127.0.0.1:8765")
-                client.get("/api/auth/bootstrap?token=tok-verify")
+                auth = client.post("/api/auth/bootstrap", json={"token": "tok-verify"})
+                client.headers["Authorization"] = f"Bearer {auth.json()['session_token']}"
                 r_upd = client.put("/api/settings", json={"verify_after_edit": False})
                 self.assertEqual(r_upd.status_code, 200)
                 self.assertFalse(r_upd.json()["config"]["settings"]["verify_after_edit"])

@@ -415,7 +415,7 @@ flowchart TD
    - `WebUIAdapter.confirm_tool` 复用 `build_tool_preview()` 生成统一 Diff 预览，并在服务端再次拦截高危工具上可能被伪造的 `session` 授权；连接取消/断开时通过 `cancel_pending()` / `close()` 自动释放挂起 `Future` 并按拒绝/中止/取消收尾，防止后台协程永久死锁。
 3. **为本机工作台服务施加四道安全护栏**：
    - 本地 Web 服务具备本机文件读写、命令执行与密钥写入能力，因此默认强制仅监听回环地址（拒绝 `0.0.0.0` 等非回环绑定），启动时使用 `socket` 预绑定端口避免竞态；
-   - 通过一次性 `bootstrap_token` 兑换 `HttpOnly; SameSite=Strict` 会话 Cookie（浏览器访问 `/?token=...` 后立即 `303` 重定向抹去地址栏令牌，令牌兑换即作废）；
+   - 通过一次性 `bootstrap_token` 兑换 `HttpOnly; SameSite=Strict` 会话 Cookie（浏览器访问 `/?token=...` 后立即 `303` 重定向抹去地址栏令牌，令牌兑换即作废）；（注：v2.4.3 已升级为按端口来源隔离的 Bearer 令牌与 30 秒一次性 WebSocket 票据，详见第 33 节）
    - 在 HTTP 中间件与 WebSocket 握手入口统一校验 `Host`、`Sec-Fetch-Site` 与 `Origin`/`Referer`，阻断 DNS 重绑定与恶意网页跨站调用；
    - 错误响应统一执行 `_redact_secret()` 脱敏，防止上游 SDK 异常文本带回明文密钥。
 4. **前端采用零构建纯静态 ES Modules**：
@@ -611,3 +611,39 @@ CLI 和 Web 都先修改独立的 `Config` 副本。`DynamicCoordinator.stage_ag
 - [请求预算与并行整合](../tests/test_orchestration_regressions.py)检查实际发往模拟客户端的消息、回复上限和整合后的文件。
 - [会话生命周期](../tests/test_chat_lifecycle.py)用两套单价并发运行独立工作台，并检查存档恢复和清空行为。
 - [流式工具调用](../tests/test_p0_audit_fixes.py)和[后台任务与解码](../tests/test_p1_audit_fixes.py)覆盖分片交错、会话重置和逐字节分块。
+
+---
+
+## 33. v2.4.3 安全审计加固与 Windows 重解析点边界收口
+
+### 33.1 隔离执行与可信可执行文件解析
+
+文件夹选择器、Python 正则回退以及只读命令和内部工具调用统一收口到 `hydra_code/security.py` 的可信执行原语：
+
+- `_run_dir_dialog_sync` 与 `search_code` 的正则回退 worker 均以 `[sys.executable, "-I", "-B", ...]` 启动，切换至可信 `cwd` 并剔除 `PYTHON*` 环境变量，避免工作区内的同名模块或注入环境变量劫持执行；正则回退额外限制模式长度、单行长度和扫描文件数，普通字面量与非法正则走线性匹配，复杂正则受 10 秒超时硬终止约束。
+- 只读免确认命令、`rg` 与内部 `git` 均通过 `resolve_trusted_executable()` 在工作区和当前目录之外解析（Windows 只读豁免限定 `.exe`/`.com`）。`ToolRegistry.execute()` 将校验后的 `verified_argv` 传递给 `RunCommandTool` 直接 `create_subprocess_exec` 执行，不再经过 shell 重新解释；无法解析时降级为 `standard` 确认。
+
+### 33.2 按来源隔离的工作台认证与一次性 WebSocket 票据
+
+浏览器 Cookie 按主机名跨端口共享，`localhost` 不同端口上的其他本地服务可能与 Hydra 工作台发生会话混用或携带冲突。v2.4.3 移除 `hydra_web_session` Cookie，改由 `WebAuthManager` 管理三层凭据：
+
+- 启动时输出 `/#token=...` 片段 URL（`fragment` 不随 HTTP 请求发往服务端），前端加载后立即清除地址栏并通过 `POST /api/auth/bootstrap` 兑换按端口来源隔离的 `Authorization: Bearer` 令牌，仅保存于 `sessionStorage` 并以 `credentials: "omit"` 发起请求。
+- WebSocket 建连前通过 `POST /api/auth/ws-ticket` 申请 30 秒有效、使用即作废的一次性票据（`/ws/session?ticket=...`）。
+- 会话设置 12 小时空闲与 24 小时最长有效期；`POST /api/auth/logout` 立即吊销令牌并关闭绑定的活动 WebSocket 连接。
+
+### 33.3 Windows 重解析点（Junction）边界与检查点父目录校验
+
+共享原语 `is_reparse_or_symlink()` 与 `remove_reparse_or_file()` 统一覆盖 POSIX 符号链接与 Windows Junction/重解析点，并接入 `file_tools.py`、`codebase_tools.py`、`codebase/context.py`、`codebase/mentions.py` 及 `input_handler.py`：
+
+- `copy_file` 先解析并校验目标路径，再以同目录临时文件 + `os.replace` 提交，并在替换前再次核对边界未漂移。
+- `CheckpointManager` 改为严格失败关闭的目标路径提取（`strict=True`），在检查点中记录 `workspace_root` 和 `parent_identities`。无论是否指定 `--force`，`/undo` 都必须校验父目录链位于工作区内；普通回滚还检查未被工具修改的父目录身份是否变化。恢复过程使用 nofollow 读取和原子写入，不对重解析点调用 `shutil.rmtree`。
+
+### 33.4 会话文件私有 ACL 与明文 HTTP 端点显式授权
+
+- `session_store.save_session()` 在写入会话明文前拒绝符号链接和重解析点路径；Windows 通过 `advapi32` 设置仅允许当前用户/系统/管理员访问的私有 ACL 并回读 SDDL 校验，POSIX 强制 `0o700`/`0o600` 与 `O_EXCL`，任一校验失败均以 `PermissionError` 失败关闭。
+- 模型 `base_url` 默认只允许 `https://` 与回环地址 `http://`（`localhost` / `127.0.0.1` / `::1`）。确需接入内网或远端明文 HTTP 模型服务时，必须在模型/内联角色配置或 Web 模型表单中显式开启 `allow_insecure_http`。
+
+### 33.5 回归依据
+
+- [安全审计回归测试](../tests/test_security_review_fixes.py)覆盖隔离执行、可信可执行文件、Bearer/票据认证、正则超时、重解析点边界、私有 ACL、HTTP 校验及检查点父目录验证。
+- [工作台服务端测试](../tests/test_web_server.py)、[前端行为测试](../tests/test_web_frontend_behavior.mjs)和[检查点序列测试](../tests/test_checkpoint_sequences.py)同步验证认证交互与回滚兼容性。

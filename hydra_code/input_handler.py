@@ -107,17 +107,33 @@ def _collect_workspace_files(working_dir: Path, prefix: str, limit: int = 30) ->
     matched: list[str] = []
 
     for root, dirs, files in os.walk(base):
+        from .security import is_reparse_or_symlink
+
         root_path = Path(root)
         kept_dirs = []
         for d in dirs:
-            rel_dir = (root_path / d).relative_to(base).as_posix()
+            dir_path = root_path / d
+            if is_reparse_or_symlink(dir_path):
+                try:
+                    if not dir_path.resolve().is_relative_to(base):
+                        continue
+                except OSError:
+                    continue
+            rel_dir = dir_path.relative_to(base).as_posix()
             if matcher.is_ignored(rel_dir, is_dir=True):
                 continue
             kept_dirs.append(d)
         dirs[:] = kept_dirs
 
         for name in sorted(files):
-            rel_posix = (root_path / name).relative_to(base).as_posix()
+            file_path = root_path / name
+            if is_reparse_or_symlink(file_path):
+                try:
+                    if not file_path.resolve().is_relative_to(base):
+                        continue
+                except OSError:
+                    continue
+            rel_posix = file_path.relative_to(base).as_posix()
             if matcher.is_ignored(rel_posix, is_dir=False):
                 continue
             if not normalized_prefix or normalized_prefix in rel_posix.lower():

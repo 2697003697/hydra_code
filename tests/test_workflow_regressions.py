@@ -295,15 +295,17 @@ class WebChecks(TemporaryWorkspace, unittest.TestCase):
         self.client = TestClient(app, base_url="http://127.0.0.1:8765")
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
-        self.client.get("/api/auth/bootstrap?token=local-test").raise_for_status()
+        auth = self.client.post("/api/auth/bootstrap", json={"token": "local-test"})
+        auth.raise_for_status()
+        self.client.headers["Authorization"] = f"Bearer {auth.json()['session_token']}"
 
     def plan(self, *responses):
         self.client.put("/api/session/mode", json={"permission_mode": "plan"}).raise_for_status()
         fast, _ = make_agent(ModelRole.FAST, *responses)
         self.state.session.coordinator.agents = {ModelRole.FAST: fast}
-        headers = {"host": "127.0.0.1:8765", "origin": "http://127.0.0.1:8765",
-                   "cookie": "hydra_web_session=" + self.client.cookies.get("hydra_web_session")}
-        with self.client.websocket_connect("/ws/session", headers=headers) as ws:
+        ticket = self.client.post("/api/auth/ws-ticket").json()["ticket"]
+        headers = {"host": "127.0.0.1:8765", "origin": "http://127.0.0.1:8765"}
+        with self.client.websocket_connect(f"/ws/session?ticket={ticket}", headers=headers) as ws:
             ws.receive_json()
             ws.send_json({"type": "plan_request", "content": "task"})
             while True:

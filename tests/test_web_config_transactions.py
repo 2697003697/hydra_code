@@ -34,7 +34,9 @@ class WebConfigTransactions(TemporaryWorkspace, unittest.TestCase):
         self.client = TestClient(app, base_url="http://127.0.0.1:8765")
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
-        self.client.get("/api/auth/bootstrap?token=test").raise_for_status()
+        auth = self.client.post("/api/auth/bootstrap", json={"token": "test"})
+        auth.raise_for_status()
+        self.client.headers["Authorization"] = f"Bearer {auth.json()['session_token']}"
 
     def bind_model(self):
         env = patch.object(os, "environ", os.environ | {"HYDRA_TRANSACTION_TEST": "dummy"})

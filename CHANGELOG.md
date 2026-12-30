@@ -2,6 +2,28 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.4.3] - 2026-12-30
+
+### 执行、搜索与 Web 认证加固
+
+- 文件夹选择器（`_run_dir_dialog_sync`）改在隔离的 Python `-I -B` 子进程中启动，使用可信 `cwd` 并剔除 `PYTHON*` 环境变量；macOS/Linux 回退命令同样经可信路径解析（`hydra_code/web/server.py`、`hydra_code/security.py`）。
+- 只读 `run_command` 免确认命令校验并绑定工作区/当前目录之外的可信可执行文件（Windows 仅限 `.exe`/`.com`），由 `create_subprocess_exec` 无 shell 直接执行；无法解析时降级为 `standard` 确认。内部 `git` 调用同步解析可信 `git`（`command_guard.py`、`command_tools.py`、`tools/base.py`、`codebase/ignore.py`）。
+- Web 工作台移除跨端口共享的 `hydra_web_session` Cookie，改用按端口来源隔离的 `Authorization: Bearer` 令牌（`/#token=...` → `POST /api/auth/bootstrap`，前端存入 `sessionStorage` 并设置 `credentials: "omit"`）、30 秒一次性 WebSocket 票据（`POST /api/auth/ws-ticket`）、12 小时空闲 / 24 小时最长有效期，以及可关闭活动连接的 `POST /api/auth/logout` 吊销接口（`hydra_code/web/server.py`、`hydra_code/web/static/app.js`）。
+- `search_code` 解析工作区/当前目录之外的可信 `rg` 并设置 30 秒超时；普通字面量与无效正则走线性匹配快路径，Python 正则回退限制模式长度、单行长度与文件数量，并在隔离的 `-I -B` 子进程中限时 10 秒硬终止执行（`hydra_code/tools/codebase_tools.py`）。
+- 模型 `base_url` 校验默认仅允许 `https://` 与回环地址 `http://`；非回环明文 `http://` 端点须在配置文件或 Web 工作台模型表单中显式启用 `allow_insecure_http: true`（`config.py`、`clients/openai_compatible.py`、`orchestration/coordinator.py`、`web/server.py`、`web/static/index.html`、`web/static/app.js`）。
+- 修复 Windows 后台任务清理时的子进程句柄竞争：`BackgroundJobManager` 与 `RunCommandTool` 在创建子进程前初始化 Job Object，停止后台任务时先等待输出管道自然 EOF 再返回（`hydra_code/tools/command_tools.py`）。
+
+### 工作区重解析点边界、回滚与会话存储
+
+- 新增共享安全模块 `hydra_code/security.py`，在 `file_tools.py`、`codebase_tools.py`、`codebase/context.py`、`codebase/mentions.py` 与 `input_handler.py` 中统一拦截符号链接与 Windows Junction/重解析点。
+- `copy_file` 在复制前解析并校验目标边界，采用同目录临时文件与 `os.replace` 原子写入，并在替换前复核目标路径未越界。
+- `CheckpointManager` 目标路径提取改为失败关闭（`strict=True`），记录 `workspace_root` 与 `parent_identities`；每次 `/undo`（包括 `--force`）均校验祖先目录仍位于工作区内，普通 `/undo` 额外检测未变更父目录的身份变化，读写采用 nofollow 与原子写入并避免对重解析点执行 `shutil.rmtree`。
+- `session_store.save_session()` 拒绝符号链接与重解析点目标，在写入会话明文前强制设置并校验 Windows 私有 ACL（`advapi32` / SDDL 回读）及 POSIX `0o700`/`0o600`（`O_EXCL`），权限校验失败时中止写入。
+
+### 回归验证
+
+Windows 上通过 Python **361/361** 项测试（含 `tests/test_security_review_fixes.py` 新增的 17 项安全回归测试）及 Node.js **15/15** 项前端测试。可在项目根目录运行 `.\.venv\Scripts\python.exe -m unittest discover -s tests` 和 `node --test tests/test_web_frontend_behavior.mjs` 复查。
+
 ## [2.4.2] - 2026-12-28
 
 ### 工作台修复

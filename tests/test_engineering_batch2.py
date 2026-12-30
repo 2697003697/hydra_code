@@ -207,7 +207,7 @@ class SearchRipgrepAndPaginationTests(IsolatedAsyncioTestCase):
 
             tool = SearchCodebaseTool()
             # Python 回退路径分页
-            with patch("hydra_code.tools.codebase_tools.shutil.which", return_value=None):
+            with patch("hydra_code.tools.codebase_tools._find_trusted_rg", return_value=None):
                 p1 = await tool.execute({"pattern": "HIT_", "max_matches": 5, "offset": 0}, root)
                 p2 = await tool.execute({"pattern": "HIT_", "max_matches": 5, "offset": 5}, root)
                 cn = await tool.execute({"pattern": "中文关键字"}, root)
@@ -242,7 +242,7 @@ class SearchRipgrepAndPaginationTests(IsolatedAsyncioTestCase):
                     return 0
 
             with (
-                patch("hydra_code.tools.codebase_tools.shutil.which", return_value="rg"),
+                patch("hydra_code.tools.codebase_tools._find_trusted_rg", return_value="rg"),
                 patch("hydra_code.tools.codebase_tools.asyncio.create_subprocess_exec", AsyncMock(return_value=_FakeProc())) as spawn,
             ):
                 rg_res = await tool.execute({"pattern": "HIT_", "max_matches": 2, "offset": 1}, root)

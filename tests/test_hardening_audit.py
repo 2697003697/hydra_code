@@ -80,7 +80,7 @@ class CheckpointUndoConflictTests(TestCase):
         single.write_text("after", encoding="utf-8")
         mgr.mark_mutated(paths)
 
-        with patch.object(Path, "write_bytes", side_effect=OSError("busy")):
+        with patch("hydra_code.tools.checkpoints._atomic_write_bytes_under_root", side_effect=OSError("busy")):
             ok, logs = mgr.undo(1)
         self.assertFalse(ok)
         self.assertEqual(mgr.checkpoint_count, 1)
@@ -102,16 +102,17 @@ class CheckpointUndoConflictTests(TestCase):
         file_b.write_text("b1", encoding="utf-8")
         mgr.mark_mutated(pa + pb)
 
-        orig_write_bytes = Path.write_bytes
+        from hydra_code.tools.checkpoints import _atomic_write_bytes_under_root
+
         fail_once = {"flag": True}
 
-        def flaky_write(p: Path, data: bytes) -> int:
+        def flaky_write(p: Path, data: bytes, root) -> None:
             if p == file_a and fail_once["flag"]:
                 fail_once["flag"] = False
                 raise OSError("locked")
-            return orig_write_bytes(p, data)
+            _atomic_write_bytes_under_root(p, data, root)
 
-        with patch.object(Path, "write_bytes", flaky_write):
+        with patch("hydra_code.tools.checkpoints._atomic_write_bytes_under_root", flaky_write):
             ok_partial, logs_partial = mgr.undo(1)
         self.assertFalse(ok_partial)
         self.assertEqual(mgr.checkpoint_count, 1)
@@ -219,16 +220,17 @@ class MoveDirectoryUndoTests(IsolatedAsyncioTestCase):
             self.assertTrue(res.success)
             self.assertFalse(target.exists())
 
-            orig_write = Path.write_bytes
+            from hydra_code.tools.checkpoints import _atomic_write_bytes_under_root
+
             failed_once = {"flag": True}
 
-            def fail_first_write(p: Path, data: bytes) -> int:
+            def fail_first_write(p: Path, data: bytes, root) -> None:
                 if failed_once["flag"] and p.parent == target / "nested":
                     failed_once["flag"] = False
                     raise OSError("busy")
-                return orig_write(p, data)
+                _atomic_write_bytes_under_root(p, data, root)
 
-            with patch.object(Path, "write_bytes", fail_first_write):
+            with patch("hydra_code.tools.checkpoints._atomic_write_bytes_under_root", fail_first_write):
                 ok_fail, _ = registry.checkpoints.undo(1)
             self.assertFalse(ok_fail)
             self.assertTrue(target.is_dir())

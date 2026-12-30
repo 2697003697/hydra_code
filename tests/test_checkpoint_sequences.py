@@ -70,7 +70,7 @@ class CheckpointSequenceTests(IsolatedAsyncioTestCase):
         await self.ok("delete_file", file_path="new/pkg")
         await self.ok("write_file", file_path="new/generated.txt", content="generated")
         await self.ok("delete_file", file_path="new")
-        with patch.object(Path, "write_bytes", side_effect=OSError("busy")):
+        with patch("hydra_code.tools.checkpoints._atomic_write_bytes_under_root", side_effect=OSError("busy")):
             self.assertFalse(self.cp.undo()[0])
         self.assertFalse((self.root / "new").exists())
         self.assertEqual(self.cp.checkpoint_count, 1)

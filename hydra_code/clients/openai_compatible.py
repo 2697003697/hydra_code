@@ -23,6 +23,7 @@ from ..reasoning import (
     normalize_reasoning_effort,
     resolve_reasoning_injection,
 )
+from ..security import validate_provider_base_url
 
 
 DEFAULT_AZURE_API_VERSION = "2024-05-01-preview"
@@ -54,8 +55,12 @@ class OpenAICompatibleClient(BaseClient):
         reasoning_profile: Optional[ReasoningProfile] = None,
         reasoning_effort: Optional[str] = None,
         reasoning_fallback_effort: Optional[str] = "high",
+        allow_insecure_http: bool = False,
     ):
-        self.base_url = base_url
+        self.base_url = validate_provider_base_url(
+            base_url, allow_insecure_http=bool(allow_insecure_http)
+        )
+        self.allow_insecure_http = bool(allow_insecure_http)
         self.model_name = model_name
         self.enable_reasoning = enable_reasoning
         self.provider = provider.lower()
@@ -80,7 +85,7 @@ class OpenAICompatibleClient(BaseClient):
         if self.provider == "azure":
             self._client = AsyncAzureOpenAI(
                 api_key=api_key,
-                azure_endpoint=base_url,
+                azure_endpoint=self.base_url,
                 api_version=self.api_version,
                 http_client=self._http_client,
                 max_retries=0,
@@ -88,7 +93,7 @@ class OpenAICompatibleClient(BaseClient):
         else:
             self._client = AsyncOpenAI(
                 api_key=api_key,
-                base_url=base_url,
+                base_url=self.base_url,
                 http_client=self._http_client,
                 max_retries=0,
             )
@@ -721,6 +726,7 @@ def create_client(
     reasoning_profile: Optional[ReasoningProfile] = None,
     reasoning_effort: Optional[str] = None,
     reasoning_fallback_effort: Optional[str] = "high",
+    allow_insecure_http: bool = False,
 ) -> BaseClient:
     return OpenAICompatibleClient(
         api_key=api_key,
@@ -733,4 +739,5 @@ def create_client(
         reasoning_profile=reasoning_profile,
         reasoning_effort=reasoning_effort,
         reasoning_fallback_effort=reasoning_fallback_effort,
+        allow_insecure_http=allow_insecure_http,
     )

@@ -11,6 +11,7 @@ from typing import Optional
 
 from .ignore import DEFAULT_IGNORE_DIRS, GitIgnoreMatcher, list_git_workspace_files
 from .repo_map import build_repo_map
+from ..security import is_reparse_or_symlink
 
 MAX_WALK_SCANNED_FILES = 5000
 
@@ -277,7 +278,7 @@ class SmartContext:
                 if not language:
                     continue
                 try:
-                    if file_path.is_symlink() and not file_path.resolve().is_relative_to(self.root_path):
+                    if is_reparse_or_symlink(file_path) and not file_path.resolve().is_relative_to(self.root_path):
                         continue
                     if not file_path.is_file():
                         continue
@@ -303,12 +304,14 @@ class SmartContext:
                     if d.startswith(".") or d in IGNORE_DIRS:
                         continue
                     dir_path = root_path / d
-                    if dir_path.is_symlink():
+                    if is_reparse_or_symlink(dir_path):
                         try:
                             if not dir_path.resolve().is_relative_to(self.root_path):
                                 continue
                         except OSError:
                             continue
+                    elif not dir_path.resolve().is_relative_to(self.root_path):
+                        continue
                     rel_dir = dir_path.relative_to(self.root_path).as_posix()
                     if matcher.is_ignored(rel_dir, is_dir=True):
                         continue
@@ -326,7 +329,7 @@ class SmartContext:
                     if not language:
                         continue
                     try:
-                        if file_path.is_symlink() and not file_path.resolve().is_relative_to(self.root_path):
+                        if is_reparse_or_symlink(file_path) and not file_path.resolve().is_relative_to(self.root_path):
                             continue
                         rel_posix = file_path.relative_to(self.root_path).as_posix()
                         if matcher.is_ignored(rel_posix, is_dir=False):

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .encoding import detect_text_encoding
 from .ignore import GitIgnoreMatcher, is_binary_file
+from ..security import is_reparse_or_symlink
 
 # 仅在行首、空白或常见中英文分隔符后触发 @ 提及，避免误伤邮箱地址（如 user@example.com）
 _MENTION_RE = re.compile(r"(?:^|(?<=[\s，。、；：（）()\[\]【】「」『』,;:!?！？]))@([^\s@\"'<>|`，。、；：！？]+)")
@@ -81,7 +82,7 @@ def expand_at_mentions(
             try:
                 children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
                 for child in children:
-                    if child.is_symlink():
+                    if is_reparse_or_symlink(child):
                         try:
                             if not child.resolve().is_relative_to(root):
                                 continue

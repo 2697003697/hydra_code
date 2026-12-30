@@ -74,14 +74,21 @@ class WebServerTests(unittest.TestCase):
         )
         return TestClient(app, base_url="http://127.0.0.1:8765"), app
 
-    def _login(self, client: TestClient) -> None:
-        resp = client.get("/api/auth/bootstrap?token=test-bootstrap-token-123")
+    def _login(self, client: TestClient) -> str:
+        resp = client.post("/api/auth/bootstrap", json={"token": "test-bootstrap-token-123"})
         self.assertEqual(resp.status_code, 200)
-        set_cookie = resp.headers.get("set-cookie", "").lower()
-        self.assertIn("httponly", set_cookie)
-        self.assertIn("samesite=strict", set_cookie)
+        self.assertNotIn("set-cookie", {k.lower() for k in resp.headers.keys()})
+        token = resp.json()["session_token"]
+        self.assertTrue(token)
+        client.headers["Authorization"] = f"Bearer {token}"
+        return token
 
-    def test_auth_bootstrap_one_time_token_and_redirect(self):
+    def _ws_url(self, client: TestClient) -> str:
+        ticket_resp = client.post("/api/auth/ws-ticket")
+        self.assertEqual(ticket_resp.status_code, 200)
+        return f"/ws/session?ticket={ticket_resp.json()['ticket']}"
+
+    def test_auth_bootstrap_one_time_token_and_bearer_ws_ticket(self):
         client, _ = self._make_client()
         self.assertEqual(client.get("/api/health").status_code, 200)
         self.assertEqual(client.get("/api/config").status_code, 401)
@@ -90,16 +97,18 @@ class WebServerTests(unittest.TestCase):
                 pass
         self.assertEqual(ctx.exception.code, 4401)
 
-        # 通过 /?token= 兑换后应 303 重定向去除地址栏令牌并签发 Cookie
-        redirect_resp = client.get("/?token=test-bootstrap-token-123", follow_redirects=False)
-        self.assertEqual(redirect_resp.status_code, 303)
-        self.assertEqual(redirect_resp.headers["location"], "/")
+        index_resp = client.get("/")
+        self.assertEqual(index_resp.status_code, 200)
+        self.assertNotIn("set-cookie", {k.lower() for k in index_resp.headers.keys()})
+
+        token = self._login(client)
         self.assertEqual(client.get("/api/config").status_code, 200)
 
         # 一次性令牌不可二次复用
         client2 = TestClient(client.app, base_url="http://127.0.0.1:8765")
-        reuse_resp = client2.get("/api/auth/bootstrap?token=test-bootstrap-token-123")
+        reuse_resp = client2.post("/api/auth/bootstrap", json={"token": "test-bootstrap-token-123"})
         self.assertEqual(reuse_resp.status_code, 403)
+        self.assertTrue(token)
 
     def test_host_origin_and_loopback_guardrails(self):
         with self.assertRaises(ValueError):
@@ -337,13 +346,11 @@ class WebServerTests(unittest.TestCase):
                 seen_types: list[str] = []
                 approval_checked = False
                 final_event = None
-                cookie_val = client.cookies.get("hydra_web_session")
                 with client.websocket_connect(
-                    "/ws/session",
+                    self._ws_url(client),
                     headers={
                         "host": "127.0.0.1:8765",
                         "origin": "http://127.0.0.1:8765",
-                        "cookie": f"hydra_web_session={cookie_val}",
                     },
                 ) as ws:
                     welcome = ws.receive_json()
@@ -462,15 +469,13 @@ class WebServerTests(unittest.TestCase):
             with patch("hydra_code.orchestration.coordinator.create_client", return_value=fake_client):
                 client, _ = self._make_client(cfg, auto_approve=True)
                 self._login(client)
-                cookie_val = client.cookies.get("hydra_web_session")
                 pre_complete_stats: list[dict] = []
                 seen_turn_start = False
                 with client.websocket_connect(
-                    "/ws/session",
+                    self._ws_url(client),
                     headers={
                         "host": "127.0.0.1:8765",
                         "origin": "http://127.0.0.1:8765",
-                        "cookie": f"hydra_web_session={cookie_val}",
                     },
                 ) as ws:
                     ws.receive_json()
@@ -757,13 +762,11 @@ class WebServerTests(unittest.TestCase):
         self.assertEqual(r_state["session_effort"], "max")
         self.assertEqual(r_state["role_overrides"], {"fast": "low"})
 
-        cookie_val = client.cookies.get("hydra_web_session")
         with client.websocket_connect(
-            "/ws/session",
+            self._ws_url(client),
             headers={
                 "host": "127.0.0.1:8765",
                 "origin": "http://127.0.0.1:8765",
-                "cookie": f"hydra_web_session={cookie_val}",
             },
         ) as ws:
             _ = ws.receive_json()
@@ -832,13 +835,11 @@ class WebServerTests(unittest.TestCase):
                 self._login(client)
 
                 todo_events: list[dict] = []
-                cookie_val = client.cookies.get("hydra_web_session")
                 with client.websocket_connect(
-                    "/ws/session",
+                    self._ws_url(client),
                     headers={
                         "host": "127.0.0.1:8765",
                         "origin": "http://127.0.0.1:8765",
-                        "cookie": f"hydra_web_session={cookie_val}",
                     },
                 ) as ws:
                     _ = ws.receive_json()
@@ -899,13 +900,11 @@ class WebServerTests(unittest.TestCase):
                 self._login(client)
                 todo_events: list[dict] = []
                 saw_plan_ready = False
-                cookie_val = client.cookies.get("hydra_web_session")
                 with client.websocket_connect(
-                    "/ws/session",
+                    self._ws_url(client),
                     headers={
                         "host": "127.0.0.1:8765",
                         "origin": "http://127.0.0.1:8765",
-                        "cookie": f"hydra_web_session={cookie_val}",
                     },
                 ) as ws:
                     _ = ws.receive_json()
@@ -1022,13 +1021,11 @@ class WebServerTests(unittest.TestCase):
                 self._login(client)
                 starts: list[dict] = []
                 results: list[dict] = []
-                cookie_val = client.cookies.get("hydra_web_session")
                 with client.websocket_connect(
-                    "/ws/session",
+                    self._ws_url(client),
                     headers={
                         "host": "127.0.0.1:8765",
                         "origin": "http://127.0.0.1:8765",
-                        "cookie": f"hydra_web_session={cookie_val}",
                     },
                 ) as ws:
                     _ = ws.receive_json()
@@ -1098,7 +1095,7 @@ class WebServerTests(unittest.TestCase):
             async def aclose(self):
                 return None
 
-        async def _run_dual_ws(app, cookie_val: str):
+        async def _run_dual_ws(app, ticket1: str, ticket2: str):
             class _Conn:
                 def __init__(self):
                     self.inbox: asyncio.Queue[dict] = asyncio.Queue()
@@ -1124,7 +1121,7 @@ class WebServerTests(unittest.TestCase):
                 async def disconnect(self) -> None:
                     await self.inbox.put({"type": "websocket.disconnect", "code": 1000})
 
-            def _scope():
+            def _scope(ticket: str):
                 return {
                     "type": "websocket",
                     "asgi": {"version": "3.0"},
@@ -1132,19 +1129,18 @@ class WebServerTests(unittest.TestCase):
                     "scheme": "ws",
                     "path": "/ws/session",
                     "raw_path": b"/ws/session",
-                    "query_string": b"",
+                    "query_string": f"ticket={ticket}".encode("utf-8"),
                     "headers": [
                         (b"host", b"127.0.0.1:8765"),
                         (b"origin", b"http://127.0.0.1:8765"),
-                        (b"cookie", f"hydra_web_session={cookie_val}".encode("utf-8")),
                     ],
                 }
 
             c1, c2 = _Conn(), _Conn()
             await c1.inbox.put({"type": "websocket.connect"})
             await c2.inbox.put({"type": "websocket.connect"})
-            t1 = asyncio.create_task(app(_scope(), c1.receive, c1.send))
-            t2 = asyncio.create_task(app(_scope(), c2.receive, c2.send))
+            t1 = asyncio.create_task(app(_scope(ticket1), c1.receive, c1.send))
+            t2 = asyncio.create_task(app(_scope(ticket2), c2.receive, c2.send))
             try:
                 self.assertEqual((await c1.receive_json())["type"], "connected")
                 self.assertEqual((await c2.receive_json())["type"], "connected")
@@ -1215,6 +1211,7 @@ class WebServerTests(unittest.TestCase):
             with patch("hydra_code.orchestration.coordinator.create_client", return_value=_SlowCancelClient()):
                 client, app = self._make_client(cfg, auto_approve=True)
                 self._login(client)
-                cookie_val = client.cookies.get("hydra_web_session")
-                asyncio.run(_run_dual_ws(app, cookie_val))
+                ticket1 = client.post("/api/auth/ws-ticket").json()["ticket"]
+                ticket2 = client.post("/api/auth/ws-ticket").json()["ticket"]
+                asyncio.run(_run_dual_ws(app, ticket1, ticket2))
 

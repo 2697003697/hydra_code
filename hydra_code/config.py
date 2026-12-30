@@ -132,6 +132,7 @@ class RoleConfig:
     reasoning_preset: str = "auto"
     reasoning_field: Optional[str] = None
     reasoning_values: dict[str, Any] = field(default_factory=dict)
+    allow_insecure_http: bool = False
 
 
 @dataclass
@@ -155,6 +156,7 @@ class ModelProfile:
     reasoning_effort: Optional[str] = None
     reasoning_field: Optional[str] = None
     reasoning_values: dict[str, Any] = field(default_factory=dict)
+    allow_insecure_http: bool = False
 
 
 VALID_ROLES: tuple[str, ...] = ("fast", "pro", "sonnet", "opus")
@@ -365,6 +367,17 @@ class Config:
             if model and model.api_version and model.api_version.strip():
                 return model.api_version.strip()
         return None
+
+    def get_role_allow_insecure_http(self, role: str) -> bool:
+        """解析角色是否显式允许非本机明文 HTTP 模型接口。"""
+        cfg = self.role_configs.get(role.lower())
+        if not cfg:
+            return False
+        if cfg.use_model:
+            model = self.models.get(cfg.use_model)
+            if model:
+                return bool(model.allow_insecure_http or cfg.allow_insecure_http)
+        return bool(cfg.allow_insecure_http)
 
     def get_model_reasoning_profile(self, model_name: str) -> ReasoningProfile:
         model = self.models.get(model_name)
@@ -605,6 +618,7 @@ def parse_config(data: dict) -> Config:
                 reasoning_effort=_normalize_yaml_reasoning_effort(model_data.get("reasoning_effort")),
                 reasoning_field=_parse_optional_reasoning_field(model_data.get("reasoning_field")),
                 reasoning_values=_normalize_yaml_reasoning_values(model_data.get("reasoning_values")),
+                allow_insecure_http=_parse_bool(model_data.get("allow_insecure_http"), False),
             )
 
     role_configs: dict[str, RoleConfig] = {}
@@ -648,6 +662,7 @@ def parse_config(data: dict) -> Config:
                     reasoning_preset=normalize_reasoning_preset(role_data.get("reasoning_preset")),
                     reasoning_field=_parse_optional_reasoning_field(role_data.get("reasoning_field")),
                     reasoning_values=_normalize_yaml_reasoning_values(role_data.get("reasoning_values")),
+                    allow_insecure_http=_parse_bool(role_data.get("allow_insecure_http"), False),
                 )
 
     raw_mode = data.get("default_work_mode") or "fast"
@@ -744,6 +759,8 @@ def save_config(config: Config) -> None:
                 model_data["reasoning_field"] = model.reasoning_field
             if model.reasoning_values:
                 model_data["reasoning_values"] = dict(model.reasoning_values)
+            if model.allow_insecure_http:
+                model_data["allow_insecure_http"] = True
             data["models"][name] = model_data
 
     for role_name, role_config in config.role_configs.items():
@@ -771,6 +788,8 @@ def save_config(config: Config) -> None:
                     role_data["api_version"] = role_config.api_version
                 if role_config.reasoning_effort:
                     role_data["reasoning_effort"] = role_config.reasoning_effort
+                if role_config.allow_insecure_http:
+                    role_data["allow_insecure_http"] = True
                 data["roles"][role_name] = role_data
         else:
             role_data: dict[str, Any] = {}
@@ -808,6 +827,8 @@ def save_config(config: Config) -> None:
                 role_data["reasoning_field"] = role_config.reasoning_field
             if role_config.reasoning_values:
                 role_data["reasoning_values"] = dict(role_config.reasoning_values)
+            if role_config.allow_insecure_http:
+                role_data["allow_insecure_http"] = True
             if not role_data:
                 continue
             if role_config.provider != "openai":
@@ -879,6 +900,7 @@ models:
     max_tokens: 4096
     # context_window: 128000  # 可选：显式指定上下文窗口 Token 数
     # request_timeout: 120    # 可选：覆盖全局请求超时（秒）
+    # allow_insecure_http: false # 默认仅允许 HTTPS 与本机回环 HTTP；连接内网 HTTP 时才设为 true
     # reasoning_preset: "auto" # 可选：auto / reasoning_effort / enable_thinking / thinking_budget / thinking_object / none / custom
     # reasoning_effort: "high" # 可选：该模型默认思考强度
     # reasoning_field: "extra_body" # 可选：自定义字段路径（支持点号嵌套或 extra_body 对象合并）

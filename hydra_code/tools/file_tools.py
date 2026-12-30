@@ -17,6 +17,11 @@ from typing import Any, Optional
 from ..clients.base import ToolDefinition
 from ..codebase.encoding import detect_text_encoding
 from ..codebase.ignore import GitIgnoreMatcher, _translate_glob_char_class, is_binary_file
+from ..security import (
+    is_reparse_or_symlink,
+    remove_reparse_or_file,
+    validate_path_ancestors_under_root,
+)
 from .base import FileWriteGuard, FileWriteTool, Tool, ToolResult
 
 MAX_LINE_CHARS = 4000
@@ -179,7 +184,7 @@ def _resolve_safe_link_path(file_path: str, working_dir: str) -> Path | str:
         if parent != base and base not in parent.parents:
             return f"Path traversal denied: {file_path} is outside working directory"
         entry = parent / raw.name
-        if entry.is_symlink():
+        if is_reparse_or_symlink(entry):
             return entry
         resolved = entry.resolve()
         if resolved == base or base in resolved.parents:
@@ -187,6 +192,41 @@ def _resolve_safe_link_path(file_path: str, working_dir: str) -> Path | str:
     except OSError as exc:
         return str(exc)
     return f"Path traversal denied: {file_path} is outside working directory"
+
+
+def resolve_copy_target(source: str, destination: str, working_dir: str) -> tuple[Path, Path, bool] | str:
+    """统一计算 copy_file 的有效目标路径并校验祖先链与末级非重解析点。"""
+    src_resolved = _resolve_safe_path(source, working_dir)
+    if isinstance(src_resolved, str):
+        return src_resolved
+    dst_resolved = _resolve_safe_path(destination, working_dir)
+    if isinstance(dst_resolved, str):
+        return dst_resolved
+
+    base = Path(working_dir).resolve()
+    raw_dst = Path(destination)
+    if not raw_dst.is_absolute():
+        raw_dst = base / raw_dst
+    if raw_dst.is_relative_to(base):
+        raw_dst_err = validate_path_ancestors_under_root(raw_dst, base, allow_leaf_symlink=False)
+        if raw_dst_err:
+            return raw_dst_err
+
+    if src_resolved.exists() and src_resolved.is_file():
+        actual_dst = (
+            dst_resolved / src_resolved.name
+            if dst_resolved.exists() and dst_resolved.is_dir()
+            else dst_resolved
+        )
+        dst_err = validate_path_ancestors_under_root(actual_dst, base, allow_leaf_symlink=False)
+        if dst_err:
+            return dst_err
+        return src_resolved, actual_dst, True
+
+    dst_err = validate_path_ancestors_under_root(dst_resolved, base, allow_leaf_symlink=False)
+    if dst_err:
+        return dst_err
+    return src_resolved, dst_resolved, False
 
 
 class ReadFileTool(Tool):
@@ -926,7 +966,7 @@ class SearchFilesTool(Tool):
                 kept_dirs = []
                 for d in dirs:
                     dir_path = root_path / d
-                    if dir_path.is_symlink() and not is_within_working_dir(dir_path, base):
+                    if (is_reparse_or_symlink(dir_path) and not is_within_working_dir(dir_path, base)) or not is_within_working_dir(dir_path, base):
                         continue
                     rel_dir_base = dir_path.relative_to(base).as_posix()
                     if matcher.is_ignored(rel_dir_base, is_dir=True):
@@ -936,7 +976,7 @@ class SearchFilesTool(Tool):
 
                 for name in files:
                     file_path = root_path / name
-                    if file_path.is_symlink() and not is_within_working_dir(file_path, base):
+                    if (is_reparse_or_symlink(file_path) and not is_within_working_dir(file_path, base)) or not is_within_working_dir(file_path, base):
                         continue
                     rel_base = file_path.relative_to(base).as_posix()
                     if matcher.is_ignored(rel_base, is_dir=False):
@@ -1009,7 +1049,7 @@ class DeleteFileTool(Tool):
         if path == Path(working_dir).resolve():
             return ToolResult(success=False, output="", error="Cannot delete the working directory itself")
 
-        if not path.exists() and not path.is_symlink():
+        if not path.exists() and not is_reparse_or_symlink(path):
             return ToolResult(success=False, output="", error=f"Path not found: {path}")
 
         try:
@@ -1024,8 +1064,8 @@ class DeleteFileTool(Tool):
                     output=f"Successfully deleted (moved to recoverable trash): {path}",
                     metadata={"trashed_to": str(trashed)},
                 )
-            if path.is_symlink() or path.is_file():
-                path.unlink()
+            if is_reparse_or_symlink(path) or path.is_file():
+                remove_reparse_or_file(path)
             elif path.is_dir():
                 import shutil
                 shutil.rmtree(path)
@@ -1130,7 +1170,7 @@ class MoveFileTool(Tool):
             return ToolResult(success=False, output="", error=dst_resolved)
         dst_path = dst_resolved
         base = Path(working_dir).resolve()
-        if dst_path.is_symlink() and not is_within_working_dir(dst_path, base):
+        if is_reparse_or_symlink(dst_path) and not is_within_working_dir(dst_path, base):
             return ToolResult(
                 success=False,
                 output="",
@@ -1140,19 +1180,25 @@ class MoveFileTool(Tool):
         if src_path == base:
             return ToolResult(success=False, output="", error="Cannot move the working directory itself")
 
-        if not src_path.exists() and not src_path.is_symlink():
+        if not src_path.exists() and not is_reparse_or_symlink(src_path):
             return ToolResult(success=False, output="", error=f"Source not found: {src_path}")
 
         try:
             import shutil
             actual_dst = (
                 dst_path / src_path.name
-                if dst_path.exists() and dst_path.is_dir() and not dst_path.is_symlink() and dst_path != src_path
+                if dst_path.exists() and dst_path.is_dir() and not is_reparse_or_symlink(dst_path) and dst_path != src_path
                 else dst_path
             )
+            if actual_dst != dst_path:
+                dst_child_err = validate_path_ancestors_under_root(
+                    actual_dst, base, allow_leaf_symlink=False
+                )
+                if dst_child_err:
+                    return ToolResult(success=False, output="", error=dst_child_err)
             dst_existed = actual_dst.exists()
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src_path), str(dst_path))
+            actual_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src_path), str(actual_dst))
             return ToolResult(
                 success=True,
                 output=f"Successfully moved {src_path} to {dst_path}",
@@ -1201,32 +1247,56 @@ class CopyFileTool(Tool):
         if not source or not destination:
             return ToolResult(success=False, output="", error="Both source and destination are required")
 
-        src_resolved = _resolve_safe_path(source, working_dir)
-        if isinstance(src_resolved, str):
-            return ToolResult(success=False, output="", error=src_resolved)
-        src_path = src_resolved
-
-        dst_resolved = _resolve_safe_path(destination, working_dir)
-        if isinstance(dst_resolved, str):
-            return ToolResult(success=False, output="", error=dst_resolved)
-        dst_path = dst_resolved
+        resolved = resolve_copy_target(source, destination, working_dir)
+        if isinstance(resolved, str):
+            return ToolResult(success=False, output="", error=resolved)
+        src_path, actual_dst, is_file_copy = resolved
 
         if not src_path.exists():
             return ToolResult(success=False, output="", error=f"Source not found: {src_path}")
 
+        base = Path(working_dir).resolve()
         try:
             import shutil
-            if src_path.is_file():
-                actual_dst = (
-                    dst_path / src_path.name
-                    if dst_path.exists() and dst_path.is_dir()
-                    else dst_path
-                )
+            if is_file_copy:
+                if actual_dst.exists() and actual_dst.is_dir():
+                    return ToolResult(
+                        success=False,
+                        output="",
+                        error=f"Destination is a directory: {actual_dst}",
+                    )
+                if os.path.normcase(str(src_path)) == os.path.normcase(str(actual_dst)):
+                    return ToolResult(
+                        success=False,
+                        output="",
+                        error="Source and destination are the same file",
+                    )
                 dst_existed = actual_dst.exists()
-                dst_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(src_path), str(dst_path))
+                actual_dst.parent.mkdir(parents=True, exist_ok=True)
+                pre_err = validate_path_ancestors_under_root(
+                    actual_dst, base, allow_leaf_symlink=False
+                )
+                if pre_err:
+                    return ToolResult(success=False, output="", error=pre_err)
+                # 通过同目录临时文件原子替换，防止跟随目标位置已有符号链接或目录联接写入工作区外
+                tmp_path = actual_dst.parent / f".{actual_dst.name}.{uuid.uuid4().hex[:8]}.tmp"
+                try:
+                    shutil.copy2(str(src_path), str(tmp_path))
+                    post_err = validate_path_ancestors_under_root(
+                        actual_dst, base, allow_leaf_symlink=False
+                    )
+                    if post_err:
+                        return ToolResult(success=False, output="", error=post_err)
+                    os.replace(tmp_path, actual_dst)
+                except Exception:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                dst_label = actual_dst
             else:
-                base = Path(working_dir).resolve()
+                dst_path = actual_dst
                 if dst_path == src_path or src_path in dst_path.parents:
                     return ToolResult(
                         success=False,
@@ -1234,12 +1304,12 @@ class CopyFileTool(Tool):
                         error="Cannot copy a directory into itself",
                     )
 
-                # copytree 默认解引用符号链接，必须递归校验可达目录并防范目录环
+                # copytree 默认解引用符号链接与目录联接，必须递归校验可达目录并防范目录环
                 def _validate_copy_tree(cur_dir: Path, ancestors: set[Path]) -> Optional[str]:
                     for item in cur_dir.iterdir():
-                        if item.is_symlink():
+                        if is_reparse_or_symlink(item):
                             if not is_within_working_dir(item, base):
-                                return "Path traversal denied: source directory contains symlink outside working directory"
+                                return "Path traversal denied: source directory contains symlink outside working directory (reparse point)"
                             resolved_item = item.resolve()
                             if resolved_item.is_dir():
                                 if resolved_item in ancestors:
@@ -1248,6 +1318,8 @@ class CopyFileTool(Tool):
                                 if nested_err:
                                     return nested_err
                         elif item.is_dir():
+                            if not is_within_working_dir(item, base):
+                                return "Path traversal denied: source directory contains path outside working directory"
                             resolved_item = item.resolve()
                             if resolved_item in ancestors:
                                 return "Cannot copy directory: cyclic symlink detected"
@@ -1259,13 +1331,13 @@ class CopyFileTool(Tool):
                 tree_err = _validate_copy_tree(src_path, {src_path.resolve()})
                 if tree_err:
                     return ToolResult(success=False, output="", error=tree_err)
-                actual_dst = dst_path
                 dst_existed = actual_dst.exists()
                 shutil.copytree(str(src_path), str(dst_path))
+                dst_label = dst_path
             
             return ToolResult(
                 success=True,
-                output=f"Successfully copied {src_path} to {dst_path}",
+                output=f"Successfully copied {src_path} to {dst_label}",
                 metadata={"created": not dst_existed, "target_path": str(actual_dst)},
             )
         except PermissionError:

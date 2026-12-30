@@ -1,6 +1,6 @@
 [project]
 name = "hydra-code"
-version = "2.4.2"
+version = "2.4.3"
 description = "Hydra Code - A Dynamic Multi-Model AI Coding Assistant"
 readme = "README.md"
 license = { file = "LICENSE" }

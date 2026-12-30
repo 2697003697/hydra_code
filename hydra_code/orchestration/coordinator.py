@@ -301,6 +301,7 @@ class DynamicCoordinator:
                         reasoning_profile=config.get_role_reasoning_profile(role.value),
                         reasoning_effort=resolved["effective_effort"],
                         reasoning_fallback_effort=None,
+                        allow_insecure_http=config.get_role_allow_insecure_http(role.value),
                     )
                     built[role] = ModelAgent(
                         role=role,

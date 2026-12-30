@@ -25,6 +25,7 @@ from .command_guard import (
     extract_command_prefix,
     is_auto_safe_command,
     is_readonly_command,
+    resolve_readonly_command,
 )
 
 # 本地只读工具默认免确认（fetch_url 会访问外网，仍需用户确认）
@@ -644,7 +645,12 @@ class ToolRegistry:
         self, tool: Tool, call: ToolCall, working_dir: str, guard: Optional[FileWriteGuard]
     ) -> ToolResult:
         """同一路径串行提交。取消等待不会终止线程，必须等到实际结果和检查点一致。"""
-        paths = await asyncio.to_thread(_extract_target_paths, call.name, call.arguments, working_dir)
+        try:
+            paths = await asyncio.to_thread(
+                _extract_target_paths, call.name, call.arguments, working_dir, strict=True
+            )
+        except ValueError as exc:
+            return ToolResult(False, "", str(exc))
         cancelled = guard.cancelled if guard else threading.Event()
 
         async def commit() -> ToolResult:
@@ -654,6 +660,8 @@ class ToolRegistry:
                 captured = await asyncio.to_thread(
                     self.checkpoints.capture_before, call.name, call.arguments, working_dir
                 )
+            except ValueError as exc:
+                return ToolResult(False, "", str(exc))
             except OSError as exc:
                 return ToolResult(False, "", f"无法创建回滚备份，未执行文件操作：{exc}")
             if cancelled.is_set():
@@ -710,6 +718,15 @@ class ToolRegistry:
             return ToolResult(False, "", error)
 
         risk_level, _ = assess_tool_risk(call.name, call.arguments, working_dir)
+        verified_argv: Optional[list[str]] = None
+        if call.name == "run_command" and call.arguments.get("background") is not True:
+            if risk_level == "readonly":
+                verified_argv = resolve_readonly_command(
+                    str(call.arguments.get("command") or ""), working_dir
+                )
+                # 执行前若无法再解析到受信任二进制，则取消只读免确认
+                if verified_argv is None and not self.auto_approve:
+                    risk_level = "standard"
         needs_approval = self._needs_approval(call.name, risk_level, call.arguments, working_dir)
 
         # 非交互模式下安全授权拒绝仍最优先
@@ -766,6 +783,15 @@ class ToolRegistry:
                     result = await tool.execute(call.arguments, working_dir)
                 if result.success:
                     await asyncio.to_thread(self._update_snapshot_after_tool, call, working_dir)
+            elif call.name == "run_command" and verified_argv is not None:
+                from .command_tools import RunCommandTool
+
+                if isinstance(tool, RunCommandTool):
+                    result = await tool.execute(
+                        call.arguments, working_dir, verified_argv=verified_argv
+                    )
+                else:
+                    result = await tool.execute(call.arguments, working_dir)
             else:
                 result = await tool.execute(call.arguments, working_dir)
         except _CancelledAfterCommit:

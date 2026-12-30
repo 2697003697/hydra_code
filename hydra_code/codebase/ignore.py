@@ -257,13 +257,18 @@ class GitIgnoreMatcher:
 
 def list_git_workspace_files(root_path: Path, *, timeout: float = 2.5) -> Optional[list[str]]:
     """在 Git 仓库中通过 `git ls-files -z` 获取受忽略规则约束的文件列表；不可用时返回 None。"""
+    from ..security import resolve_trusted_executable
+
     resolved = root_path.resolve()
     if not any((p / ".git").exists() for p in (resolved, *resolved.parents)):
+        return None
+    git_bin = resolve_trusted_executable("git", working_dir=str(resolved), win_exts=(".exe", ".com"))
+    if git_bin is None:
         return None
     try:
         proc = subprocess.run(
             [
-                "git",
+                str(git_bin),
                 "-C",
                 str(resolved),
                 "-c",

@@ -131,6 +131,7 @@ const DEFAULT_REASONING_PRESETS = [
 ];
 
 const LAYOUT_STORAGE_KEY = "hydra-layout-v2";
+const SESSION_TOKEN_STORAGE_KEY = "hydra-web-session-token";
 const DEFAULT_LEFT_W = 260;
 const MIN_LEFT_W = 200;
 const MAX_LEFT_W = 420;
@@ -144,7 +145,9 @@ const appState = {
   corrupted: [],
   showAllSessions: false,
   credMode: "local",
+  sessionToken: "",
   ws: null,
+  wsConnectSeq: 0,
   wsRetries: 0,
   wsStopped: false,
   wsStateVersion: 0,
@@ -385,11 +388,60 @@ function formatCompactTokens(n) {
   return `${val} tokens`;
 }
 
+function getSessionToken() {
+  if (appState.sessionToken) return appState.sessionToken;
+  try {
+    const saved = sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY) || "";
+    if (saved) appState.sessionToken = saved;
+    return saved;
+  } catch {
+    return "";
+  }
+}
+
+function setSessionToken(token) {
+  const clean = String(token || "").trim();
+  appState.sessionToken = clean;
+  try {
+    if (clean) sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, clean);
+    else sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+  } catch {
+    // 忽略受限环境下的 sessionStorage 写入失败
+  }
+}
+
+function clearSessionToken() {
+  setSessionToken("");
+}
+
+function extractBootstrapTokenFromUrl() {
+  let token = "";
+  const rawHash = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
+  if (rawHash) {
+    const hashParams = new URLSearchParams(rawHash);
+    token = (hashParams.get("token") || "").trim();
+  }
+  if (!token && location.search) {
+    const searchParams = new URLSearchParams(location.search);
+    token = (searchParams.get("token") || "").trim();
+  }
+  if (token || location.hash.includes("token=") || location.search.includes("token=")) {
+    history.replaceState(null, "", location.pathname);
+  }
+  return token;
+}
+
 async function apiFetch(path, options = {}) {
-  const { timeoutMs = 15000, signal: externalSignal, ...restOptions } = options;
+  const { timeoutMs = 15000, signal: externalSignal, skipAuth = false, ...restOptions } = options;
   const headers = { ...(restOptions.headers || {}) };
+  if (!skipAuth) {
+    const token = getSessionToken();
+    if (token && !headers.Authorization) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
   const init = {
-    credentials: "same-origin",
+    credentials: "omit",
     ...restOptions,
     headers,
   };
@@ -425,6 +477,7 @@ async function apiFetch(path, options = {}) {
   try {
     resp = await fetch(path, init);
     if (resp.status === 401) {
+      clearSessionToken();
       appState.authFailed = true;
       appState.wsStopped = true;
       $("authErrorBanner").classList.remove("hidden");
@@ -2497,16 +2550,30 @@ function handleWsEvent(ev) {
   }
 }
 
-function connectWebSocket() {
+async function connectWebSocket() {
   if (appState.wsStopped || appState.authFailed) return;
   if (appState.reconnectTimer) {
     window.clearTimeout(appState.reconnectTimer);
     appState.reconnectTimer = null;
   }
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws/session`);
-  appState.ws = ws;
+  const seq = ++appState.wsConnectSeq;
   setConnStatus("connecting", "连接中...");
+  let ticket = "";
+  try {
+    const ticketRes = await apiFetch("/api/auth/ws-ticket", { method: "POST" });
+    ticket = String(ticketRes?.ticket || "");
+  } catch {
+    if (seq !== appState.wsConnectSeq || appState.wsStopped || appState.authFailed) return;
+    setConnStatus("offline", "已断开");
+    const delay = Math.min(10000, 1000 * 2 ** appState.wsRetries);
+    appState.wsRetries += 1;
+    appState.reconnectTimer = window.setTimeout(connectWebSocket, delay);
+    return;
+  }
+  if (seq !== appState.wsConnectSeq || appState.wsStopped || appState.authFailed || !ticket) return;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws/session?ticket=${encodeURIComponent(ticket)}`);
+  appState.ws = ws;
 
   ws.addEventListener("open", () => {
     appState.wsRetries = 0;
@@ -3105,6 +3172,7 @@ function resetModelForm() {
   $("cancelEditModelBtn").classList.add("hidden");
   $("clearKeyWrap").classList.add("hidden");
   $("mClearApiKey").checked = false;
+  if ($("mAllowInsecureHttp")) $("mAllowInsecureHttp").checked = false;
   if ($("mReasoningPreset")) $("mReasoningPreset").value = "auto";
   if ($("mReasoningEffort")) $("mReasoningEffort").value = "";
   if ($("mReasoningField")) $("mReasoningField").value = "";
@@ -3135,6 +3203,7 @@ function fillModelForm(name) {
   $("mCachedPrice").value = model.cached_price_per_1m ?? "";
   $("mApiKey").value = "";
   $("mClearApiKey").checked = false;
+  if ($("mAllowInsecureHttp")) $("mAllowInsecureHttp").checked = Boolean(model.allow_insecure_http);
 
   const rValues = model.reasoning_values && typeof model.reasoning_values === "object"
     ? model.reasoning_values
@@ -3191,6 +3260,7 @@ async function handleModelSubmit(ev) {
     reasoning_effort: $("mReasoningEffort")?.value || null,
     reasoning_field: $("mReasoningField")?.value.trim() || null,
     reasoning_values: collectReasoningValuesFromForm(),
+    allow_insecure_http: Boolean($("mAllowInsecureHttp")?.checked),
   };
 
   Object.assign(payload, modelCredentialFields({
@@ -4086,11 +4156,34 @@ function bindEvents() {
 async function bootstrap() {
   initTheme();
   initLayout();
-  if (location.search.includes("token=")) {
-    history.replaceState(null, "", location.pathname + location.hash);
-  }
   bindEvents();
   autoGrowPrompt();
+  const bootstrapToken = extractBootstrapTokenFromUrl();
+  if (bootstrapToken) {
+    try {
+      const authRes = await apiFetch("/api/auth/bootstrap", {
+        method: "POST",
+        body: { token: bootstrapToken },
+        skipAuth: true,
+      });
+      if (!authRes?.session_token) {
+        throw new Error("未返回有效会话令牌。");
+      }
+      setSessionToken(authRes.session_token);
+    } catch (err) {
+      clearSessionToken();
+      appState.authFailed = true;
+      appState.wsStopped = true;
+      $("authErrorBanner").classList.remove("hidden");
+      showToast(err?.message || "引导令牌无效或已过期。", "error");
+      return;
+    }
+  } else if (!getSessionToken()) {
+    appState.authFailed = true;
+    appState.wsStopped = true;
+    $("authErrorBanner").classList.remove("hidden");
+    return;
+  }
   connectWebSocket();
   loadSessions();
   const wsVerBefore = appState.wsStateVersion;

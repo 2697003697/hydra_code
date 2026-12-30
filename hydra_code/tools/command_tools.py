@@ -358,8 +358,13 @@ class BackgroundJobManager:
             kwargs["start_new_session"] = True
 
         jobs = self._jobs
-        process = await asyncio.create_subprocess_shell(command, **kwargs)
         job_obj = _WindowsJobObject() if sys.platform == "win32" else None
+        try:
+            process = await asyncio.create_subprocess_shell(command, **kwargs)
+        except Exception:
+            if job_obj is not None:
+                job_obj.close()
+            raise
         job_assigned = job_obj.assign(process.pid) if job_obj is not None else False
 
         job_id = f"job_{uuid.uuid4().hex[:8]}"
@@ -502,10 +507,23 @@ class BackgroundJobManager:
             if not job.job_assigned or job.process.returncode is None:
                 await _kill_process_tree(job.process)
             if job.reader_task is not None and not job.reader_task.done():
-                job.reader_task.cancel()
                 try:
-                    await job.reader_task
-                except (asyncio.CancelledError, Exception):
+                    # 等待输出管道自然 EOF，避免孙进程尚未退出释放 cwd 句柄时就返回
+                    await asyncio.wait_for(asyncio.shield(job.reader_task), timeout=2.0)
+                except asyncio.TimeoutError:
+                    job.reader_task.cancel()
+                    try:
+                        await job.reader_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                except asyncio.CancelledError:
+                    job.reader_task.cancel()
+                    try:
+                        await job.reader_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    raise
+                except Exception:
                     pass
             if job.job_obj is not None:
                 job.job_obj.close()
@@ -593,8 +611,15 @@ class RunCommandTool(Tool):
             },
         )
 
-    async def _run_single_command(self, command: str, working_dir: str, timeout: int) -> tuple[int, str]:
-        """执行单条命令并返回退出码与输出。"""
+    async def _run_single_command(
+        self,
+        command: str,
+        working_dir: str,
+        timeout: int,
+        *,
+        argv: Optional[list[str]] = None,
+    ) -> tuple[int, str]:
+        """执行单条命令并返回退出码与输出；提供 argv 时跳过 shell 直接执行。"""
         kwargs: dict[str, Any] = {
             # 将标准输入置为空设备，确保并发工具确认时终端输入不被子进程抢占
             "stdin": asyncio.subprocess.DEVNULL,
@@ -605,8 +630,16 @@ class RunCommandTool(Tool):
         if sys.platform != "win32":
             kwargs["start_new_session"] = True
 
-        process = await asyncio.create_subprocess_shell(command, **kwargs)
         job = _WindowsJobObject() if sys.platform == "win32" else None
+        try:
+            if argv:
+                process = await asyncio.create_subprocess_exec(*argv, **kwargs)
+            else:
+                process = await asyncio.create_subprocess_shell(command, **kwargs)
+        except Exception:
+            if job is not None:
+                job.close()
+            raise
         if job is not None:
             job.assign(process.pid)
 
@@ -657,7 +690,13 @@ class RunCommandTool(Tool):
 
         return process.returncode if process.returncode is not None else -1, output
 
-    async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+    async def execute(
+        self,
+        arguments: dict[str, Any],
+        working_dir: str,
+        *,
+        verified_argv: Optional[list[str]] = None,
+    ) -> ToolResult:
         command = arguments.get("command", "")
         raw_timeout = arguments.get("timeout")
         try:
@@ -688,7 +727,12 @@ class RunCommandTool(Tool):
                 metadata={"job_id": job.job_id},
             )
 
-        exit_code, output = await self._run_single_command(command, working_dir, timeout)
+        if verified_argv is not None:
+            exit_code, output = await self._run_single_command(
+                command, working_dir, timeout, argv=verified_argv
+            )
+        else:
+            exit_code, output = await self._run_single_command(command, working_dir, timeout)
 
         # 完整有界输出交由 ToolRegistry/ToolResult.to_message 统一预览与落盘，避免二次截断丢失中间日志
         formatted = f"[Exit code: {exit_code}]\n{output}".strip()
@@ -730,7 +774,13 @@ class CheckCommandTool(Tool):
             },
         )
 
-    async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+    async def execute(
+        self,
+        arguments: dict[str, Any],
+        working_dir: str,
+        *,
+        verified_argv: Optional[list[str]] = None,
+    ) -> ToolResult:
         job_id = str(arguments.get("job_id") or "").strip()
         if not job_id:
             jobs = self.job_manager.list_jobs()
@@ -785,7 +835,13 @@ class StopCommandTool(Tool):
             },
         )
 
-    async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
+    async def execute(
+        self,
+        arguments: dict[str, Any],
+        working_dir: str,
+        *,
+        verified_argv: Optional[list[str]] = None,
+    ) -> ToolResult:
         job_id = str(arguments.get("job_id") or "").strip()
         if not job_id:
             return ToolResult(False, "", "job_id is required.")

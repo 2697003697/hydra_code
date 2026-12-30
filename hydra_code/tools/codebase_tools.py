@@ -8,13 +8,21 @@ import fnmatch
 import json
 import os
 import re
-import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
 
 from ..clients.base import ToolDefinition
 from ..codebase.encoding import decode_preview, detect_text_encoding
 from ..codebase.ignore import GitIgnoreMatcher, is_binary_file
+from ..security import (
+    build_isolated_python_env,
+    get_trusted_subprocess_cwd,
+    is_reparse_or_symlink,
+    resolve_trusted_executable,
+)
 from .base import Tool, ToolResult, _is_sensitive_file_path, _targets_sensitive_file
 from .file_tools import _resolve_safe_path, is_within_working_dir
 
@@ -23,6 +31,96 @@ MAX_SHOWN_MATCHES = 50
 MAX_MAX_MATCHES = 200
 MAX_COUNTED_MATCHES = 500
 MAX_PREVIEW_LINE_CHARS = 300
+MAX_REGEX_PATTERN_CHARS = 1000
+MAX_REGEX_LINE_CHARS = 65_536
+MAX_PYTHON_SEARCH_FILES = 5000
+PYTHON_SEARCH_TIMEOUT_SECONDS = 10.0
+RIPGREP_SEARCH_TIMEOUT_SECONDS = 30.0
+_REGEX_META_RE = re.compile(r"[.^$*+?{}\[\]\\|()]")
+
+_PY_REGEX_SEARCH_WORKER = r"""
+import json
+import re
+import sys
+import time
+
+
+def clip_line(text, max_chars):
+    stripped = text.rstrip("\r\n")
+    if len(stripped) > max_chars:
+        return stripped[:max_chars] + "..."
+    return stripped
+
+
+def main():
+    payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    pattern = payload["pattern"]
+    files = payload["files"]
+    offset = int(payload["offset"])
+    max_matches = int(payload["max_matches"])
+    max_counted = int(payload["max_counted"])
+    max_line_chars = int(payload["max_line_chars"])
+    max_preview_chars = int(payload["max_preview_chars"])
+    timeout_seconds = float(payload["timeout_seconds"])
+
+    try:
+        regex = re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        sys.stdout.buffer.write(json.dumps({"invalid_regex": True, "error": str(exc)}).encode("utf-8"))
+        return
+
+    deadline = time.monotonic() + timeout_seconds
+    results = []
+    total_matches = 0
+    capped = False
+
+    for file_str, display_path, encoding in files:
+        if time.monotonic() >= deadline:
+            sys.stdout.buffer.write(json.dumps({"timeout": True}).encode("utf-8"))
+            return
+        try:
+            with open(file_str, "r", encoding=encoding, errors="replace") as f:
+                lines = f.readlines()
+        except Exception:
+            continue
+
+        for i, line in enumerate(lines):
+            if time.monotonic() >= deadline:
+                sys.stdout.buffer.write(json.dumps({"timeout": True}).encode("utf-8"))
+                return
+            if regex.search(line[:max_line_chars]):
+                if offset <= total_matches and len(results) < max_matches:
+                    start = max(0, i - 2)
+                    end = min(len(lines), i + 3)
+                    context = []
+                    for j in range(start, end):
+                        prefix = ">>> " if j == i else "    "
+                        context.append(f"{prefix}{j + 1:5d}: {clip_line(lines[j], max_preview_chars)}")
+                    results.append(f"\n{display_path}:\n" + "\n".join(context))
+                total_matches += 1
+                if total_matches >= max_counted:
+                    capped = True
+                    break
+        if capped:
+            break
+
+    sys.stdout.buffer.write(
+        json.dumps({"results": results, "total_matches": total_matches, "capped": capped}).encode("utf-8")
+    )
+
+
+main()
+"""
+
+
+def _find_trusted_rg(working_dir: str, extra_untrusted_dirs: tuple[Path, ...] = ()) -> Optional[str]:
+    resolved = resolve_trusted_executable(
+        "rg",
+        working_dir=working_dir,
+        extra_untrusted_dirs=extra_untrusted_dirs,
+        win_exts=(".exe", ".com"),
+    )
+    return str(resolved) if resolved is not None else None
 
 _BINARY_EXTENSIONS = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".svgz",
@@ -203,17 +301,24 @@ class SearchCodebaseTool(Tool):
 
         try:
             assert proc.stdout is not None
+            deadline = asyncio.get_running_loop().time() + RIPGREP_SEARCH_TIMEOUT_SECONDS
             while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
                 try:
-                    raw_line = await proc.stdout.readline()
+                    raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
                 except ValueError:
                     # 单行超过 4MB 时丢弃剩余字节直到换行，避免中断整个搜索
                     while True:
+                        rem = deadline - asyncio.get_running_loop().time()
+                        if rem <= 0:
+                            raise asyncio.TimeoutError
                         try:
-                            chunk = await proc.stdout.readuntil(b"\n")
+                            chunk = await asyncio.wait_for(proc.stdout.readuntil(b"\n"), timeout=rem)
                             break
                         except asyncio.LimitOverrunError as exc:
-                            await proc.stdout.readexactly(exc.consumed)
+                            await asyncio.wait_for(proc.stdout.readexactly(exc.consumed), timeout=rem)
                         except asyncio.IncompleteReadError:
                             chunk = b""
                             break
@@ -290,36 +395,37 @@ class SearchCodebaseTool(Tool):
             return None
         return results, total_matches, capped
 
-    def _search_python_sync(
+    def _collect_python_search_candidates(
         self,
-        pattern: str,
         path: Path,
         base: Path,
         file_pattern: str,
-        offset: int,
-        max_matches: int,
-    ) -> tuple[list[str], int, bool] | str:
-        try:
-            regex = re.compile(pattern, re.IGNORECASE)
-        except re.error as e:
-            try:
-                regex = re.compile(re.escape(pattern), re.IGNORECASE)
-            except re.error:
-                return f"Invalid regex: {e}"
+    ) -> list[tuple[str, str, str]]:
+        """在父进程完成工作区边界、重解析点、忽略规则与二进制过滤，返回候选文件清单。"""
+        candidates: list[tuple[str, str, str]] = []
 
-        results: list[str] = []
-        total_matches = 0
-        capped = False
+        def _try_add(file_path: Path, display_path: str) -> None:
+            try:
+                if file_path.stat().st_size > MAX_SEARCH_FILE_SIZE:
+                    return
+                if file_path.suffix.lower() in _BINARY_EXTENSIONS or is_binary_file(file_path):
+                    return
+                encoding, _ = detect_text_encoding(file_path)
+            except OSError:
+                return
+            candidates.append((str(file_path), display_path, encoding))
+
         if path.is_file():
+            if is_reparse_or_symlink(path) and not is_within_working_dir(path, base):
+                return []
+            if not is_within_working_dir(path, base):
+                return []
             try:
                 display_path = str(path.relative_to(base))
             except ValueError:
                 display_path = path.name
-            total_matches, capped = self._search_single_file(
-                path, display_path, regex, results, total_matches,
-                offset=offset, max_matches=max_matches,
-            )
-            return results, total_matches, capped
+            _try_add(path, display_path)
+            return candidates
 
         matcher = GitIgnoreMatcher(base)
         for root, dirs, files in os.walk(path):
@@ -327,7 +433,7 @@ class SearchCodebaseTool(Tool):
             kept_dirs = []
             for d in dirs:
                 dir_path = root_path / d
-                if dir_path.is_symlink() and not is_within_working_dir(dir_path, base):
+                if (is_reparse_or_symlink(dir_path) and not is_within_working_dir(dir_path, base)) or not is_within_working_dir(dir_path, base):
                     continue
                 rel_dir_base = dir_path.relative_to(base).as_posix()
                 if matcher.is_ignored(rel_dir_base, is_dir=True):
@@ -337,7 +443,7 @@ class SearchCodebaseTool(Tool):
 
             for file_name in files:
                 file_path = root_path / file_name
-                if file_path.is_symlink() and not is_within_working_dir(file_path, base):
+                if (is_reparse_or_symlink(file_path) and not is_within_working_dir(file_path, base)) or not is_within_working_dir(file_path, base):
                     continue
                 if _is_sensitive_file_path(file_name) or _targets_sensitive_file(str(file_path), str(base)):
                     continue
@@ -352,15 +458,140 @@ class SearchCodebaseTool(Tool):
                     ):
                         continue
                 display_path = str(file_path.relative_to(path))
-                total_matches, capped = self._search_single_file(
-                    file_path, display_path, regex, results, total_matches,
-                    offset=offset, max_matches=max_matches,
-                )
-                if capped:
-                    break
+                _try_add(file_path, display_path)
+                if len(candidates) >= MAX_PYTHON_SEARCH_FILES:
+                    return candidates
+        return candidates
+
+    def _search_python_literal_sync(
+        self,
+        pattern: str,
+        candidates: list[tuple[str, str, str]],
+        offset: int,
+        max_matches: int,
+        timeout_seconds: float,
+    ) -> tuple[list[str], int, bool] | str:
+        """无正则元字符或非法正则回退时采用线性子串搜索，避免回溯开销。"""
+        needle = pattern.lower()
+        deadline = time.monotonic() + timeout_seconds
+        results: list[str] = []
+        total_matches = 0
+        capped = False
+
+        for file_str, display_path, encoding in candidates:
+            if time.monotonic() >= deadline:
+                return "搜索超时：超出执行预算，请缩小搜索范围。"
+            try:
+                with open(file_str, "r", encoding=encoding, errors="replace") as f:
+                    lines = f.readlines()
+            except Exception:
+                continue
+            for i, line in enumerate(lines):
+                if (i & 255) == 0 and time.monotonic() >= deadline:
+                    return "搜索超时：超出执行预算，请缩小搜索范围。"
+                if needle in line.lower():
+                    if offset <= total_matches and len(results) < max_matches:
+                        start = max(0, i - 2)
+                        end = min(len(lines), i + 3)
+                        context = []
+                        for j in range(start, end):
+                            prefix = ">>> " if j == i else "    "
+                            context.append(f"{prefix}{j + 1:5d}: {_clip_line(lines[j])}")
+                        results.append(f"\n{display_path}:\n" + "\n".join(context))
+                    total_matches += 1
+                    if total_matches >= MAX_COUNTED_MATCHES:
+                        capped = True
+                        break
             if capped:
                 break
         return results, total_matches, capped
+
+    async def _search_python_regex_isolated(
+        self,
+        pattern: str,
+        candidates: list[tuple[str, str, str]],
+        offset: int,
+        max_matches: int,
+    ) -> tuple[list[str], int, bool] | str:
+        """在隔离子进程中运行 Python 正则匹配，超时后强杀子进程以保护主进程。"""
+        timeout_seconds = max(0.05, float(PYTHON_SEARCH_TIMEOUT_SECONDS))
+        if not candidates:
+            return [], 0, False
+        if not _REGEX_META_RE.search(pattern):
+            return await asyncio.to_thread(
+                self._search_python_literal_sync,
+                pattern, candidates, offset, max_matches, timeout_seconds,
+            )
+
+        payload = json.dumps({
+            "pattern": pattern,
+            "files": candidates,
+            "offset": offset,
+            "max_matches": max_matches,
+            "max_counted": MAX_COUNTED_MATCHES,
+            "max_line_chars": MAX_REGEX_LINE_CHARS,
+            "max_preview_chars": MAX_PREVIEW_LINE_CHARS,
+            "timeout_seconds": timeout_seconds,
+        }).encode("utf-8")
+
+        kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.DEVNULL,
+            "cwd": get_trusted_subprocess_cwd(),
+            "env": build_isolated_python_env(),
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-B", "-c", _PY_REGEX_SEARCH_WORKER, **kwargs
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(payload), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            return "搜索超时：正则表达式匹配超出执行预算，请简化表达式或缩小搜索范围。"
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            raise
+
+        if proc.returncode != 0 or not stdout:
+            return "Regex search worker failed."
+        try:
+            outcome = json.loads(stdout.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            return "Regex search worker returned invalid output."
+        if outcome.get("timeout"):
+            return "搜索超时：正则表达式匹配超出执行预算，请简化表达式或缩小搜索范围。"
+        if outcome.get("invalid_regex"):
+            return await asyncio.to_thread(
+                self._search_python_literal_sync,
+                pattern, candidates, offset, max_matches, timeout_seconds,
+            )
+        if outcome.get("error"):
+            return f"Invalid regex: {outcome['error']}"
+        return (
+            list(outcome.get("results") or []),
+            int(outcome.get("total_matches") or 0),
+            bool(outcome.get("capped")),
+        )
 
     async def execute(self, arguments: dict[str, Any], working_dir: str) -> ToolResult:
         pattern = arguments.get("pattern", "")
@@ -383,6 +614,12 @@ class SearchCodebaseTool(Tool):
 
         if not pattern:
             return ToolResult(success=False, output="", error="No pattern provided")
+        if len(pattern) > MAX_REGEX_PATTERN_CHARS:
+            return ToolResult(
+                success=False,
+                output="",
+                error=f"搜索模式过长（超过 {MAX_REGEX_PATTERN_CHARS} 字符），请缩短表达式。",
+            )
 
         resolved = _resolve_safe_path(search_path, working_dir)
         if isinstance(resolved, str):
@@ -398,7 +635,8 @@ class SearchCodebaseTool(Tool):
         capped = False
 
         try:
-            rg_bin = shutil.which("rg")
+            extra_untrusted = (base, path if path.is_dir() else path.parent)
+            rg_bin = _find_trusted_rg(working_dir, extra_untrusted)
             rg_outcome: Optional[tuple[list[str], int, bool]] = None
             if rg_bin:
                 use_rg = True
@@ -413,9 +651,11 @@ class SearchCodebaseTool(Tool):
             if rg_outcome is not None:
                 results, total_matches, capped = rg_outcome
             else:
-                py_outcome = await asyncio.to_thread(
-                    self._search_python_sync,
-                    pattern, path, base, file_pattern, offset, max_matches,
+                candidates = await asyncio.to_thread(
+                    self._collect_python_search_candidates, path, base, file_pattern
+                )
+                py_outcome = await self._search_python_regex_isolated(
+                    pattern, candidates, offset, max_matches
                 )
                 if isinstance(py_outcome, str):
                     return ToolResult(success=False, output="", error=py_outcome)

@@ -146,22 +146,24 @@ class WebErrorAndConfigConcurrencyTests(TestCase):
         self.client = TestClient(app, base_url="http://127.0.0.1:8765")
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
-        self.client.get("/api/auth/bootstrap?token=p0-test").raise_for_status()
+        auth = self.client.post("/api/auth/bootstrap", json={"token": "p0-test"})
+        auth.raise_for_status()
+        self.client.headers["Authorization"] = f"Bearer {auth.json()['session_token']}"
 
     def test_single_model_turn_error_is_emitted_over_websocket(self):
         async def fake_process(_content: str):
             self.state.session.last_error = "上游 API 返回 401"
             self.state.session.last_response = ""
 
+        ticket = self.client.post("/api/auth/ws-ticket").json()["ticket"]
         headers = {
             "host": "127.0.0.1:8765",
             "origin": "http://127.0.0.1:8765",
-            "cookie": "hydra_web_session=" + self.client.cookies.get("hydra_web_session"),
         }
         with (
             patch.object(self.state.session, "process_message", side_effect=fake_process),
             patch.object(self.state.session, "save_to_store", return_value=None),
-            self.client.websocket_connect("/ws/session", headers=headers) as ws,
+            self.client.websocket_connect(f"/ws/session?ticket={ticket}", headers=headers) as ws,
         ):
             ws.receive_json()
             ws.send_json({"type": "user_message", "content": "hi"})

@@ -512,3 +512,17 @@ test("app.js handles think menu force refresh, IME guard, ws state versioning, a
   assert.match(appJs, /if \(appState\.wsStateVersion === wsVerBefore\)/);
   assert.match(appJs, /const passivelyRunning = Boolean\(appState\.session\?\.running\) \|\| \/已有任务正在执行\/\.test\(ev\.message \|\| ""\);/);
 });
+
+test("app.js and index.html use origin-scoped bearer auth, ws tickets, and allow_insecure_http toggle", () => {
+  const appJs = fs.readFileSync(path.join(STATIC_DIR, "app.js"), "utf-8");
+  const html = fs.readFileSync(path.join(STATIC_DIR, "index.html"), "utf-8");
+
+  assert.match(appJs, /credentials:\s*"omit"/);
+  assert.match(appJs, /headers\.Authorization\s*=\s*`Bearer \$\{token\}`/);
+  assert.match(appJs, /sessionStorage\.getItem\(SESSION_TOKEN_STORAGE_KEY\)/);
+  assert.match(appJs, /apiFetch\("\/api\/auth\/ws-ticket",\s*\{\s*method:\s*"POST"\s*\}\)/);
+  assert.match(appJs, /\/ws\/session\?ticket=\$\{encodeURIComponent\(ticket\)\}/);
+  assert.match(appJs, /apiFetch\("\/api\/auth\/bootstrap",\s*\{\s*method:\s*"POST"/);
+  assert.match(appJs, /allow_insecure_http:\s*Boolean\(\$\("mAllowInsecureHttp"\)\?\.checked\)/);
+  assert.match(html, /id="mAllowInsecureHttp"/);
+});
