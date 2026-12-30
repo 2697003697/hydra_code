@@ -123,6 +123,37 @@ def _estimate_message_tokens(msg: Message) -> int:
     return count_tokens("\n".join(parts)) + 4
 
 
+def clip_tool_output(msg: Message, limit: int, *, recent: bool = False) -> str:
+    """在字符预算内保留工具输出头尾，以及落在预览中间的回读指引。"""
+    text = msg.content or ""
+    if len(text) <= limit:
+        return text
+    marker = "[工具输出已截断]" if recent else "\n...[已为控制上下文长度而截断]\n"
+    if limit <= len(marker):
+        return marker[:max(0, limit)]
+    available = limit - len(marker)
+    hint = ""
+    spill_path = msg.tool_metadata.get("spill_path")
+    if spill_path:
+        hint = f'\n[完整输出可用 read_file(file_path="{spill_path}", offset=1, limit=200) 回读]\n'
+    else:
+        # 兼容已在分页尾注之后拼接协作信息的历史结果。
+        before, sep, _ = text.rpartition("\n\n[新共享发现]\n")
+        if sep:
+            footer = before.rsplit("\n", 1)[-1]
+            if footer.startswith("[第 ") and "offset=" in footer and len(footer) <= 300:
+                hint = footer + "\n"
+    if len(hint) > available:
+        hint = ""
+    available -= len(hint)
+    tail = available // 2 if recent else min(300, available // 4)
+    # 小预算下按比例分配可能只保留半条分页提示。空间允许时，保留整行。
+    footer = text.rsplit("\n", 1)[-1]
+    if footer.startswith(("[第 ", "[共 ")) and "offset=" in footer and len(footer) <= min(300, available):
+        tail = max(tail, len(footer))
+    return text[:available - tail] + marker + hint + (text[-tail:] if tail else "")
+
+
 def guard_messages_for_window(
     messages: Sequence[Message],
     context_window: int,
@@ -144,11 +175,8 @@ def guard_messages_for_window(
     result = list(messages)
     tool_indices = [i for i, m in enumerate(result) if m.role == Role.TOOL]
     for i in tool_indices[:max(0, len(tool_indices) - keep_recent_tools)]:
-        content = result[i].content or ""
-        if len(content) > old_tool_limit:
-            result[i] = replace(
-                result[i], content=content[:old_tool_limit] + "\n...[已为控制上下文长度而截断]"
-            )
+        if len(result[i].content or "") > old_tool_limit:
+            result[i] = replace(result[i], content=clip_tool_output(result[i], old_tool_limit))
     last_user_idx = max(
         (i for i, m in enumerate(result) if m.role == Role.USER),
         default=0,
@@ -198,18 +226,14 @@ def guard_messages_for_window(
     remaining = budget - fixed
     if sum(_estimate_message_tokens(m) for m in outputs) <= remaining:
         return current
-    marker = "[工具输出已截断]"
 
     def shorten(msg: Message, limit: int) -> Message:
-        value = msg.content or ""
-        if len(value) <= limit + len(marker):
+        if len(msg.content or "") <= limit:
             return msg
-        head = limit // 2
-        tail = limit - head
-        content = value[:head] + marker + (value[-tail:] if tail else "")
-        return replace(msg, content=content)
+        return replace(msg, content=clip_tool_output(msg, limit, recent=True))
 
-    min_outputs = sum(_estimate_message_tokens(shorten(m, 0)) for m in outputs) if outputs else 0
+    minimum = len("[工具输出已截断]")
+    min_outputs = sum(_estimate_message_tokens(shorten(m, minimum)) for m in outputs)
     if not outputs or min_outputs > remaining:
         current = [replace(m, reasoning_content=None) if m.reasoning_content else m for m in current]
         fixed = sum(_estimate_message_tokens(m) for m in current if m.role != Role.TOOL)
@@ -218,7 +242,7 @@ def guard_messages_for_window(
             return current
         if not outputs or min_outputs > remaining:
             raise ValueError(f"当前任务和必要上下文超出模型上下文窗口（{window} tokens），请缩短输入或减少附件。")
-    lo, hi = 0, max(len(m.content or "") for m in outputs)
+    lo, hi = minimum, max(len(m.content or "") for m in outputs)
     while lo < hi:
         mid = (lo + hi + 1) // 2
         if sum(_estimate_message_tokens(shorten(m, mid)) for m in outputs) <= remaining:

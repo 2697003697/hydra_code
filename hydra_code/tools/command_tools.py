@@ -786,14 +786,17 @@ class CheckCommandTool(Tool):
         if not job_id:
             jobs = self.job_manager.list_jobs()
             if not jobs:
-                return ToolResult(True, "当前没有后台任务。")
+                return ToolResult(True, "当前没有后台任务。", metadata={"command_state": ()})
             lines = ["后台任务列表："]
             for j in jobs:
                 lines.append(
                     f"- {j['job_id']} | {j['status']} | 耗时 {j['elapsed_seconds']}s "
                     f"| 退出码: {j['exit_code']} | {j['command']}"
                 )
-            return ToolResult(True, "\n".join(lines))
+            states = tuple(
+                (j["job_id"], j["status"], j["total_chars"], j["exit_code"]) for j in jobs
+            )
+            return ToolResult(True, "\n".join(lines), metadata={"command_state": states})
 
         wait_seconds = arguments.get("wait_seconds") or 0
         tail_lines = arguments.get("tail_lines") or 80
@@ -810,7 +813,14 @@ class CheckCommandTool(Tool):
             f"| cursor: {status['cursor']}"
         )
         body = status["output"] or "（暂无新输出）"
-        return ToolResult(True, f"{header}\n{body}")
+        state = (job_id, status["status"], status["cursor"], status["exit_code"])
+        return ToolResult(
+            True, f"{header}\n{body}",
+            metadata={
+                "command_state": (state,),
+                "waiting": status["status"] == "running" and int(wait_seconds) > 0,
+            },
+        )
 
 
 class StopCommandTool(Tool):

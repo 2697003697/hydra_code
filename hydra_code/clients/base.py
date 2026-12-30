@@ -45,6 +45,8 @@ class Message:
     tool_call_id: Optional[str] = None
     usage: Optional[TokenUsage] = None
     tool_success: Optional[bool] = None  # 仅用于本地会话持久化与前端投影，不发往上游模型
+    # 本轮返回的行区间、文件版本和任务状态，只供本地编排使用，不写入会话或模型请求。
+    tool_metadata: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"role": self.role.value}

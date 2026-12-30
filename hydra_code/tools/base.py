@@ -211,10 +211,11 @@ class ToolResult:
 
     def to_message(self, call_id: str) -> Message:
         content = self.output if self.success else f"Error: {self.error or self.output}"
+        meta = self.metadata if isinstance(self.metadata, dict) else {}
         if len(content) > MAX_TOOL_OUTPUT_CHARS:
             total_chars = len(content)
             total_lines = content.count("\n") + 1
-            spill_path = self.metadata.get("spill_path") if isinstance(self.metadata, dict) else None
+            spill_path = meta.get("spill_path")
             if spill_path:
                 marker = (
                     f"\n\n... [输出共 {total_chars} 字符 / {total_lines} 行，中间已省略；"
@@ -231,7 +232,20 @@ class ToolResult:
             content=content,
             tool_call_id=call_id,
             tool_success=self.success,
+            tool_metadata={
+                key: meta[key]
+                for key in ("read_path", "read_range", "file_digest", "command_state", "waiting", "spill_path")
+                if key in meta
+            },
         )
+
+
+def tool_changed_workspace(name: str, result: ToolResult) -> bool:
+    """命令执行成功不代表文件有变更，读回时用文件指纹识别外部修改。"""
+    if not result.success:
+        return False
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+    return name in MUTATING_TOOLS and meta.get("changed") is not False
 
 
 class Tool(ABC):
@@ -627,7 +641,7 @@ class ToolRegistry:
     def _check_stale_file(self, call: ToolCall, working_dir: str) -> Optional[str]:
         return self._check_write_preconditions(call, working_dir)
 
-    def _update_snapshot_after_tool(self, call: ToolCall, working_dir: str) -> None:
+    def _update_snapshot_after_tool(self, call: ToolCall, working_dir: str, result: ToolResult) -> None:
         _, resolved = _resolve_target_path(call.arguments, working_dir)
         if resolved is None:
             return
@@ -637,6 +651,8 @@ class ToolRegistry:
             if fp is not None:
                 with self._state_lock:
                     self._read_snapshots[key] = fp
+                if isinstance(result.metadata, dict):
+                    result.metadata["file_digest"] = fp[2]
         elif call.name in ("delete_file", "move_file"):
             with self._state_lock:
                 self._read_snapshots.pop(key, None)
@@ -671,8 +687,9 @@ class ToolRegistry:
             else:
                 result = await tool.execute(call.arguments, working_dir)
             if result.success:
-                await asyncio.to_thread(self.checkpoints.mark_mutated, captured)
-                await asyncio.to_thread(self._update_snapshot_after_tool, call, working_dir)
+                if tool_changed_workspace(call.name, result):
+                    await asyncio.to_thread(self.checkpoints.mark_mutated, captured)
+                await asyncio.to_thread(self._update_snapshot_after_tool, call, working_dir, result)
             return result
 
         async with AsyncExitStack() as stack:
@@ -782,7 +799,7 @@ class ToolRegistry:
                 with use_extra_read_dir(self._spill_dir):
                     result = await tool.execute(call.arguments, working_dir)
                 if result.success:
-                    await asyncio.to_thread(self._update_snapshot_after_tool, call, working_dir)
+                    await asyncio.to_thread(self._update_snapshot_after_tool, call, working_dir, result)
             elif call.name == "run_command" and verified_argv is not None:
                 from .command_tools import RunCommandTool
 

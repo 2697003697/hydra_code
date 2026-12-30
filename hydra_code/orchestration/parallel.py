@@ -5,7 +5,7 @@
 
 import asyncio
 import json
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 from enum import Enum
@@ -13,13 +13,9 @@ from enum import Enum
 from rich.markup import escape
 
 from .leader import (
-    LEADER_CONTEXT_GUARD_CHARS,
-    LEADER_KEEP_RECENT_MSGS,
-    LEADER_TOOL_KEEP_CHARS,
-    LEADER_TOOL_TRUNCATE_AT,
+    LeaderCollaborator,
     RunRecord,
     _append_unique,
-    _estimate_message_chars,
     _format_run_ledger,
     _norm_rel_path,
     _normalize_target_files,
@@ -35,13 +31,18 @@ from .roles import ModelRole, ROLE_PROFILES
 from .state import CollaborationState
 from ..prompts import build_parallel_worker_system_prompt
 from ..tools.command_tools import get_shell_syntax_rules
-from .utils import clip_head_tail, extract_json as _extract_json, fit_model_request, is_within_target_files
+from .utils import (
+    clip_head_tail,
+    extract_json as _extract_json,
+    fit_model_request,
+    is_within_target_files,
+)
 from ..config import DEFAULT_CONTEXT_WINDOW
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..codebase.encoding import decode_preview
 from ..codebase.ignore import is_binary_file
 from ..tools import READ_ONLY_TOOLS, ToolRegistry, ToolResult
-from ..tools.base import _is_sensitive_file_path, is_readonly_command
+from ..tools.base import _is_sensitive_file_path, is_readonly_command, tool_changed_workspace
 from .. import stats
 from ..todo import TodoList, TaskStatus as TodoStatus
 from ..ui import console, ui
@@ -248,32 +249,11 @@ class ParallelCollaborator:
         return result
 
     @staticmethod
-    def _guard_messages(messages: list[Message]) -> list[Message]:
-        """未超过极高阈值时原样透传消息以保护前缀缓存，仅超限后做温和截断保底。"""
-        if sum(_estimate_message_chars(m) for m in messages) <= LEADER_CONTEXT_GUARD_CHARS:
-            return messages
-        result = list(messages)
-        keep_start = max(1, len(result) - LEADER_KEEP_RECENT_MSGS)
-        last_user_idx = max(
-            (i for i, m in enumerate(result) if m.role == Role.USER),
-            default=0,
-        )
-        for i in range(1, keep_start):
-            msg = result[i]
-            new_content = msg.content
-            if msg.role == Role.TOOL and len(new_content or "") > LEADER_TOOL_TRUNCATE_AT:
-                new_content = (
-                    (new_content or "")[:LEADER_TOOL_KEEP_CHARS]
-                    + "\n...[已为控制上下文长度而截断]"
-                )
-            strip_rc = msg.reasoning_content is not None and i < last_user_idx
-            if new_content != msg.content or strip_rc:
-                result[i] = replace(
-                    msg,
-                    content=new_content,
-                    reasoning_content=None if strip_rc else msg.reasoning_content,
-                )
-        return result
+    def _guard_messages(
+        messages: list[Message], *, context_window: Optional[int] = None
+    ) -> list[Message]:
+        """兼容显式预处理调用，发送请求时由 fit_model_request 一次性核算预算。"""
+        return LeaderCollaborator._prepare_leader_messages(messages, context_window=context_window)
 
     @staticmethod
     def _extract_error_tail(text: str, max_chars: int = 300) -> str:
@@ -373,6 +353,8 @@ class ParallelCollaborator:
                 if self.work_history is not None and cmd:
                     self.work_history.add_command(cmd)
         elif result.success:
+            if not tool_changed_workspace(tool_call.name, result):
+                return result
             meta = result.metadata if isinstance(result.metadata, dict) else {}
             is_created = bool(meta.get("created", True))
             actual_target = str(meta.get("target_path") or path)
@@ -994,17 +976,15 @@ class ParallelCollaborator:
                                 ["\n\n[新共享发现]"]
                                 + [f"- [{d.discoverer} | {d.discovery_type}] {d.content[:400]}" for d in peer_disc]
                             )
-                            if messages and messages[-1].role == Role.TOOL:
-                                messages[-1] = replace(messages[-1], content=(messages[-1].content or "") + sync_block)
-                            else:
-                                pending_nudge = (pending_nudge + "\n" + sync_block) if pending_nudge else sync_block.strip()
+                            # 将发现作为单独的上下文提供，避免覆盖工具结果结尾的分页和回读提示。
+                            messages.append(Message(role=Role.USER, content=sync_block.strip()))
 
                 record.steps_used += 1
                 step_msg = f"步骤 {i+1}/{max_iterations}"
                 if monitor:
                     monitor.update_task(module.name, step_msg)
 
-                req_messages = self._guard_messages(messages)
+                req_messages = messages
                 if pending_nudge:
                     req_messages = list(req_messages) + [Message(role=Role.USER, content=pending_nudge)]
                     pending_nudge = None
@@ -1112,7 +1092,7 @@ class ParallelCollaborator:
                         if result.success:
                             any_succeeded = True
                             had_successful_tool = True
-                            if tool_call.name in _WRITE_GUARD_TOOLS:
+                            if tool_changed_workspace(tool_call.name, result):
                                 any_mutated = True
                         messages.append(result.to_message(tool_call.id))
 
@@ -1120,6 +1100,7 @@ class ParallelCollaborator:
                     response.tool_calls,
                     any_succeeded=any_succeeded,
                     any_mutated=any_mutated,
+                    tool_messages=messages[-len(response.tool_calls):],
                 )
                 if action == "warn":
                     pending_nudge = build_loop_warning_message(reason, allow_ask_user=False)
@@ -1229,7 +1210,7 @@ class ParallelCollaborator:
         for i in range(max_iterations):
             repair_record.steps_used += 1
             console.print(f"- {module.name}: 修复步骤 {i+1}/{max_iterations}", style="dim", markup=False)
-            req_messages = self._guard_messages(messages)
+            req_messages = messages
             if pending_nudge:
                 req_messages = list(req_messages) + [Message(role=Role.USER, content=pending_nudge)]
                 pending_nudge = None
@@ -1263,7 +1244,7 @@ class ParallelCollaborator:
                 if result.success:
                     any_succeeded = True
                     had_successful_tool = True
-                    if tool_call.name in _WRITE_GUARD_TOOLS:
+                    if tool_changed_workspace(tool_call.name, result):
                         any_mutated = True
                 messages.append(result.to_message(tool_call.id))
 
@@ -1271,6 +1252,7 @@ class ParallelCollaborator:
                 response.tool_calls,
                 any_succeeded=any_succeeded,
                 any_mutated=any_mutated,
+                tool_messages=messages[-len(response.tool_calls):],
             )
             if action == "warn":
                 pending_nudge = build_loop_warning_message(reason, allow_ask_user=False)
@@ -1544,7 +1526,7 @@ Worker 汇报:
             for i in range(max_iterations):
                 integration_record.steps_used += 1
                 console.print(f"- 整合步骤 {i+1}/{max_iterations}", style="dim", markup=False)
-                req_messages = self._guard_messages(messages)
+                req_messages = messages
                 if pending_nudge:
                     req_messages = list(req_messages) + [Message(role=Role.USER, content=pending_nudge)]
                     pending_nudge = None
@@ -1570,7 +1552,7 @@ Worker 汇报:
                     if result.success:
                         any_succeeded = True
                         had_successful_tool = True
-                        if tool_call.name in _WRITE_GUARD_TOOLS:
+                        if tool_changed_workspace(tool_call.name, result):
                             any_mutated = True
                     messages.append(result.to_message(tool_call.id))
 
@@ -1578,6 +1560,7 @@ Worker 汇报:
                     response.tool_calls,
                     any_succeeded=any_succeeded,
                     any_mutated=any_mutated,
+                    tool_messages=messages[-len(response.tool_calls):],
                 )
                 if action == "warn":
                     pending_nudge = build_loop_warning_message(reason, allow_ask_user=False)

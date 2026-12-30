@@ -2,7 +2,7 @@
 Hydra Code - 动态多模型 AI 编程助手。
 """
 
-__version__ = "2.4.4"
+__version__ = "2.4.5"
 
 from .ui import ui, HydraUI
 

@@ -49,21 +49,11 @@ from .prompts import (
 )
 from . import session_store
 from .tools import READ_ONLY_TOOLS
+from .tools.base import tool_changed_workspace
 from .tools.command_tools import get_shell_syntax_rules
 from .ui import console, ui
 
-HISTORY_CHAR_BUDGET = 24000
-TOOL_RESULT_LIMIT = 2000
-KEEP_FULL_TOOL_RESULTS = 6
 COMPACT_TRANSCRIPT_LIMIT = 32000
-_MUTATING_TOOLS = frozenset({
-    "write_file",
-    "edit_file",
-    "delete_file",
-    "move_file",
-    "copy_file",
-    "create_directory",
-})
 
 
 def _format_compact_user_text(text: str, limit: int = 3000) -> str:
@@ -696,6 +686,7 @@ class ChatSession:
                         response.tool_calls,
                         any_succeeded=any_succeeded,
                         any_mutated=False,
+                        tool_messages=messages[-len(response.tool_calls):],
                     )
                     if action == "warn":
                         pending_nudge = build_loop_warning_message(reason, allow_ask_user=True)
@@ -1002,6 +993,7 @@ class ChatSession:
                     response.tool_calls,
                     any_succeeded=any_succeeded,
                     any_mutated=any_mutated,
+                    tool_messages=self.messages[-len(response.tool_calls):],
                 )
                 if action == "warn":
                     console.print(f"[yellow]检测到疑似循环/停滞，已提示模型调整策略：{reason}[/yellow]")
@@ -1153,11 +1145,6 @@ class ChatSession:
             current.extend(transient_messages)
         if pending_nudge:
             current.append(Message(role=Role.USER, content=pending_nudge))
-        tool_positions = [i for i, m in enumerate(current) if m.role == Role.TOOL]
-        for i in tool_positions[:-KEEP_FULL_TOOL_RESULTS]:
-            content = current[i].content or ""
-            if len(content) > TOOL_RESULT_LIMIT:
-                current[i] = replace(current[i], content=content[:TOOL_RESULT_LIMIT] + "\n...[已截断]")
 
         turns: list[list[Message]] = []
         for m in history:
@@ -1196,7 +1183,7 @@ class ChatSession:
                     system = [replace(system[0], content=(system[0].content or "") + summary_block)]
 
         prepared = system + history_msgs + current
-        if tool_positions:
+        if any(m.role == Role.TOOL for m in current):
             return guard_messages_for_window(
                 prepared, self.config.get_role_context_window(self.mode),
                 task_index=len(system) + len(history_msgs), tool_tokens=tool_tokens,
@@ -1216,14 +1203,14 @@ class ChatSession:
                 self._turn_code_mutated_since_last_cmd = False
             if result.success:
                 any_succeeded = True
-                if tool_call.name in _MUTATING_TOOLS:
-                    any_mutated = True
+                changed = tool_changed_workspace(tool_call.name, result)
+                any_mutated |= changed
                 args = tool_call.arguments
                 path = args.get("file_path") or args.get("path") or args.get("destination", "")
                 meta = result.metadata if isinstance(result.metadata, dict) else {}
                 is_created = bool(meta.get("created", True))
                 actual_target = str(meta.get("target_path") or path)
-                if tool_call.name == "write_file":
+                if tool_call.name == "write_file" and changed:
                     if path and is_code_file(path):
                         self._turn_mutated_code_files.append(path)
                         self._turn_code_mutated_since_last_cmd = True
@@ -1235,7 +1222,7 @@ class ChatSession:
                         self.work_history.add_file_modified(path)
                         if path and path not in self.memory.files_modified:
                             self.memory.files_modified.append(path)
-                elif tool_call.name == "edit_file":
+                elif tool_call.name == "edit_file" and changed:
                     if path and is_code_file(path):
                         self._turn_mutated_code_files.append(path)
                         self._turn_code_mutated_since_last_cmd = True

@@ -33,9 +33,13 @@ class ErrorPropagationTests(IsolatedAsyncioTestCase):
         workdir = TemporaryDirectory()
         self.addCleanup(workdir.cleanup)
         self.root = Path(workdir.name)
-        env = patch.dict(os.environ, {"HYDRA_HOME": str(self.root / ".hydra-home")})
-        env.start()
-        self.addCleanup(env.stop)
+        # 仅恢复本测试修改的变量。Windows 上重建整个环境会让子进程丢失空值的 Git 配置。
+        old_home = os.environ.get("HYDRA_HOME")
+        os.environ["HYDRA_HOME"] = str(self.root / ".hydra-home")
+        if old_home is None:
+            self.addCleanup(os.environ.pop, "HYDRA_HOME", None)
+        else:
+            self.addCleanup(os.environ.__setitem__, "HYDRA_HOME", old_home)
         enc = patch("hydra_code.memory._get_encoder")
         enc.start().return_value.encode.side_effect = list
         self.addCleanup(enc.stop)

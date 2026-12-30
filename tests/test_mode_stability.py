@@ -260,11 +260,12 @@ class AutoModeTests(StabilityBase):
 
 class TokenCountTests(TestCase):
     def test_encoder_failure_is_cached_and_falls_back(self):
-        self.addCleanup(setattr, memory_module, "_encoder", None)
-        self.addCleanup(setattr, memory_module, "_encoder_failed", False)
-        memory_module._encoder = None
-        memory_module._encoder_failed = False
-        with patch.object(memory_module.tiktoken, "get_encoding", side_effect=RuntimeError("offline")) as get:
+        with (
+            patch.object(memory_module, "_encoder", None),
+            patch.object(memory_module, "_encoder_failed", False),
+            patch.object(memory_module, "_has_local_cl100k_cache", return_value=True),
+            patch.object(memory_module.tiktoken, "get_encoding", side_effect=RuntimeError("offline")) as get,
+        ):
             self.assertEqual(memory_module.count_tokens("abcdef"), 3)
             self.assertEqual(memory_module.count_tokens("xy"), 1)
             self.assertEqual(memory_module.count_tokens(""), 0)

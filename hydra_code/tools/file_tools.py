@@ -5,6 +5,7 @@
 import asyncio
 import codecs
 import difflib
+import hashlib
 import os
 import re
 import threading
@@ -76,9 +77,13 @@ def unregister_extra_read_dir(path: Path) -> None:
 
 def _atomic_write_text(
     path: Path, content: str, encoding: str = "utf-8", *, guard: Optional[FileWriteGuard] = None
-) -> None:
-    """先在内存中编码再经同目录临时文件原子替换目标，防止写失败截断旧文件。"""
+) -> bool:
+    """先在内存中编码再经同目录临时文件原子替换目标，返回是否执行了实际写入。"""
     data = content.encode(encoding)
+    if guard and guard.digest is not None and hashlib.sha256(data).hexdigest() == guard.digest:
+        # 同内容重写也要复核审批时的快照，但无需替换文件或改变时间戳。
+        guard.verify(path)
+        return False
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
     try:
@@ -89,6 +94,7 @@ def _atomic_write_text(
         if guard:
             guard.verify(path)
         os.replace(tmp_path, path)
+        return True
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -314,6 +320,8 @@ class ReadFileTool(Tool):
                 lines_capped = False
                 selected_lines = []
                 used_chars = 0
+                previous_start = 0
+                previous_chars = 0
                 budget_stopped = False
                 file_size = path.stat().st_size
                 try:
@@ -336,25 +344,31 @@ class ReadFileTool(Tool):
                                         break
                                     raw_len += len(extra)
                             total_lines = i + 1
-                            if i >= start and i < end:
-                                if raw_len > MAX_LINE_CHARS:
-                                    newline = "\n" if ended else ""
-                                    display_line = (
-                                        f"{chunk[:MAX_LINE_CHARS]}...[该行共 {raw_len} 字符，已截断]{newline}"
-                                    )
-                                else:
-                                    display_line = chunk
-
-                                formatted_line = f"{i + 1:6d}\t{display_line}"
-                                if selected_lines and used_chars + len(formatted_line) > MAX_READ_OUTPUT_CHARS:
-                                    budget_stopped = True
-                                    i += 1
-                                    break
-
-                                selected_lines.append((i, formatted_line))
-                                used_chars += len(formatted_line)
-                            elif i >= end:
+                            if i >= end:
                                 break
+                            if raw_len > MAX_LINE_CHARS:
+                                newline = "\n" if ended else ""
+                                display_line = (
+                                    f"{chunk[:MAX_LINE_CHARS]}...[该行共 {raw_len} 字符，已截断]{newline}"
+                                )
+                            else:
+                                display_line = chunk
+
+                            prefix = f"{i + 1:6d}\t"
+                            line_chars = len(prefix) + len(display_line)
+                            if i < start:
+                                # 跳过前文时按相同的行数和字符预算重建页界，无需重新读取文件。
+                                if i - previous_start >= limit or previous_chars + line_chars > MAX_READ_OUTPUT_CHARS:
+                                    previous_start = i
+                                    previous_chars = 0
+                                previous_chars += line_chars
+                            elif selected_lines and used_chars + line_chars > MAX_READ_OUTPUT_CHARS:
+                                budget_stopped = True
+                                i += 1
+                                break
+                            else:
+                                selected_lines.append((i, prefix + display_line))
+                                used_chars += line_chars
                             i += 1
                         if i >= end or budget_stopped:
                             if file_size <= MAX_COUNTED_BYTES:
@@ -384,7 +398,7 @@ class ReadFileTool(Tool):
 
             next_offset = start + len(selected_lines) + 1
             has_more = budget_stopped or lines_capped or (end < total_lines)
-            has_prev = start > 0
+            has_prev = start > 0 and total_lines > 0
 
             output = "".join(formatted for _, formatted in selected_lines)
             total_label = f"{total_lines}+" if lines_capped else str(total_lines)
@@ -398,13 +412,20 @@ class ReadFileTool(Tool):
             elif used_encoding not in ("utf-8", "utf-8-sig"):
                 info_parts.append(f"编码: {used_encoding}")
             if has_prev:
-                info_parts.append(f"上一页: offset={max(1, offset - limit)}")
+                info_parts.append(f"上一页: offset={previous_start + 1}")
             if has_more:
                 info_parts.append(f"下一页: offset={next_offset}")
 
             output += f"\n\n[{', '.join(info_parts)}]"
 
-            return ToolResult(success=True, output=output)
+            return ToolResult(
+                success=True,
+                output=output,
+                metadata={
+                    "read_path": str(path),
+                    "read_range": (start + 1, next_offset - 1) if selected_lines else (0, 0),
+                },
+            )
         except PermissionError:
             return ToolResult(
                 success=False,
@@ -485,12 +506,12 @@ class WriteFileTool(FileWriteTool):
 
         try:
             existed_before = path.exists()
-            _atomic_write_text(path, content, guard=guard)
+            changed = _atomic_write_text(path, content, guard=guard)
 
             return ToolResult(
                 success=True,
-                output=f"Successfully wrote to file: {path}",
-                metadata={"created": not existed_before},
+                output=f"Successfully wrote to file: {path}" if changed else f"File unchanged: {path}",
+                metadata={"created": not existed_before, "changed": changed},
             )
         except PermissionError:
             return ToolResult(
@@ -835,7 +856,9 @@ class EditFileTool(FileWriteTool):
                     spans.append(f"第 {s_line} 行" if s_line == e_line else f"第 {s_line}-{e_line} 行")
                 working_content = updated
 
-            _atomic_write_text(path, bom + working_content, encoding=encoding, guard=guard)
+            changed = _atomic_write_text(path, bom + working_content, encoding=encoding, guard=guard)
+            if not changed:
+                return ToolResult(True, f"File unchanged: {path}", metadata={"changed": False})
             span_note = f"（约 {', '.join(spans[:4])}{' 等' if len(spans) > 4 else ''}）" if spans else ""
 
             if is_batch:
@@ -1115,8 +1138,13 @@ class CreateDirectoryTool(Tool):
         path = resolved
 
         try:
-            path.mkdir(parents=True, exist_ok=True)
-            return ToolResult(success=True, output=f"Successfully created directory: {path}")
+            try:
+                path.mkdir(parents=True)
+            except FileExistsError:
+                if not path.is_dir():
+                    raise
+                return ToolResult(True, f"Directory already exists: {path}", metadata={"changed": False})
+            return ToolResult(True, f"Successfully created directory: {path}", metadata={"changed": True})
         except PermissionError:
             return ToolResult(
                 success=False,

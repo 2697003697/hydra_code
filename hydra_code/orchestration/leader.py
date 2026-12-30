@@ -24,6 +24,7 @@ from .loop_guard import (
 from .roles import ModelRole, ROLE_PROFILES
 from .utils import (
     clip_head_tail,
+    clip_tool_output,
     fit_model_request,
     guard_messages_for_window,
     is_within_target_files,
@@ -32,7 +33,7 @@ from .utils import (
 from ..config import DEFAULT_CONTEXT_WINDOW
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..tools import ToolRegistry, ToolResult
-from ..tools.base import READ_ONLY_TOOLS as BASE_READ_ONLY_TOOLS, is_readonly_command
+from ..tools.base import READ_ONLY_TOOLS as BASE_READ_ONLY_TOOLS, is_readonly_command, tool_changed_workspace
 from ..prompts import build_leader_system_prompt, build_worker_system_prompt
 from ..tools.command_tools import get_shell_syntax_rules
 from ..ui import emit_runtime_log, ui
@@ -472,12 +473,13 @@ class LeaderCollaborator:
             return single
         return single[: max_chars - 3] + "..."
 
+    @staticmethod
     def _prepare_leader_messages(
-        self, messages: list[Message], *, context_window: Optional[int] = None
+        messages: list[Message], *, context_window: Optional[int] = None
     ) -> list[Message]:
-        """预先缩短特大历史结果，随后在调用前按各角色的实际窗口核算预算。"""
+        """按执行角色实际窗口裁剪历史；未显式传窗口时保留 60k 字符兜底。"""
         if context_window is not None:
-            messages = guard_messages_for_window(messages, context_window, task_index=1)
+            return guard_messages_for_window(messages, context_window, task_index=1)
         total_chars = sum(_estimate_message_chars(m) for m in messages)
         if total_chars <= LEADER_CONTEXT_GUARD_CHARS:
             return messages
@@ -492,10 +494,7 @@ class LeaderCollaborator:
             msg = result[i]
             new_content = msg.content
             if msg.role == Role.TOOL and len(new_content or "") > LEADER_TOOL_TRUNCATE_AT:
-                new_content = (
-                    (new_content or "")[:LEADER_TOOL_KEEP_CHARS]
-                    + "\n...[已为控制上下文长度而截断]"
-                )
+                new_content = clip_tool_output(msg, LEADER_TOOL_KEEP_CHARS)
             # 仅清理前序用户轮次的 reasoning_content，保留当前活跃轮次以满足 DeepSeek 思考通道校验
             strip_rc = msg.reasoning_content is not None and i < last_user_idx
             if new_content != msg.content or strip_rc:
@@ -652,10 +651,9 @@ class LeaderCollaborator:
                 monitor.add_log(round_log)
 
                 tools = self._build_leader_tools(wrap_up_only=wrapping_up)
-                prepared_messages = self._prepare_leader_messages(messages)
-
                 try:
-                    response = await self._call_agent(leader_agent, prepared_messages, tools, monitor)
+                    # _call_agent 在异常处理范围内按角色窗口及完整工具定义统一核算预算。
+                    response = await self._call_agent(leader_agent, messages, tools, monitor)
                 except Exception as e:
                     err_text = str(e).strip() or type(e).__name__
                     monitor.set_phase("Leader 调用失败")
@@ -732,6 +730,7 @@ class LeaderCollaborator:
                         response.tool_calls,
                         any_succeeded=turn_meta["any_succeeded"],
                         any_mutated=turn_meta["any_mutated"],
+                        tool_messages=tool_messages,
                     )
                     if action == "warn":
                         monitor.add_log(f"环路预警：{reason}")
@@ -963,10 +962,10 @@ class LeaderCollaborator:
                 )
             elif tool_name == "take_over":
                 reason = str(args.get("reason") or "").strip() or "Leader 接管执行"
+                any_mutated |= not self._taken_over
                 self._taken_over = True
                 self._take_over_reason = reason
                 any_succeeded = True
-                any_mutated = True
                 monitor.add_log(f"Leader 接管执行：{reason}")
                 monitor.set_phase(f"第 {step} 轮：Leader 接管中")
                 results_by_id[tc.id] = Message(
@@ -986,6 +985,7 @@ class LeaderCollaborator:
                 )
             elif tool_name == "review_task" and self.workers:
                 target_id = args.get("task_id")
+                was_reviewed = target_id in self.tasks and self.tasks[target_id].status == "reviewed"
                 result_content = await self._handle_review(args, step, monitor)
                 if (
                     not result_content.startswith("Error:")
@@ -995,7 +995,7 @@ class LeaderCollaborator:
                     reviewed_status = self.tasks[target_id].status
                     if reviewed_status == "reviewed":
                         any_succeeded = True
-                        any_mutated = True
+                        any_mutated |= not was_reviewed
                     elif reviewed_status == "completed":
                         any_succeeded = True
                 results_by_id[tc.id] = Message(
@@ -1332,6 +1332,10 @@ class LeaderCollaborator:
         error_text = result.error or ""
         denied = (not result.success) and ("denied by user" in error_text.lower())
 
+        changed = tool_changed_workspace(tool_call.name, result)
+        if changed:
+            self._mutation_count += 1
+
         if tool_call.name == "run_command":
             status = "denied" if denied else ("ok" if result.success else "failed")
             short_cmd = cmd[:80] + ("..." if len(cmd) > 80 else "")
@@ -1344,16 +1348,14 @@ class LeaderCollaborator:
                     record.last_error_detail = self._extract_error_tail(result.error or result.output)
             if result.success:
                 _append_unique(self._shared_changes, f"[{role}] 命令 `{short_cmd}` ({status})")
-                if not is_readonly_command(cmd):
-                    self._mutation_count += 1
                 if self.work_history is not None and cmd:
                     self.work_history.add_command(cmd)
         elif result.success:
+            if not changed:
+                return result
             meta = result.metadata if isinstance(result.metadata, dict) else {}
             is_created = bool(meta.get("created", True))
             actual_target = str(meta.get("target_path") or path)
-            if tool_call.name in _WRITE_GUARD_TOOLS:
-                self._mutation_count += 1
             if tool_call.name == "write_file" and path:
                 if record is not None:
                     _append_unique(record.files_created if is_created else record.files_modified, path)
@@ -1467,6 +1469,7 @@ class LeaderCollaborator:
         allowed_writes = task.target_files if (enforce_target_files and task.target_files) else None
         last_content = ""
         had_successful_tool = False
+        worker_loop_detector = LoopDetector()
 
         for _ in range(MAX_WORKER_STEPS):
             record.steps_used += 1
@@ -1550,6 +1553,8 @@ class LeaderCollaborator:
                 return formatted
 
             messages.append(response)
+            turn_succeeded = False
+            turn_mutated = False
             for tool_call in response.tool_calls:
                 if monitor:
                     monitor.update_task(task_id, "running", detail=f"执行 {tool_call.name}")
@@ -1561,7 +1566,51 @@ class LeaderCollaborator:
                 )
                 if result.success:
                     had_successful_tool = True
+                    turn_succeeded = True
+                    turn_mutated |= tool_changed_workspace(tool_call.name, result)
                 messages.append(result.to_message(tool_call.id))
+
+            action, reason = worker_loop_detector.record_turn(
+                response.tool_calls,
+                any_succeeded=turn_succeeded,
+                any_mutated=turn_mutated,
+                tool_messages=messages[-len(response.tool_calls):],
+            )
+            if action == "warn":
+                messages.append(Message(
+                    role=Role.USER,
+                    content=build_loop_warning_message(reason, allow_ask_user=False),
+                ))
+                emit_runtime_log(
+                    f"Worker {worker_agent.role.value} 执行 {task_id} 触发环路预警：{reason}",
+                    level="warn",
+                    category="worker",
+                    role=worker_agent.role.value,
+                    task_id=task_id,
+                )
+            elif action == "halt":
+                err_text = f"检测到循环或停滞：{reason}"
+                brief = self._format_error_brief(err_text, 64)
+                task.status = "failed"
+                record.error = err_text
+                task.last_raw_report = last_content or err_text
+                task.history.append(record)
+                if monitor:
+                    monitor.update_task(task_id, "failed", detail=f"循环停滞: {brief}")
+                    monitor.add_log(
+                        f"{task_id}（{worker_agent.role.value}）循环停滞：{self._format_error_brief(err_text, 200)}"
+                    )
+                emit_runtime_log(
+                    f"Worker {worker_agent.role.value} 执行 {task_id} 循环停滞：{brief}",
+                    level="warn",
+                    category="worker",
+                    role=worker_agent.role.value,
+                    task_id=task_id,
+                    detail=err_text,
+                )
+                formatted = self._format_worker_return(task, record, err_text)
+                task.result = formatted
+                return formatted
 
         task.status = "failed"
         record.hit_max_steps = True

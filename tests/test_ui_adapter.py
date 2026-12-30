@@ -251,3 +251,42 @@ class UIAdapterTests(unittest.IsolatedAsyncioTestCase):
         p_tasks = {t["name"]: t["status"] for t in p_end_ev["monitor"]["tasks"]}
         self.assertEqual(p_tasks["m1"], "失败：执行中断")
         self.assertEqual(p_tasks["m2"], "已完成")
+
+    async def test_read_file_log_includes_range_and_loop_monitor_log_is_warn(self):
+        adapter = WebUIAdapter()
+        with use_ui(adapter):
+            ui.print_tool_start(
+                "read_file",
+                {"file_path": "js/ai.js", "offset": 180, "limit": 200},
+                role="opus",
+                call_id="rf-1",
+            )
+            mon = ui.create_leader_monitor("opus", None)
+            with ui.live_monitor(mon):
+                mon.add_log("task_1（fast）循环停滞：重复执行了 4 步循环")
+
+        events = _drain(adapter.queue)
+        tool_start = next(e for e in events if e["type"] == "tool_start" and e["call_id"] == "rf-1")
+        self.assertEqual(tool_start["target"], "js/ai.js")
+        log_entries = [e["entry"] for e in events if e["type"] == "log_entry"]
+        read_log = next(entry for entry in log_entries if entry["category"] == "tool")
+        self.assertIn("js/ai.js (offset=180, limit=200)", read_log["message"])
+        loop_log = next(entry for entry in log_entries if "循环停滞" in entry["message"])
+        self.assertEqual(loop_log["level"], "warn")
+
+    async def test_search_and_poll_logs_keep_ranges_and_ids_without_changing_target(self):
+        adapter = WebUIAdapter()
+        long_path = "subdir/" * 32
+        adapter.print_tool_start("search_code", {
+            "path": long_path, "offset": 0, "max_matches": 50, "pattern": "key",
+        })
+        adapter.print_tool_start("check_command", {"job_id": "job_1", "wait_seconds": 5, "since": 0})
+        adapter.print_tool_start("check_command", {"job_id": "job_2", "tail_lines": 25})
+        events = _drain(adapter.queue)
+        logs = [event["entry"] for event in events if event["type"] == "log_entry"]
+        targets = [event["target"] for event in events if event["type"] == "tool_start"]
+        self.assertEqual(targets, [long_path, "", ""])
+        self.assertIn("offset=0, max_matches=50", logs[0]["message"])
+        self.assertIn(long_path, logs[0]["detail"])
+        self.assertIn("job_id=job_1, since=0, wait_seconds=5", logs[1]["message"])
+        self.assertIn("job_id=job_2, tail_lines=25", logs[2]["message"])

@@ -33,6 +33,7 @@ from ..prompts import (
 )
 from ..reasoning import use_reasoning_effort_override
 from ..tools import ToolRegistry, get_default_tools
+from ..tools.base import tool_changed_workspace
 from ..tools.command_tools import get_shell_syntax_rules
 from .. import stats
 from ..ui import console, emit_runtime_log, ui
@@ -607,9 +608,6 @@ class DynamicCoordinator:
         mutated_code_files: list[str] = []
         code_mutated_since_last_cmd = False
         verification_nudged = False
-        mutating_tools = frozenset({
-            "write_file", "edit_file", "delete_file", "move_file", "copy_file", "create_directory",
-        })
 
         while max_limit is None or step < max_limit or wrapping_up:
             step += 1
@@ -674,14 +672,14 @@ class DynamicCoordinator:
                 if result.success:
                     any_succeeded = True
                     had_successful_tool = True
-                    if tool_call.name in mutating_tools:
-                        any_mutated = True
+                    changed = tool_changed_workspace(tool_call.name, result)
+                    any_mutated |= changed
                     args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
                     path = args.get("file_path") or args.get("path") or args.get("destination", "")
                     meta = result.metadata if isinstance(result.metadata, dict) else {}
                     is_created = bool(meta.get("created", True))
                     actual_target = str(meta.get("target_path") or path)
-                    if tool_call.name == "write_file":
+                    if tool_call.name == "write_file" and changed:
                         if path and is_code_file(path):
                             mutated_code_files.append(path)
                             code_mutated_since_last_cmd = True
@@ -695,7 +693,7 @@ class DynamicCoordinator:
                                 self.work_history.add_file_modified(path)
                             if memory is not None and hasattr(memory, "files_modified") and path and path not in memory.files_modified:
                                 memory.files_modified.append(path)
-                    elif tool_call.name == "edit_file":
+                    elif tool_call.name == "edit_file" and changed:
                         if path and is_code_file(path):
                             mutated_code_files.append(path)
                             code_mutated_since_last_cmd = True
@@ -726,6 +724,7 @@ class DynamicCoordinator:
                 response.tool_calls,
                 any_succeeded=any_succeeded,
                 any_mutated=any_mutated,
+                tool_messages=messages[-len(response.tool_calls):],
             )
             if action == "warn":
                 console.print(f"[yellow]检测到疑似循环/停滞，已提示模型调整策略：{reason}[/yellow]")

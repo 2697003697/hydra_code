@@ -19,13 +19,18 @@ _ALLOWED_PLAN_ACTIONS = frozenset({"execute", "revise", "cancel"})
 _ALLOWED_LOG_LEVELS = frozenset({"debug", "info", "warn", "error"})
 _ALLOWED_LOG_CATEGORIES = frozenset({"routing", "llm", "leader", "worker", "tool", "system"})
 _MAX_LOG_DETAIL_CHARS = 4000
+_TOOL_LOG_ARGS = {
+    "read_file": ("offset", "limit"),
+    "search_code": ("offset", "max_matches"),
+    "check_command": ("job_id", "since", "wait_seconds", "tail_lines"),
+}
 
 
 def _infer_monitor_log_level(message: str) -> str:
     text = str(message or "")
     if any(k in text for k in ("失败", "异常", "出错", "错误", "中断")):
         return "error"
-    if any(k in text for k in ("预警", "降级", "重试", "串行", "超时", "上限")):
+    if any(k in text for k in ("预警", "降级", "重试", "串行", "超时", "上限", "停滞", "循环", "中止")):
         return "warn"
     return "info"
 
@@ -483,12 +488,22 @@ class WebUIAdapter:
             "",
         )
         target_str = str(target)
+        params = ", ".join(
+            f"{key}={args[key]}" for key in _TOOL_LOG_ARGS.get(tool_name, ())
+            if args.get(key) is not None
+        )
+        suffix = f" ({params})" if params and target_str else params
+        log_target = target_str + suffix
+        # 路径很长时先缩短路径，仍在日志列表中显示翻页位置。
+        preview = log_target[:160]
+        if len(log_target) > 160 and suffix and len(suffix) < 157:
+            preview = target_str[:157 - len(suffix)] + "..." + suffix
         # 监控面板活跃时主时间线隐去参数，但专属日志看板仍保留目标路径/命令便于排障
         self.emit_log(
-            f"调用工具 {tool_name}" + (f"：{target_str[:120]}" if target_str else ""),
+            f"调用工具 {tool_name}" + (f"：{preview}" if preview else ""),
             category="tool",
             role=role,
-            detail=target_str if len(target_str) > 120 else "",
+            detail=log_target if len(log_target) > 160 else "",
         )
         if self.is_monitor_active:
             self.log_monitor(f"{prefix}执行 {tool_name}")
