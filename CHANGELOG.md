@@ -2,6 +2,25 @@
 
 所有重要变更将在此文件中记录。
 
+## [2.4.4] - 2026-12-30
+
+### Leader 委派韧性、模型协议自愈与 256k 默认窗口
+
+- 默认上下文窗口统一为 256k（`DEFAULT_CONTEXT_WINDOW = 256_000`）：`infer_context_window()` 对任意未显式配置 `context_window` 的模型默认返回 `256_000`，优先级保持“角色覆盖 > 模型配置 > 默认 256k”；同步更新各编排器回退值及 Web 模型表单占位提示（`hydra_code/config.py`、`hydra_code/orchestration/{coordinator,leader,parallel,utils}.py`、`hydra_code/web/static/index.html`）。
+- OpenAI 兼容客户端增强与 400 自愈（`hydra_code/clients/openai_compatible.py`、`hydra_code/reasoning.py`、`hydra_code/tools/command_tools.py`、`hydra_code/web/static/app.js`）：兼容 `delta.reasoning` 与 `delta is None` 分片；扩充 400 思考/温度参数剥离，并新增一次性消息结构自愈（按服务端报错补齐或剥离 `reasoning_content`，或为 `assistant(tool_calls)` 补齐 `content: ""`）；重试超时上限改为累计退避等待时长，补齐 `httpx.ReadError`/`WriteError`/`PoolTimeout`/`ProtocolError`/HTTP `408` 重试并支持流式中途安全重试；`infer_reasoning_preset` 增加 `gpt-6` 前缀识别；补全 `check_command` Schema 的 `"required": []`；日志输出增加密钥脱敏。
+- Leader/Worker 失败可见性与当前轮思考链保护（`hydra_code/orchestration/{leader,utils,parallel,coordinator}.py`）：窗口裁剪与消息准备保护 `last_user_idx` 之后的当前轮 `reasoning_content`（仅在紧急溢出且截断工具结果仍超限时释放）；Worker 流式回调标记 `_retry_safe`；Worker/委派/审查异常在监控看板与日志中保留 `调用异常: <brief>` / `委派异常: <brief>` / `执行异常: <brief>` 与完整错误详情，不再被空 `detail` 覆盖。
+
+### Web 实时日志专属看板与历史会话管理
+
+- 新增右侧可折叠/可拖拽调宽的实时日志专属看板（`Alt+L` 或顶栏「实时日志」按钮，宽屏默认展开、窄屏抽屉化），支持级别/分类/关键词筛选与计数、自动滚底/回到底部、复制与清空、未读错误角标、错误详情展开及 Leader 失败任务红标与直达日志按钮（`hydra_code/ui.py`、`hydra_code/web/{ui_adapter,server}.py`、`hydra_code/web/static/{index.html,styles.css,render.js,app.js}`）。
+- 服务端 `WorkbenchState` 新增 500 条日志环形缓冲、`GET /api/logs`、`DELETE /api/logs` 与 WebSocket `log_entry`/`logs_cleared` 事件，并在 `_sender` 队列中合并连续 `monitor_update` 避免广播积压。
+- 历史会话新增置顶与安全删除：`hydra_code/session_store.py` 通过独立 `.pin` 标记文件支持置顶且在超出 30 条自动清理时保留已置顶会话，写操作严格校验完整会话 ID 与重解析点边界；Web 侧栏支持图钉置顶、进行中会话固定排最前及核对摘要与工作目录后删除（`hydra_code/session_store.py`、`hydra_code/web/server.py`、`hydra_code/web/static/*`）。
+
+### 测试隔离与回归验证
+
+- 为 `tests/test_error_propagation.py` 与 `tests/test_security_and_reliability.py` 补齐 `HYDRA_HOME` 临时隔离，避免测试运行影响宿主机历史会话存档。
+- Windows 上通过 Python **370/370** 项测试及 Node.js **17/17** 项前端测试。可在项目根目录运行 `.\.venv\Scripts\python.exe -m unittest discover -s tests -q` 和 `node --test tests/test_web_frontend_behavior.mjs` 复查。
+
 ## [2.4.3] - 2026-12-30
 
 ### 执行、搜索与 Web 认证加固

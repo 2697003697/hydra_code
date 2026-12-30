@@ -1183,6 +1183,18 @@ class HydraUI:
             show_default=False,
         )
 
+    def emit_log(
+        self,
+        message: str,
+        *,
+        level: str = "info",
+        category: str = "system",
+        role: str = "",
+        task_id: str = "",
+        detail: str = "",
+    ) -> None:
+        return
+
     def print_error(self, error: str):
         lines = [_clip_line(line, max_chars=100) for line in error.splitlines()[:10]]
         console.print(Panel(
@@ -1211,3 +1223,29 @@ class HydraUI:
 
 
 ui = HydraUI(_is_default_proxy=True)
+
+
+def emit_runtime_log(
+    message: str,
+    *,
+    level: str = "info",
+    category: str = "system",
+    role: str = "",
+    task_id: str = "",
+    detail: str = "",
+) -> None:
+    """安全上报结构化运行时日志，CLI 默认静默，Web 适配器实时推入日志看板。"""
+    fn = getattr(ui, "emit_log", None)
+    if not callable(fn):
+        return
+    try:
+        fn(
+            message,
+            level=level,
+            category=category,
+            role=role,
+            task_id=task_id,
+            detail=detail,
+        )
+    except Exception:
+        pass

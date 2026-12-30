@@ -17,6 +17,7 @@ import openai
 from openai import AsyncOpenAI, AsyncAzureOpenAI
 
 from .base import BaseClient, Message, Role, TokenUsage, ToolCall, ToolDefinition
+from ..credentials import mask_secret
 from ..reasoning import (
     ReasoningProfile,
     get_reasoning_effort_override,
@@ -24,6 +25,7 @@ from ..reasoning import (
     resolve_reasoning_injection,
 )
 from ..security import validate_provider_base_url
+from ..ui import emit_runtime_log
 
 
 DEFAULT_AZURE_API_VERSION = "2024-05-01-preview"
@@ -57,6 +59,7 @@ class OpenAICompatibleClient(BaseClient):
         reasoning_fallback_effort: Optional[str] = "high",
         allow_insecure_http: bool = False,
     ):
+        self._api_key = api_key or ""
         self.base_url = validate_provider_base_url(
             base_url, allow_insecure_http=bool(allow_insecure_http)
         )
@@ -330,6 +333,25 @@ class OpenAICompatibleClient(BaseClient):
             estimated=True,
         )
 
+    def _redact_text(self, text: str) -> str:
+        raw = str(text or "")
+        secret = (self._api_key or "").strip()
+        if len(secret) >= 4 and secret in raw:
+            return raw.replace(secret, mask_secret(secret))
+        return raw
+
+    @staticmethod
+    def _extract_reasoning_text(obj: Any) -> Optional[str]:
+        if obj is None:
+            return None
+        val = getattr(obj, "reasoning_content", None)
+        if val:
+            return str(val)
+        alt = getattr(obj, "reasoning", None)
+        if alt:
+            return str(alt)
+        return None
+
     @staticmethod
     def _is_retryable_error(exc: Exception) -> bool:
         if isinstance(exc, (
@@ -340,11 +362,16 @@ class OpenAICompatibleClient(BaseClient):
         )):
             return True
         if isinstance(exc, openai.APIStatusError):
-            return getattr(exc, "status_code", None) in (429, 500, 502, 503, 504)
+            return getattr(exc, "status_code", None) in (408, 429, 500, 502, 503, 504)
         return isinstance(exc, (
             httpx.TimeoutException,
             httpx.ConnectError,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.PoolTimeout,
+            httpx.ProtocolError,
             httpx.RemoteProtocolError,
+            ConnectionError,
         ))
 
     @staticmethod
@@ -391,6 +418,9 @@ class OpenAICompatibleClient(BaseClient):
                 "not allowed",
                 "not supported",
                 "bad request",
+                "must be",
+                "参数错误",
+                "不支持",
             )
         )
 
@@ -402,6 +432,68 @@ class OpenAICompatibleClient(BaseClient):
             return True
         return any(tok in err_text for tok in (*injected_keys, "reasoning", "effort", "thinking") if tok)
 
+    @staticmethod
+    def _patch_messages_for_error(kwargs: dict[str, Any], lower_err: str) -> Optional[str]:
+        msgs = kwargs.get("messages")
+        if not isinstance(msgs, list) or not msgs:
+            return None
+        if "reasoning_content" in lower_err:
+            if any(k in lower_err for k in ("missing", "required", "empty")):
+                last_user_idx = max(
+                    (i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"),
+                    default=-1,
+                )
+                changed = False
+                patched = []
+                for i, m in enumerate(msgs):
+                    if (
+                        isinstance(m, dict)
+                        and i > last_user_idx
+                        and m.get("role") == "assistant"
+                        and m.get("tool_calls")
+                        and "reasoning_content" not in m
+                    ):
+                        patched.append({**m, "reasoning_content": ""})
+                        changed = True
+                    else:
+                        patched.append(m)
+                if changed:
+                    kwargs["messages"] = patched
+                    return "补齐当前轮缺失的 reasoning_content"
+                return None
+            changed = False
+            patched = []
+            for m in msgs:
+                if isinstance(m, dict) and "reasoning_content" in m:
+                    copy_msg = dict(m)
+                    copy_msg.pop("reasoning_content", None)
+                    patched.append(copy_msg)
+                    changed = True
+                else:
+                    patched.append(m)
+            if changed:
+                kwargs["messages"] = patched
+                return "剥离历史消息中的 reasoning_content"
+            return None
+        if "content" in lower_err:
+            changed = False
+            patched = []
+            for m in msgs:
+                if (
+                    isinstance(m, dict)
+                    and m.get("role") == "assistant"
+                    and m.get("tool_calls")
+                    and "content" not in m
+                ):
+                    patched.append({**m, "content": ""})
+                    changed = True
+                else:
+                    patched.append(m)
+            if changed:
+                kwargs["messages"] = patched
+                return "补齐 assistant tool_calls 缺失的 content 字段"
+        return None
+
     async def _create_with_retry(
         self,
         kwargs: dict[str, Any],
@@ -409,19 +501,26 @@ class OpenAICompatibleClient(BaseClient):
         reasoning_meta: Optional[dict[str, Any]] = None,
     ) -> Any:
         attempt = 0
-        started = time.monotonic()
+        slept_total = 0.0
         meta = dict(reasoning_meta) if reasoning_meta else None
         downgraded_this_call = False
+        patched_msg_reasons: set[str] = set()
         while True:
             try:
                 return await self._client.chat.completions.create(**kwargs)
             except Exception as e:
-                error_msg = str(e)
+                error_msg = self._redact_text(str(e))
                 lower_err = error_msg.lower()
                 is_param_err = self._is_param_rejection_error(e, lower_err)
                 if "stream_options" in kwargs and "stream_options" in lower_err:
                     self._supports_stream_options = False
                     kwargs.pop("stream_options", None)
+                    emit_runtime_log(
+                        f"上游不支持 stream_options，已自动剥离重试（{self.model_name}）",
+                        level="warn",
+                        category="llm",
+                        detail=error_msg,
+                    )
                     continue
                 if (
                     is_param_err
@@ -429,11 +528,21 @@ class OpenAICompatibleClient(BaseClient):
                     and "temperature" in lower_err
                     and any(
                         tok in lower_err
-                        for tok in ("unsupported", "not support", "only", "invalid", "reasoning", "thinking", "does not support")
+                        for tok in (
+                            "unsupported", "not support", "only", "invalid",
+                            "reasoning", "thinking", "does not support",
+                            "must be", "参数", "不支持",
+                        )
                     )
                 ):
                     self._supports_temperature = False
                     kwargs.pop("temperature", None)
+                    emit_runtime_log(
+                        f"上游拒绝 temperature 参数，已自动剥离重试（{self.model_name}）",
+                        level="warn",
+                        category="llm",
+                        detail=error_msg,
+                    )
                     continue
                 if meta and (meta.get("top_keys") or meta.get("extra_keys")) and is_param_err:
                     eff = str(meta.get("effective_effort") or "").lower()
@@ -450,13 +559,27 @@ class OpenAICompatibleClient(BaseClient):
                         self._strip_reasoning_kwargs(kwargs, meta)
                         self._downgraded_high_efforts.add(eff)
                         meta = self._apply_reasoning_params(kwargs, effort_override="high")
+                        emit_runtime_log(
+                            f"思考强度 {eff} 被拒绝，降级为 high 重试（{self.model_name}）",
+                            level="warn",
+                            category="llm",
+                            detail=error_msg,
+                        )
                         continue
                     match_tokens = set(injected_keys) | {
                         "enable_thinking",
                         "reasoning_effort",
                         "thinking_budget",
+                        "budget_tokens",
+                        "budget",
+                        "thinking",
+                        "reasoning",
+                        "effort",
                         "extra_body",
                         "extra inputs",
+                        "参数错误",
+                        "不支持思考",
+                        "思考",
                     }
                     if field_tail:
                         match_tokens.add(field_tail)
@@ -467,7 +590,24 @@ class OpenAICompatibleClient(BaseClient):
                             if "enable_thinking" in injected_keys:
                                 self._supports_enable_thinking = False
                             self._reasoning_disabled = True
+                        emit_runtime_log(
+                            f"思考参数被拒绝，已剥离并重试（{self.model_name}）",
+                            level="warn",
+                            category="llm",
+                            detail=error_msg,
+                        )
                         meta = None
+                        continue
+                if is_param_err:
+                    patch_reason = self._patch_messages_for_error(kwargs, lower_err)
+                    if patch_reason and patch_reason not in patched_msg_reasons:
+                        patched_msg_reasons.add(patch_reason)
+                        emit_runtime_log(
+                            f"触发消息体 400 自愈：{patch_reason}（{self.model_name}）",
+                            level="warn",
+                            category="llm",
+                            detail=error_msg,
+                        )
                         continue
                 if self._is_retryable_error(e) and attempt < len(self.retry_delays):
                     base_delay = self.retry_delays[attempt]
@@ -479,15 +619,23 @@ class OpenAICompatibleClient(BaseClient):
                         delay = base_delay * random.uniform(max(0.0, 1.0 - jitter), 1.0 + jitter)
                     else:
                         delay = 0.0
+                    # 按累计退避等待时长核算预算，避免单次慢请求耗时直接耗尽重试机会
                     if self.max_retry_elapsed > 0:
-                        remaining = self.max_retry_elapsed - (time.monotonic() - started)
+                        remaining = self.max_retry_elapsed - slept_total
                         if remaining <= 0 or (retry_after is not None and retry_after > remaining):
                             raise Exception(error_msg) from None
                         if delay > remaining:
                             delay = remaining
                     attempt += 1
+                    emit_runtime_log(
+                        f"请求异常，准备第 {attempt} 次重试（等待 {delay:.1f}s，{self.model_name}）",
+                        level="warn",
+                        category="llm",
+                        detail=error_msg,
+                    )
                     if delay > 0:
                         await asyncio.sleep(delay)
+                        slept_total += delay
                     continue
                 raise Exception(error_msg) from None
 
@@ -527,9 +675,7 @@ class OpenAICompatibleClient(BaseClient):
         if choice.message.tool_calls:
             tool_calls = self._parse_tool_calls(choice.message.tool_calls)
         
-        reasoning_content = None
-        if hasattr(choice.message, "reasoning_content"):
-            reasoning_content = choice.message.reasoning_content
+        reasoning_content = self._extract_reasoning_text(choice.message)
 
         usage = self._extract_usage(getattr(response, "usage", None))
         if usage is None:
@@ -572,117 +718,191 @@ class OpenAICompatibleClient(BaseClient):
             kwargs["stream_options"] = {"include_usage": True}
         
         reasoning_meta = self._apply_reasoning_params(kwargs, effort_override=reasoning_effort)
+        call_started = time.monotonic()
+        effort_label = str(reasoning_meta.get("effective_effort") or "default")
+        emit_runtime_log(
+            f"发起流式请求 model={self.model_name} msgs={len(converted_messages)} "
+            f"tools={len(converted_tools or ())} max_tokens={max_tokens} effort={effort_label}",
+            level="debug",
+            category="llm",
+        )
 
-        stream = await self._create_with_retry(kwargs, reasoning_meta=reasoning_meta)
+        retry_safe_content = on_content is None or bool(getattr(on_content, "_retry_safe", False))
+        stream_attempt = 0
+        stream_slept = 0.0
 
-        content_parts: list[str] = []
-        thinking_parts: list[str] = []
-        slots: list[_StreamCall] = []
-        by_index: dict[int, _StreamCall] = {}
-        by_id: dict[str, _StreamCall] = {}
-        by_pair: dict[tuple[int, str], _StreamCall] = {}
-        last_call: Optional[_StreamCall] = None
-        stream_usage: Optional[TokenUsage] = None
-        last_yield = time.monotonic()
+        while True:
+            try:
+                stream = await self._create_with_retry(kwargs, reasoning_meta=reasoning_meta)
+            except Exception as e:
+                err_msg = self._redact_text(str(e))
+                emit_runtime_log(
+                    f"模型请求失败（{self.model_name}）",
+                    level="error",
+                    category="llm",
+                    detail=err_msg,
+                )
+                raise
 
-        def _incomplete(call: _StreamCall) -> bool:
-            return not call.arguments.strip() or self._parse_arguments(call.arguments)[1] is not None
+            content_parts: list[str] = []
+            thinking_parts: list[str] = []
+            slots: list[_StreamCall] = []
+            by_index: dict[int, _StreamCall] = {}
+            by_id: dict[str, _StreamCall] = {}
+            by_pair: dict[tuple[int, str], _StreamCall] = {}
+            last_call: Optional[_StreamCall] = None
+            stream_usage: Optional[TokenUsage] = None
+            emitted_content = False
+            last_yield = time.monotonic()
 
-        def _resolve_call(index: Optional[int], call_id: str) -> _StreamCall:
-            nonlocal last_call
-            if index is None:
-                call = by_id.get(call_id) if call_id else last_call
-            elif not call_id:
-                call = by_index.get(index)
-                # 有些服务仅在首片给 ID，后续才开始按序发送 index。
-                if call is None and 0 <= index < len(slots):
-                    pending = slots[index]
-                    if pending.index is None and _incomplete(pending):
-                        call = pending
-            else:
-                # 某些服务复用 index 或 ID，交错的分片必须优先按二者的组合续传。
-                call = by_pair.get((index, call_id))
-                if call is None:
-                    pending = by_id.get(call_id)
-                    if pending is not None and pending.index is None:
-                        # 首片可能缺少 index。已完整的调用不能和复用 ID 的新调用合并。
-                        if _incomplete(pending):
+            def _incomplete(call: _StreamCall) -> bool:
+                return not call.arguments.strip() or self._parse_arguments(call.arguments)[1] is not None
+
+            def _resolve_call(index: Optional[int], call_id: str) -> _StreamCall:
+                nonlocal last_call
+                if index is None:
+                    call = by_id.get(call_id) if call_id else last_call
+                elif not call_id:
+                    call = by_index.get(index)
+                    # 有些服务仅在首片给 ID，后续才开始按序发送 index。
+                    if call is None and 0 <= index < len(slots):
+                        pending = slots[index]
+                        if pending.index is None and _incomplete(pending):
                             call = pending
-                    indexed = by_index.get(index)
-                    if call is None and indexed is not None and not indexed.id:
-                        call = indexed
+                else:
+                    # 某些服务复用 index 或 ID，交错的分片必须优先按二者的组合续传。
+                    call = by_pair.get((index, call_id))
+                    if call is None:
+                        pending = by_id.get(call_id)
+                        if pending is not None and pending.index is None:
+                            # 首片可能缺少 index。已完整的调用不能和复用 ID 的新调用合并。
+                            if _incomplete(pending):
+                                call = pending
+                        indexed = by_index.get(index)
+                        if call is None and indexed is not None and not indexed.id:
+                            call = indexed
 
-            if call is None:
-                call = _StreamCall(order=len(slots))
-                slots.append(call)
-            if index is not None:
-                call.index = index
-            if call_id:
-                call.id = call_id
-            if call.index is not None:
-                by_index[call.index] = call
+                if call is None:
+                    call = _StreamCall(order=len(slots))
+                    slots.append(call)
+                if index is not None:
+                    call.index = index
+                if call_id:
+                    call.id = call_id
+                if call.index is not None:
+                    by_index[call.index] = call
+                    if call.id:
+                        by_pair[call.index, call.id] = call
                 if call.id:
-                    by_pair[call.index, call.id] = call
-            if call.id:
-                by_id[call.id] = call
-            last_call = call
-            return call
+                    by_id[call.id] = call
+                last_call = call
+                return call
 
-        try:
-            async for chunk in stream:
-                now = time.monotonic()
-                # TCP 突发到达多个 SSE 分片时定期让出事件循环，避免饿死 WebSocket 发送协程
-                if now - last_yield >= 0.015:
-                    await asyncio.sleep(0)
-                    last_yield = time.monotonic()
-                chunk_usage = getattr(chunk, "usage", None)
-                if chunk_usage is not None:
-                    parsed_usage = self._extract_usage(chunk_usage)
-                    if parsed_usage is not None:
-                        stream_usage = parsed_usage
-                if not chunk.choices:
-                    continue
+            stream_exc: Optional[Exception] = None
+            try:
+                async for chunk in stream:
+                    now = time.monotonic()
+                    # TCP 突发到达多个 SSE 分片时定期让出事件循环，避免饿死 WebSocket 发送协程
+                    if now - last_yield >= 0.015:
+                        await asyncio.sleep(0)
+                        last_yield = time.monotonic()
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage is not None:
+                        parsed_usage = self._extract_usage(chunk_usage)
+                        if parsed_usage is not None:
+                            stream_usage = parsed_usage
+                    if not chunk.choices:
+                        continue
 
-                delta = chunk.choices[0].delta
+                    delta = chunk.choices[0].delta
+                    if delta is None:
+                        continue
 
-                if hasattr(delta, 'reasoning_content') and delta.reasoning_content:
-                    if on_thinking:
-                        on_thinking(delta.reasoning_content)
-                    thinking_parts.append(delta.reasoning_content)
+                    reasoning_delta = self._extract_reasoning_text(delta)
+                    if reasoning_delta:
+                        if on_thinking:
+                            on_thinking(reasoning_delta)
+                        thinking_parts.append(reasoning_delta)
 
-                if delta.content:
-                    if on_content:
-                        on_content(delta.content)
-                    content_parts.append(delta.content)
+                    if delta.content:
+                        emitted_content = True
+                        if on_content:
+                            on_content(delta.content)
+                        content_parts.append(delta.content)
 
-                if delta.tool_calls:
-                    for tc in delta.tool_calls:
-                        tc_id = str(tc.id).strip() if getattr(tc, "id", None) is not None else ""
-                        index = getattr(tc, "index", None)
-                        current_tool = _resolve_call(int(index) if index is not None else None, tc_id)
+                    if delta.tool_calls:
+                        for tc in delta.tool_calls:
+                            tc_id = str(tc.id).strip() if getattr(tc, "id", None) is not None else ""
+                            index = getattr(tc, "index", None)
+                            current_tool = _resolve_call(int(index) if index is not None else None, tc_id)
 
-                        if tc.function:
-                            if tc.function.name:
-                                if not current_tool.name:
-                                    current_tool.name = tc.function.name
-                                    if on_tool_update and not tc.function.arguments:
-                                        on_tool_update(current_tool.name, "")
-                                elif tc.function.name != current_tool.name:
-                                    current_tool.name += tc.function.name
+                            if tc.function:
+                                if tc.function.name:
+                                    if not current_tool.name:
+                                        current_tool.name = tc.function.name
+                                        if on_tool_update and not tc.function.arguments:
+                                            on_tool_update(current_tool.name, "")
+                                    elif tc.function.name != current_tool.name:
+                                        current_tool.name += tc.function.name
 
-                            if tc.function.arguments:
-                                current_tool.arguments += tc.function.arguments
-                                if on_tool_update:
-                                    on_tool_update(current_tool.name, tc.function.arguments)
-        finally:
-            close_fn = getattr(stream, "close", None) or getattr(stream, "aclose", None)
-            if callable(close_fn):
-                try:
-                    res = close_fn()
-                    if asyncio.iscoroutine(res):
-                        await res
-                except Exception:
-                    pass
+                                if tc.function.arguments:
+                                    current_tool.arguments += tc.function.arguments
+                                    if on_tool_update:
+                                        on_tool_update(current_tool.name, tc.function.arguments)
+            except Exception as e:
+                stream_exc = e
+            finally:
+                close_fn = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+                if callable(close_fn):
+                    try:
+                        res = close_fn()
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except Exception:
+                        pass
+
+            if stream_exc is None:
+                break
+
+            err_msg = self._redact_text(str(stream_exc))
+            can_retry = (
+                self._is_retryable_error(stream_exc)
+                and stream_attempt < len(self.retry_delays)
+                and (not emitted_content or retry_safe_content)
+            )
+            if can_retry:
+                base_delay = self.retry_delays[stream_attempt]
+                jitter = max(0.0, float(self.retry_jitter))
+                delay = (
+                    base_delay * random.uniform(max(0.0, 1.0 - jitter), 1.0 + jitter)
+                    if base_delay > 0
+                    else 0.0
+                )
+                if self.max_retry_elapsed > 0:
+                    remaining = self.max_retry_elapsed - stream_slept
+                    if remaining <= 0:
+                        can_retry = False
+                    elif delay > remaining:
+                        delay = remaining
+            if can_retry:
+                stream_attempt += 1
+                emit_runtime_log(
+                    f"流式读取中断，准备第 {stream_attempt} 次重试（等待 {delay:.1f}s，{self.model_name}）",
+                    level="warn",
+                    category="llm",
+                    detail=err_msg,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                    stream_slept += delay
+                continue
+            emit_runtime_log(
+                f"流式调用失败（{self.model_name}）",
+                level="error",
+                category="llm",
+                detail=err_msg,
+            )
+            raise Exception(err_msg) from None
 
         content = "".join(content_parts) or None
         reasoning_content = "".join(thinking_parts) or None
@@ -701,6 +921,18 @@ class OpenAICompatibleClient(BaseClient):
 
         if stream_usage is None:
             stream_usage = self._estimate_usage(messages, content, reasoning_content, tool_calls)
+
+        elapsed_ms = int((time.monotonic() - call_started) * 1000)
+        tool_names = [tc.name for tc in tool_calls]
+        parse_errors = [f"{tc.name}: {tc.parse_error}" for tc in tool_calls if tc.parse_error]
+        emit_runtime_log(
+            f"响应完成 model={self.model_name} {elapsed_ms}ms "
+            f"tokens={stream_usage.prompt_tokens}/{stream_usage.completion_tokens}"
+            + (f" tools={','.join(tool_names)}" if tool_names else ""),
+            level="warn" if parse_errors else "info",
+            category="llm",
+            detail="; ".join(parse_errors) if parse_errors else "",
+        )
 
         return Message(
             role=Role.ASSISTANT,

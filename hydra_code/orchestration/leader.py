@@ -29,12 +29,13 @@ from .utils import (
     is_within_target_files,
     normalize_workspace_rel_path,
 )
+from ..config import DEFAULT_CONTEXT_WINDOW
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..tools import ToolRegistry, ToolResult
 from ..tools.base import READ_ONLY_TOOLS as BASE_READ_ONLY_TOOLS, is_readonly_command
 from ..prompts import build_leader_system_prompt, build_worker_system_prompt
 from ..tools.command_tools import get_shell_syntax_rules
-from ..ui import ui
+from ..ui import emit_runtime_log, ui
 
 
 MAX_WORKER_STEPS = 20
@@ -464,6 +465,13 @@ class LeaderCollaborator:
         tools.append(finish_tool)
         return tools
 
+    @staticmethod
+    def _format_error_brief(err: Any, max_chars: int = 72) -> str:
+        single = " ".join(str(err or "").replace("\r", " ").replace("\n", " ").split())
+        if len(single) <= max_chars:
+            return single
+        return single[: max_chars - 3] + "..."
+
     def _prepare_leader_messages(
         self, messages: list[Message], *, context_window: Optional[int] = None
     ) -> list[Message]:
@@ -476,6 +484,10 @@ class LeaderCollaborator:
 
         result = list(messages)
         keep_start = max(1, len(result) - LEADER_KEEP_RECENT_MSGS)
+        last_user_idx = max(
+            (i for i, m in enumerate(result) if m.role == Role.USER),
+            default=0,
+        )
         for i in range(1, keep_start):
             msg = result[i]
             new_content = msg.content
@@ -484,8 +496,14 @@ class LeaderCollaborator:
                     (new_content or "")[:LEADER_TOOL_KEEP_CHARS]
                     + "\n...[已为控制上下文长度而截断]"
                 )
-            if new_content != msg.content or msg.reasoning_content is not None:
-                result[i] = replace(msg, content=new_content, reasoning_content=None)
+            # 仅清理前序用户轮次的 reasoning_content，保留当前活跃轮次以满足 DeepSeek 思考通道校验
+            strip_rc = msg.reasoning_content is not None and i < last_user_idx
+            if new_content != msg.content or strip_rc:
+                result[i] = replace(
+                    msg,
+                    content=new_content,
+                    reasoning_content=None if strip_rc else msg.reasoning_content,
+                )
         return result
 
     def _resolve_worker_role(self, role_str: Any) -> Optional[ModelRole]:
@@ -639,9 +657,17 @@ class LeaderCollaborator:
                 try:
                     response = await self._call_agent(leader_agent, prepared_messages, tools, monitor)
                 except Exception as e:
+                    err_text = str(e).strip() or type(e).__name__
                     monitor.set_phase("Leader 调用失败")
-                    monitor.add_log(f"Leader 出错：{e}")
-                    err = f"Leader ({self.leader_role.value}) 调用失败: {e}"
+                    monitor.add_log(f"Leader 出错：{self._format_error_brief(err_text, 200)}")
+                    emit_runtime_log(
+                        f"Leader（{self.leader_role.value}）调用失败：{self._format_error_brief(err_text, 120)}",
+                        level="error",
+                        category="leader",
+                        role=self.leader_role.value,
+                        detail=err_text,
+                    )
+                    err = f"Leader ({self.leader_role.value}) 调用失败: {err_text}"
                     self.last_error = err
                     return with_last(err)
 
@@ -813,6 +839,11 @@ class LeaderCollaborator:
                     prepared.append((d, task))
                 monitor.set_phase(f"第 {step} 轮：并行执行 {len(prepared)} 个子任务")
                 monitor.add_log(f"并行执行 {len(prepared)} 个委派任务")
+                emit_runtime_log(
+                    f"并行委派 {len(prepared)} 个子任务：{', '.join(f'{t.id}({t.assigned_to.value})' for _, t in prepared)}",
+                    category="leader",
+                    role=self.leader_role.value,
+                )
 
                 outcomes = await asyncio.gather(
                     *(
@@ -824,21 +855,45 @@ class LeaderCollaborator:
                 for (d, task), outcome in zip(prepared, outcomes):
                     if isinstance(outcome, BaseException):
                         task.status = "failed"
-                        monitor.update_task(task.id, "failed", detail="执行异常")
-                        monitor.add_log(f"{task.id}（{task.assigned_to.value}）执行失败：{outcome}")
-                        content = f"Task {task.id} assigned to {task.assigned_to.value}.\nError in delegation: {outcome}"
+                        err_text = str(outcome).strip() or type(outcome).__name__
+                        brief = self._format_error_brief(err_text, 64)
+                        monitor.update_task(task.id, "failed", detail=f"执行异常: {brief}")
+                        monitor.add_log(f"{task.id}（{task.assigned_to.value}）执行失败：{self._format_error_brief(err_text, 200)}")
+                        emit_runtime_log(
+                            f"{task.id}（{task.assigned_to.value}）并行执行异常：{brief}",
+                            level="error",
+                            category="worker",
+                            role=task.assigned_to.value,
+                            task_id=task.id,
+                            detail=err_text,
+                        )
+                        content = f"Task {task.id} assigned to {task.assigned_to.value}.\nError in delegation: {err_text}"
                     else:
                         ok = task.status == "completed"
                         if ok:
                             any_succeeded = True
-                        monitor.update_task(task.id, "completed" if ok else "failed")
-                        monitor.add_log(f"{task.id}（{task.assigned_to.value}）{'已完成' if ok else '失败'}")
+                            monitor.update_task(task.id, "completed", detail="")
+                            monitor.add_log(f"{task.id}（{task.assigned_to.value}）已完成")
+                        else:
+                            err_text = task.history[-1].error if (task.history and task.history[-1].error) else ""
+                            brief = self._format_error_brief(err_text, 64)
+                            if brief:
+                                monitor.update_task(task.id, "failed", detail=f"调用异常: {brief}")
+                                monitor.add_log(f"{task.id}（{task.assigned_to.value}）失败：{self._format_error_brief(err_text, 200)}")
+                            else:
+                                monitor.update_task(task.id, "failed")
+                                monitor.add_log(f"{task.id}（{task.assigned_to.value}）失败")
                         content = f"Task {task.id} assigned to {task.assigned_to.value}.\n{outcome}"
                     results_by_id[d.tool_call.id] = Message(
                         role=Role.TOOL, content=content, tool_call_id=d.tool_call.id
                     )
             else:
                 monitor.add_log("target_files 存在重叠或未声明，改为串行委派")
+                emit_runtime_log(
+                    "target_files 存在重叠或未声明，委派改为串行执行",
+                    category="leader",
+                    role=self.leader_role.value,
+                )
 
         finished_summary: Optional[str] = None
         for tc in tool_calls:
@@ -1014,15 +1069,35 @@ class LeaderCollaborator:
 
             worker_result = await self._execute_worker_task(task.id, monitor)
             ok = task.status == "completed"
-            monitor.update_task(task.id, "completed" if ok else "failed", detail="")
-            monitor.add_log(f"{task.id}（{worker_role.value}）{'已完成' if ok else '失败'}")
+            if ok:
+                monitor.update_task(task.id, "completed", detail="")
+                monitor.add_log(f"{task.id}（{worker_role.value}）已完成")
+            else:
+                err_text = task.history[-1].error if (task.history and task.history[-1].error) else ""
+                brief = self._format_error_brief(err_text, 64)
+                if brief:
+                    monitor.update_task(task.id, "failed", detail=f"调用异常: {brief}")
+                    monitor.add_log(f"{task.id}（{worker_role.value}）失败：{self._format_error_brief(err_text, 200)}")
+                else:
+                    monitor.update_task(task.id, "failed")
+                    monitor.add_log(f"{task.id}（{worker_role.value}）失败")
             return f"Task {task.id} assigned to {worker_role.value}.\n{worker_result}"
         except Exception as e:
+            err_text = str(e).strip() or type(e).__name__
             if task is not None:
+                brief = self._format_error_brief(err_text, 64)
                 task.status = "failed"
-                monitor.update_task(task.id, "failed", detail="委派异常")
-                monitor.add_log(f"{task.id}（{worker_role.value}）委派异常：{e}")
-            return f"Error in delegation: {e}"
+                monitor.update_task(task.id, "failed", detail=f"委派异常: {brief}")
+                monitor.add_log(f"{task.id}（{worker_role.value}）委派异常：{self._format_error_brief(err_text, 200)}")
+                emit_runtime_log(
+                    f"{task.id}（{worker_role.value}）委派异常：{brief}",
+                    level="error",
+                    category="worker",
+                    role=worker_role.value,
+                    task_id=task.id,
+                    detail=err_text,
+                )
+            return f"Error in delegation: {err_text}"
 
     async def _handle_review(self, args: dict, step: int, monitor: Any) -> str:
         task_id = args.get("task_id")
@@ -1099,7 +1174,12 @@ class LeaderCollaborator:
             )
 
         ok = task.status == "completed"
-        monitor.update_task(task_id, "completed" if ok else "failed", detail="")
+        if ok:
+            monitor.update_task(task_id, "completed", detail="")
+        else:
+            err_text = task.history[-1].error if (task.history and task.history[-1].error) else ""
+            brief = self._format_error_brief(err_text, 64)
+            monitor.update_task(task_id, "failed", detail=f"调用异常: {brief}" if brief else None)
 
         curr_record = task.history[-1] if task.history else RunRecord()
         advisories = []
@@ -1352,6 +1432,13 @@ class LeaderCollaborator:
         if monitor:
             monitor.update_task(task_id, "running", detail="启动中")
             monitor.add_log(f"Worker {task.assigned_to.value} 开始执行 {task_id}")
+        emit_runtime_log(
+            f"Worker {task.assigned_to.value} 开始执行 {task_id}",
+            category="worker",
+            role=task.assigned_to.value,
+            task_id=task_id,
+            detail=self._format_error_brief(task.description, 400),
+        )
 
         if revision_feedback and task.messages:
             messages = task.messages
@@ -1393,13 +1480,26 @@ class LeaderCollaborator:
                     is_worker=True,
                 )
             except Exception as e:
+                err_text = str(e).strip() or type(e).__name__
+                brief = self._format_error_brief(err_text, 64)
                 task.status = "failed"
-                record.error = str(e)
-                task.last_raw_report = last_content or f"Worker error: {e}"
+                record.error = err_text
+                task.last_raw_report = last_content or f"Worker error: {err_text}"
                 task.history.append(record)
                 if monitor:
-                    monitor.update_task(task_id, "failed", detail="调用异常")
-                formatted = self._format_worker_return(task, record, f"Worker error: {e}")
+                    monitor.update_task(task_id, "failed", detail=f"调用异常: {brief}")
+                    monitor.add_log(
+                        f"{task_id}（{worker_agent.role.value}）调用异常：{self._format_error_brief(err_text, 200)}"
+                    )
+                emit_runtime_log(
+                    f"Worker {worker_agent.role.value} 执行 {task_id} 调用异常：{brief}",
+                    level="error",
+                    category="worker",
+                    role=worker_agent.role.value,
+                    task_id=task_id,
+                    detail=err_text,
+                )
+                formatted = self._format_worker_return(task, record, f"Worker error: {err_text}")
                 task.result = formatted
                 return formatted
 
@@ -1414,6 +1514,13 @@ class LeaderCollaborator:
                     task.history.append(record)
                     if monitor:
                         monitor.update_task(task_id, "failed", detail="空响应")
+                    emit_runtime_log(
+                        f"Worker {worker_agent.role.value} 执行 {task_id} 返回空响应",
+                        level="error",
+                        category="worker",
+                        role=worker_agent.role.value,
+                        task_id=task_id,
+                    )
                     formatted = self._format_worker_return(task, record, record.error)
                     task.result = formatted
                     return formatted
@@ -1431,6 +1538,13 @@ class LeaderCollaborator:
                     )
                 if monitor:
                     monitor.update_task(task_id, "completed", detail="")
+                emit_runtime_log(
+                    f"Worker {worker_agent.role.value} 完成 {task_id}（{record.steps_used} 步）",
+                    category="worker",
+                    role=worker_agent.role.value,
+                    task_id=task_id,
+                    detail=first_line[:300] if first_line else "",
+                )
                 formatted = self._format_worker_return(task, record, raw_done)
                 task.result = formatted
                 return formatted
@@ -1476,7 +1590,7 @@ class LeaderCollaborator:
         client = agent.client
         role_name = agent.role.value
         messages, max_tokens = fit_model_request(
-            messages, tools, int(getattr(agent, "context_window", 0) or 64000),
+            messages, tools, int(getattr(agent, "context_window", 0) or DEFAULT_CONTEXT_WINDOW),
             agent.max_tokens or self.max_tokens,
         )
         stats.record_call(role=role_name)
@@ -1489,13 +1603,19 @@ class LeaderCollaborator:
                     last_state[0] = state
                     monitor.update_task(task_id, "running", detail=state)
 
+            def on_worker_content(_c: str) -> None:
+                set_worker_state("生成中")
+
+            # Worker 不直接把流式正文回显到对话时间线，中途断流后可以安全重连
+            on_worker_content._retry_safe = True  # type: ignore[attr-defined]
+
             set_worker_state("思考中")
             response = await client.chat_stream(
                 messages=messages,
                 tools=tools,
                 max_tokens=max_tokens,
                 temperature=self.temperature,
-                on_content=lambda _c: set_worker_state("生成中"),
+                on_content=on_worker_content,
                 on_thinking=lambda _t: set_worker_state("思考中"),
                 on_tool_update=lambda name, _a: set_worker_state(f"准备 {name}") if name else None,
             )

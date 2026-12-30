@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import uuid
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -310,7 +311,7 @@ def deserialize_memory(data: Any) -> ConversationMemory:
 
 
 def save_session(session_id: str, data: dict[str, Any], max_sessions: int = MAX_SAVED_SESSIONS) -> Path:
-    """将会话 JSON 写入磁盘，并自动清理超出上限的最旧会话文件。"""
+    """保存最近的会话，超出上限的旧会话中只保留已置顶的记录。"""
     sessions_dir = get_sessions_dir()
     if (sessions_dir.exists() or is_reparse_or_symlink(sessions_dir)) and is_reparse_or_symlink(sessions_dir):
         raise PermissionError(f"拒绝使用符号链接或重解析点作为会话存储目录: {sessions_dir}")
@@ -350,10 +351,9 @@ def save_session(session_id: str, data: dict[str, Any], max_sessions: int = MAX_
 
     files = sorted(sessions_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     for old_file in files[max_sessions:]:
-        try:
-            old_file.unlink()
-        except OSError:
-            pass
+        with suppress(OSError):
+            if not old_file.with_suffix(".pin").is_file():
+                old_file.unlink()
     return target
 
 
@@ -463,6 +463,9 @@ def _load_and_validate_session_file(path: Path) -> Optional[dict[str, Any]]:
     for key in ("session_id", "updated_at", "mode", "working_dir", "leader_role", "reasoning_effort"):
         if not _is_valid_opt_str(data.get(key)):
             return None
+    # 列表中的完整 ID 必须指向当前存档，避免副本或损坏的 ID 操作到另一条会话。
+    if data.get("session_id") and data["session_id"] != path.stem:
+        return None
     role_efforts = data.get("role_reasoning_efforts")
     if role_efforts is not None:
         if not isinstance(role_efforts, dict):
@@ -481,6 +484,40 @@ def _load_and_validate_session_file(path: Path) -> Optional[dict[str, Any]]:
     return data
 
 
+def _session_path_for_update(session_id: str, working_dir: Optional[str]) -> Path:
+    """写操作只接受完整 ID，禁止按编号、前缀或清洗后的 ID 匹配。"""
+    if not session_id or _SAFE_ID_RE.search(session_id):
+        raise FileNotFoundError("会话 ID 无效。")
+    directory = get_sessions_dir()
+    path = directory / f"{session_id}.json"
+    if any(is_reparse_or_symlink(p) for p in (directory, path, path.with_suffix(".pin"))):
+        raise PermissionError("无法修改符号链接或重解析点上的会话。")
+    data = _load_and_validate_session_file(path) if path.is_file() else None
+    if data is None:
+        raise FileNotFoundError("未找到该历史会话。")
+    if working_dir and not is_same_working_dir(data.get("working_dir") or "", working_dir):
+        raise FileNotFoundError("当前目录下未找到该历史会话。")
+    return path
+
+
+def set_session_pinned(session_id: str, pinned: bool, *, working_dir: Optional[str] = None) -> None:
+    """使用独立的空标记文件，避免改动对话时间或被下一轮自动保存覆盖。"""
+    marker = _session_path_for_update(session_id, working_dir).with_suffix(".pin")
+    if pinned:
+        if not marker.is_file():
+            marker.touch(mode=0o600, exist_ok=False)
+    else:
+        marker.unlink(missing_ok=True)
+
+
+def delete_session(session_id: str, *, working_dir: Optional[str] = None) -> None:
+    """删除指定会话的本地存档及置顶标记。"""
+    path = _session_path_for_update(session_id, working_dir)
+    path.unlink()
+    with suppress(OSError):
+        path.with_suffix(".pin").unlink(missing_ok=True)
+
+
 _PLAN_EXEC_MARKER = "\n\n请严格按以下已批准方案执行并完成验证：\n"
 _ATTACHED_CONTEXT_RE = re.compile(r"\s*<attached_context>[\s\S]*?(?:</attached_context>|$)")
 
@@ -497,7 +534,7 @@ def _clean_session_preview(text: str, limit: int = 50) -> str:
 
 def list_sessions_with_report(
     working_dir: Optional[str] = None,
-    limit: int = 20,
+    limit: Optional[int] = 20,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """列出已保存会话的摘要信息，并同时返回被跳过的损坏文件名列表。"""
     sessions_dir = get_sessions_dir()
@@ -521,7 +558,7 @@ def list_sessions_with_report(
                     continue
             except OSError:
                 continue
-        if len(items) >= limit:
+        if limit is not None and len(items) >= limit:
             continue
         msgs = data.get("messages") or []
         first_user = next(
@@ -530,6 +567,7 @@ def list_sessions_with_report(
         )
         items.append({
             "session_id": data.get("session_id") or path.stem,
+            "pinned": path.with_suffix(".pin").is_file(),
             "updated_at": data.get("updated_at") or "",
             "mode": data.get("mode") or "",
             "working_dir": stored_dir,
@@ -540,7 +578,7 @@ def list_sessions_with_report(
     return items, corrupted
 
 
-def list_sessions(working_dir: Optional[str] = None, limit: int = 20) -> list[dict[str, Any]]:
+def list_sessions(working_dir: Optional[str] = None, limit: Optional[int] = 20) -> list[dict[str, Any]]:
     """列出已保存会话的摘要信息（按更新时间倒序）。"""
     items, _ = list_sessions_with_report(working_dir=working_dir, limit=limit)
     return items
@@ -554,7 +592,7 @@ def load_session(
 ) -> Optional[dict[str, Any]]:
     """按编号（1-based）、ID 前缀或留空（最新）加载会话；默认严格限定当前工作目录。"""
     scope_dir = None if include_all else working_dir
-    candidates = list_sessions(working_dir=scope_dir, limit=MAX_SAVED_SESSIONS)
+    candidates = list_sessions(working_dir=scope_dir, limit=None)
     if not candidates:
         return None
 

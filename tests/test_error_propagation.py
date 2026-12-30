@@ -1,6 +1,7 @@
 """Offline end-to-end regression tests for single-owner error propagation and exit/JSON parity."""
 
 import json
+import os
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -32,6 +33,9 @@ class ErrorPropagationTests(IsolatedAsyncioTestCase):
         workdir = TemporaryDirectory()
         self.addCleanup(workdir.cleanup)
         self.root = Path(workdir.name)
+        env = patch.dict(os.environ, {"HYDRA_HOME": str(self.root / ".hydra-home")})
+        env.start()
+        self.addCleanup(env.stop)
         enc = patch("hydra_code.memory._get_encoder")
         enc.start().return_value.encode.side_effect = list
         self.addCleanup(enc.stop)

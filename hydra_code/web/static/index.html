@@ -114,6 +114,22 @@
             </svg>
             <span class="btn-label">压缩对话</span>
           </button>
+          <button
+            type="button"
+            class="btn btn-sm log-toggle-btn"
+            id="toggleLogPanelBtn"
+            title="展开/收起实时日志看板 (Alt+L)"
+            aria-label="展开/收起实时日志看板"
+            aria-expanded="false"
+            aria-controls="logPanel"
+          >
+            <span class="log-live-dot" id="logLiveDot" aria-hidden="true"></span>
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 6h16M4 12h10M4 18h7M15 16l3 3 3-3M18 19v-7"/>
+            </svg>
+            <span class="btn-label">实时日志</span>
+            <span class="badge-count badge-error hidden" id="logErrorBadge">0</span>
+          </button>
         </div>
       </header>
 
@@ -251,10 +267,81 @@
             </div>
           </div>
           </div>
-          <div class="composer-footnote" id="composerHint">Enter 发送 · Shift+Enter 换行 · @ 引用文件 · Ctrl+B 收起侧栏 · Ctrl+, 设置</div>
+          <div class="composer-footnote" id="composerHint">Enter 发送 · Shift+Enter 换行 · @ 引用文件 · Ctrl+B 收起侧栏 · Ctrl+, 设置 · Alt+L 日志</div>
         </div>
       </footer>
     </main>
+
+    <div
+      class="resizer"
+      id="rightResizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="调整实时日志看板宽度（双击恢复默认）"
+      tabindex="0"
+      title="拖拽调整宽度，双击恢复默认"
+    ></div>
+
+    <aside class="log-panel" id="logPanel" aria-label="实时日志看板">
+      <div class="log-panel-head">
+        <div class="log-panel-title-wrap">
+          <span class="log-live-dot" id="logPanelLiveDot" aria-hidden="true"></span>
+          <span class="log-panel-title">实时日志</span>
+          <span class="log-summary-count" id="logSummaryCount">0 条</span>
+        </div>
+        <div class="log-panel-actions">
+          <button type="button" class="icon-btn log-action-btn active" id="logAutoScrollBtn" title="自动滚动到最新日志" aria-label="自动滚动到最新日志" aria-pressed="true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 5v14M6 13l6 6 6-6"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn log-action-btn" id="copyLogsBtn" title="复制当前筛选日志" aria-label="复制当前筛选日志">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn log-action-btn" id="clearLogsBtn" title="清空日志" aria-label="清空日志">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn log-action-btn" id="closeLogPanelBtn" title="收起日志看板" aria-label="收起日志看板">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M6 6l12 12M18 6L6 18"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="log-filter-bar">
+        <div class="log-level-group" id="logLevelGroup" role="tablist" aria-label="按日志级别筛选">
+          <button type="button" class="log-level-btn active" data-log-level="all" role="tab" aria-selected="true">全部 <span class="log-lvl-count" data-level-count="all">0</span></button>
+          <button type="button" class="log-level-btn level-error" data-log-level="error" role="tab" aria-selected="false">错误 <span class="log-lvl-count" data-level-count="error">0</span></button>
+          <button type="button" class="log-level-btn level-warn" data-log-level="warn" role="tab" aria-selected="false">警告 <span class="log-lvl-count" data-level-count="warn">0</span></button>
+          <button type="button" class="log-level-btn" data-log-level="info" role="tab" aria-selected="false">信息 <span class="log-lvl-count" data-level-count="info">0</span></button>
+          <button type="button" class="log-level-btn" data-log-level="debug" role="tab" aria-selected="false">调试 <span class="log-lvl-count" data-level-count="debug">0</span></button>
+        </div>
+        <div class="log-filter-row">
+          <select id="logCategoryFilter" class="control control-xs" aria-label="按分类筛选日志">
+            <option value="all">全部分类</option>
+            <option value="routing">路由</option>
+            <option value="llm">模型调用</option>
+            <option value="leader">Leader</option>
+            <option value="worker">Worker</option>
+            <option value="tool">工具</option>
+            <option value="system">系统</option>
+          </select>
+          <input type="search" id="logSearchInput" class="control control-xs" placeholder="搜索日志、模型、报错..." aria-label="搜索日志关键词">
+        </div>
+      </div>
+
+      <div class="log-list-wrap">
+        <div id="logList" class="log-list" role="log" aria-live="polite" aria-relevant="additions">
+          <div class="log-empty">暂无运行日志。发起对话后将实时记录路由、模型调用、委派及报错详情。</div>
+        </div>
+        <button type="button" id="logJumpBottomBtn" class="log-jump-btn hidden">跳到最新日志</button>
+      </div>
+    </aside>
   </div>
 
   <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="工作台设置">
@@ -407,7 +494,7 @@
                   </label>
                   <label>
                     <span>上下文窗口</span>
-                    <input type="number" id="mContextWindow" class="control control-sm" min="1" placeholder="自动推断">
+                    <input type="number" id="mContextWindow" class="control control-sm" min="1" placeholder="默认 256000">
                   </label>
                   <label>
                     <span>超时（秒）</span>
@@ -558,6 +645,23 @@
         <button type="button" class="btn btn-sm" id="undoForceBtn">强制回滚 (--force)</button>
         <button type="button" class="btn btn-sm btn-primary" id="undoBtn">回滚最近 1 步</button>
         <button type="button" class="btn btn-sm" data-close-modal="diffModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="deleteSessionModal" class="modal-backdrop hidden" role="alertdialog" aria-modal="true" aria-labelledby="deleteSessionTitle" aria-describedby="deleteSessionPreview deleteSessionDetails deleteSessionWarning">
+    <div class="modal">
+      <div class="modal-head">
+        <span class="modal-title" id="deleteSessionTitle">删除这条历史会话？</span>
+      </div>
+      <div class="modal-body">
+        <div id="deleteSessionPreview"></div>
+        <div id="deleteSessionDetails" class="form-note"></div>
+        <p id="deleteSessionWarning"></p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-sm" id="cancelDeleteSessionBtn" data-close-modal="deleteSessionModal">取消</button>
+        <button type="button" class="btn btn-sm btn-danger" id="confirmDeleteSessionBtn">确认删除</button>
       </div>
     </div>
   </div>

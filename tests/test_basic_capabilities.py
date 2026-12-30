@@ -270,7 +270,9 @@ class ClientAndMemoryTests(IsolatedAsyncioTestCase):
             redirect_stdout(StringIO()),
         ):
             enc.return_value.encode.side_effect = list
-            session = ChatSession(Config(auto_approve=True), root)
+            cfg = Config(auto_approve=True)
+            cfg.role_configs["fast"].context_window = 32_768
+            session = ChatSession(cfg, root)
             session.memory.summaries.append("用户此前完成了登录模块设计")
             session.messages.append(Message(Role.USER, "huge " + "h" * 30000))
             session.messages.append(Message(Role.ASSISTANT, "old reply"))

@@ -634,7 +634,7 @@ class StateFinalizationRegressionTests(IsolatedAsyncioTestCase):
         self.assertIn("Error in delegation: boom", res)
         self.assertEqual(leader.tasks["task_1"].status, "failed")
         self.assertEqual(monitor.tasks["task_1"]["status"], "failed")
-        self.assertEqual(monitor.tasks["task_1"]["detail"], "委派异常")
+        self.assertEqual(monitor.tasks["task_1"]["detail"], "委派异常: boom")
 
         # 并行委派异常时清空旧 detail（如“思考中”）
         async def fail_after_detail(task_id, mon=None, **_kwargs):
@@ -652,8 +652,8 @@ class StateFinalizationRegressionTests(IsolatedAsyncioTestCase):
                 monitor,
             )
         self.assertEqual(len(tool_msgs), 2)
-        self.assertEqual(monitor.tasks["task_2"]["detail"], "执行异常")
-        self.assertEqual(monitor.tasks["task_3"]["detail"], "执行异常")
+        self.assertEqual(monitor.tasks["task_2"]["detail"], "执行异常: worker crash")
+        self.assertEqual(monitor.tasks["task_3"]["detail"], "执行异常: worker crash")
 
         # Leader 调用异常与连续无动作停止都更新 phase
         captured_monitors = []

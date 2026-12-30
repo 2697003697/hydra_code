@@ -39,12 +39,16 @@ class UIAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         events_a = _drain(adapter_a.queue)
         events_b = _drain(adapter_b.queue)
-        self.assertEqual([e["type"] for e in events_a], ["phase", "thinking"])
-        self.assertEqual(events_a[0]["phase"], "A")
-        self.assertEqual(events_a[1]["text"], "thought-A")
-        self.assertEqual([e["type"] for e in events_b], ["phase", "thinking"])
-        self.assertEqual(events_b[0]["phase"], "B")
-        self.assertEqual(events_b[1]["text"], "thought-B")
+        core_a = [e for e in events_a if e["type"] != "log_entry"]
+        core_b = [e for e in events_b if e["type"] != "log_entry"]
+        self.assertEqual([e["type"] for e in core_a], ["phase", "thinking"])
+        self.assertEqual(core_a[0]["phase"], "A")
+        self.assertEqual(core_a[1]["text"], "thought-A")
+        self.assertEqual([e["type"] for e in core_b], ["phase", "thinking"])
+        self.assertEqual(core_b[0]["phase"], "B")
+        self.assertEqual(core_b[1]["text"], "thought-B")
+        self.assertEqual([e["entry"]["message"] for e in events_a if e["type"] == "log_entry"], ["A"])
+        self.assertEqual([e["entry"]["message"] for e in events_b if e["type"] == "log_entry"], ["B"])
 
         # 退出 use_ui 后应恢复默认终端 UI
         with patch.object(ui, "print_phase") as mock_default:

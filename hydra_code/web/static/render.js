@@ -7,6 +7,47 @@ export function escapeHtml(raw) {
     .replace(/'/g, "&#39;");
 }
 
+export function renderSessionItem(item, { active = false, live = false, draft = false } = {}) {
+  const label = escapeHtml(item.preview || item.session_id);
+  const time = live ? "进行中" : (item.updated_at || "").slice(5, 16).replace("T", " ");
+  const count = draft ? "未保存" : `${Number(item.message_count) || 0} 条`;
+  const classes = `session-item${active ? " active" : ""}${live ? " is-running" : ""}`;
+  const summary = `
+    <span class="session-preview">
+      ${live ? '<span class="particle-dot-mini" aria-hidden="true"></span>' : ""}
+      <span class="session-preview-text">${label}</span>
+    </span>
+    <span class="session-meta">
+      <span>${escapeHtml(item.mode || "")} · ${count}</span>
+      <span>${escapeHtml(time)}</span>
+    </span>`;
+  if (draft) {
+    return `<div class="${classes} is-draft" aria-current="true">${summary}</div>`;
+  }
+
+  const pinLabel = item.pinned ? "取消置顶" : "置顶会话";
+  const deleteLabel = live ? "请先停止任务再删除会话" : "删除会话";
+  return `
+    <div class="${classes}" data-session-id="${escapeHtml(item.session_id)}">
+      <button type="button" class="session-resume" data-session-action="resume"
+        title="${label}" ${active ? 'aria-current="true"' : ""}>${summary}</button>
+      <div class="session-actions">
+        <button type="button" class="icon-btn session-pin" data-session-action="pin"
+          title="${pinLabel}" aria-label="${pinLabel}「${label}」" aria-pressed="${Boolean(item.pinned)}">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 3h8m-1 0v6l4 4v2H5v-2l4-4V3M12 15v6"/>
+          </svg>
+        </button>
+        <button type="button" class="icon-btn session-delete" data-session-action="delete"
+          title="${deleteLabel}" aria-label="${deleteLabel}「${label}」" ${live ? "disabled" : ""}>
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>
+          </svg>
+        </button>
+      </div>
+    </div>`;
+}
+
 export function renderModelTestResult(result) {
   // 连通性测试只在用户点击后执行，已保存的模型首次加载时没有结果。
   if (!result) return "";
@@ -513,4 +554,105 @@ export function formatCost(costMap) {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([cur, val]) => `${cur} ${Number(val || 0).toFixed(4)}`)
     .join(" + ");
+}
+
+const LOG_CATEGORY_LABELS = {
+  routing: "路由",
+  llm: "模型",
+  leader: "Leader",
+  worker: "Worker",
+  tool: "工具",
+  system: "系统",
+};
+
+const LOG_LEVEL_LABELS = {
+  debug: "DBG",
+  info: "INF",
+  warn: "WRN",
+  error: "ERR",
+};
+
+export function formatLogTimestamp(ts) {
+  const numeric = Number(ts);
+  const date = Number.isFinite(numeric) && numeric > 0
+    ? new Date(numeric < 1e12 ? numeric * 1000 : numeric)
+    : new Date();
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  const ms = String(date.getMilliseconds()).padStart(3, "0");
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+export function filterLogEntries(entries, { level = "all", category = "all", query = "" } = {}) {
+  if (!Array.isArray(entries) || !entries.length) return [];
+  const normLevel = String(level || "all").toLowerCase();
+  const normCat = String(category || "all").toLowerCase();
+  const needle = String(query || "").trim().toLowerCase();
+  return entries.filter((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const entryLevel = String(entry.level || "info").toLowerCase();
+    const entryCat = String(entry.category || "system").toLowerCase();
+    if (normLevel !== "all" && entryLevel !== normLevel) return false;
+    if (normCat !== "all" && entryCat !== normCat) return false;
+    if (needle) {
+      const haystack = [
+        entry.message,
+        entry.detail,
+        entry.role,
+        entry.task_id,
+        entryCat,
+        LOG_CATEGORY_LABELS[entryCat] || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(needle)) return false;
+    }
+    return true;
+  });
+}
+
+export function renderLogEntry(entry) {
+  const item = entry && typeof entry === "object" ? entry : {};
+  const level = ["debug", "info", "warn", "error"].includes(String(item.level || "").toLowerCase())
+    ? String(item.level).toLowerCase()
+    : "info";
+  const category = String(item.category || "system").toLowerCase();
+  const catLabel = LOG_CATEGORY_LABELS[category] || category;
+  const roleHtml = item.role
+    ? `<span class="log-tag log-tag-role">${escapeHtml(item.role)}</span>`
+    : "";
+  const taskHtml = item.task_id
+    ? `<span class="log-tag log-tag-task">${escapeHtml(item.task_id)}</span>`
+    : "";
+  const detailText = String(item.detail || "").trim();
+  const detailHtml = detailText
+    ? `<details class="log-detail"${level === "error" ? " open" : ""}><summary>详情</summary><pre>${escapeHtml(detailText)}</pre></details>`
+    : "";
+  return `<div class="log-entry log-${level}" data-log-id="${escapeHtml(item.id ?? "")}">
+    <div class="log-meta">
+      <span class="log-time">${escapeHtml(formatLogTimestamp(item.ts))}</span>
+      <span class="log-level-tag">${LOG_LEVEL_LABELS[level]}</span>
+      <span class="log-tag log-tag-cat">${escapeHtml(catLabel)}</span>
+      ${roleHtml}
+      ${taskHtml}
+    </div>
+    <div class="log-msg">${escapeHtml(item.message || "")}</div>
+    ${detailHtml}
+  </div>`;
+}
+
+export function formatLogsAsText(entries) {
+  if (!Array.isArray(entries) || !entries.length) return "";
+  return entries
+    .map((entry) => {
+      const item = entry && typeof entry === "object" ? entry : {};
+      const level = String(item.level || "info").toUpperCase();
+      const cat = String(item.category || "system");
+      const scope = [item.role, item.task_id].filter(Boolean).join("/");
+      const head = `[${formatLogTimestamp(item.ts)}] [${level}] [${cat}${scope ? `:${scope}` : ""}] ${item.message || ""}`;
+      const detail = String(item.detail || "").trim();
+      return detail ? `${head}\n  ${detail.replace(/\n/g, "\n  ")}` : head;
+    })
+    .join("\n");
 }

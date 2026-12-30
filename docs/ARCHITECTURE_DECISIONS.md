@@ -382,7 +382,7 @@ flowchart TD
 针对工程能力审计中暴露的 9 项基础局限与 3 项实现缺陷，分两批完成以下架构取舍与落地：
 
 1. **模型感知 Token 预算 + 交互端自动压缩（#1）**：
-   - 弃用硬编码 `HISTORY_CHAR_BUDGET = 24000` 字符预算，改为基于 `context_window`（配置优先，未填则按模型名推断）扣除预留输出与系统提示后的 Token 预算，既避免 128k/200k 模型严重浪费，又避免 8k 小模型溢出。
+   - 弃用硬编码 `HISTORY_CHAR_BUDGET = 24000` 字符预算，改为基于 `context_window`（配置优先，未填则按模型名推断）扣除预留输出与系统提示后的 Token 预算，既避免 128k/200k 模型严重浪费，又避免 8k 小模型溢出。（注：v2.4.4 已将未显式配置的默认上下文窗口统一为 256k，详见第 34 节）
    - 自动压缩仅在交互会话达 80% 预算时于回合末触发（支持 `auto_compact: false` 关闭）；非交互单次模式不触发额外压缩 API 调用，以免浪费耗时与费用或污染 JSON 评测统计。
 2. **超长工具输出“头尾预览 + 会话只读白名单落盘”（#2）**：
    - 超过 8000 字符的输出自动写入会话专属临时目录，仅向 `read_file` 注册只读白名单（写/改/删/搜索工具仍严守工作区边界），`ToolResult.to_message()` 提供头尾预览与精确分页读取指引，并在会话重置或退出时自动销毁目录与撤销授权，零污染工作区。
@@ -586,7 +586,7 @@ CLI 和 Web 都先修改独立的 `Config` 副本。`DynamicCoordinator.stage_ag
 
 ### 32.3 由实际执行角色决定请求预算
 
-`Config.get_role_context_window()` 依次读取角色覆盖值、模型库设置和按模型名推断的窗口。协调器在构建或重载 `ModelAgent` 时写入该值，Leader 和 Worker 各用自己的窗口。
+`Config.get_role_context_window()` 依次读取角色覆盖值、模型库设置和按模型名推断的窗口。协调器在构建或重载 `ModelAgent` 时写入该值，Leader 和 Worker 各用自己的窗口。（注：v2.4.4 已将未显式配置的默认上下文窗口统一为 256k，详见第 34 节）
 
 `guard_messages_for_window()` 对需要裁剪的请求保留系统提示和当前任务。调用者用 `task_index` 标识任务起点，防止后续以 `USER` 角色发送的纠偏提示取代原需求。消息预算取窗口的 72% 与扣除工具定义和回复预留后的剩余空间两者中的较小值。先按轮移除旧历史，再成组移除较早的调用与结果，最后按实际估算长度缩短最近的工具输出，保留头尾和完整的调用参数。`fit_model_request()` 用剩余空间限制 `max_tokens`。必要输入放不下时，请求在计入 API 调用次数之前结束。
 
@@ -647,3 +647,36 @@ CLI 和 Web 都先修改独立的 `Config` 副本。`DynamicCoordinator.stage_ag
 
 - [安全审计回归测试](../tests/test_security_review_fixes.py)覆盖隔离执行、可信可执行文件、Bearer/票据认证、正则超时、重解析点边界、私有 ACL、HTTP 校验及检查点父目录验证。
 - [工作台服务端测试](../tests/test_web_server.py)、[前端行为测试](../tests/test_web_frontend_behavior.mjs)和[检查点序列测试](../tests/test_checkpoint_sequences.py)同步验证认证交互与回滚兼容性。
+
+---
+
+## 34. v2.4.4 统一 256k 默认窗口、Leader 委派韧性与 Web 实时日志看板
+
+### 34.1 默认上下文窗口统一为 256k
+
+模型迭代速度远快于客户端内置名称表，继续依赖启发式模型名推断容易将新模型或自定义代理别名误判为 32k/64k 小窗口，导致过早压缩或截断。v2.4.4 在 `config.py` 中新增 `DEFAULT_CONTEXT_WINDOW = 256_000`，让 `infer_context_window()` 对未显式配置的任意模型统一返回 `256_000`，同时同步替换各编排器中的旧回退字面量。显式优先级仍保持“角色覆盖 > 模型配置 > 默认 256k”，小窗口模型仍可通过配置显式收紧。
+
+### 34.2 客户端协议自愈、流式安全重试与当前轮 reasoning_content 保护
+
+针对 Leader 委派给 `fast`/`pro` 时在代理与思考模型上易触发 400 或流中断、且失败原因被界面吞没的问题，本版本从请求适配、重试预算和编排可见性三处收敛：
+
+- **协议兼容与一次性 400 自愈**：`openai_compatible.py` 兼容 `delta.reasoning` 与 `delta is None` 分片，扩充思考/温度参数剥离关键字；遇到消息结构类 400 时按服务端报错执行一次性自愈（补齐或剥离 `reasoning_content`，或为带 `tool_calls` 的 `assistant` 消息补齐 `content: ""`），且不改动 `Message.to_dict()` 的通用语义。
+- **退避预算与流式安全重试**：`max_retry_elapsed` 改为仅累计退避等待时长，避免慢请求本身耗尽重试预算；扩展 `httpx` 连接/读写/协议异常与 HTTP `408` 的可重试集合，并在 `chat_stream()` 中仅当尚未向用户输出可见正文、无回调或回调显式标记 `_retry_safe = True`（如后台 Worker 流）时允许流式中途重试。
+- **当前轮思考链保护与失败摘要保留**：`leader.py`、`utils.py` 与 `parallel.py` 在消息准备与窗口裁剪时保留 `last_user_idx` 之后的当前轮 `reasoning_content`，仅在紧急溢出且截断工具结果仍无法装下时释放；Worker/委派/审查失败不再清空 `detail`，在监控看板和运行日志中保留 `调用异常: <brief>`、`委派异常: <brief>`、`执行异常: <brief>` 与脱敏后的完整错误详情。
+
+### 34.3 Web 实时日志管线与右侧专属看板
+
+为避免协作失败时只能在对话区看到笼统报错，`ui.py` 新增无副作用的 `emit_runtime_log()` 与 `HydraUI.emit_log()` 扩展点，由路由、客户端、工具与 Leader 编排器输出带级别、分类和详情的结构化日志。`web/ui_adapter.py` 将其与回合头、阶段切换、工具起止（含监控激活期的目标与错误）及 Leader/Parallel 监控日志桥接到 `WorkbenchState`：
+
+- 后端维护 500 条环形缓冲，提供 `GET /api/logs`、`DELETE /api/logs` 及 WebSocket `log_entry`/`logs_cleared` 事件，并在 `_sender` 队列中合并连续 `monitor_update` 避免高频协作刷新造成积压。
+- 前端在主工作区右侧新增可折叠、可拖拽调宽的 `#logPanel`（`Alt+L` 或顶栏按钮切换，`>= 1280px` 默认展开，窄屏抽屉化），支持级别/分类/关键词筛选与计数、自动滚底/回到底部、复制与清空、未读错误角标、错误详情展开，并在 Leader 监控失败行上高亮并支持一键跳转对应日志。
+
+### 34.4 历史会话置顶与安全删除
+
+`session_store.py` 使用独立的空 `.pin` 标记文件表示置顶状态，避免修改会话 JSON 的 `mtime` 或被下一轮自动保存覆盖。超出 30 条上限执行自动清理时跳过存在 `.pin` 的存档；置顶与删除均通过 `_session_path_for_update()` 校验完整会话 ID（拒绝编号、前缀或清洗后匹配）、校验文件内 `session_id` 与文件名一致，并拒绝符号链接与重解析点。Web 侧栏同步提供图钉置顶（进行中会话固定排最前）和核对摘要与工作目录后的确认删除。
+
+### 34.5 回归依据
+
+- [Leader 架构测试](../tests/test_leader_architecture.py)、[思考与客户端配置测试](../tests/test_reasoning_config.py)和[开发 harness 测试](../tests/test_developer_harness.py)覆盖 256k 默认窗口、400 自愈、流式安全重试、当前轮 `reasoning_content` 保护及失败摘要保留。
+- [UI 适配器测试](../tests/test_ui_adapter.py)、[工作台服务端测试](../tests/test_web_server.py)和[前端行为测试](../tests/test_web_frontend_behavior.mjs)覆盖日志缓冲、`/api/logs`、WS 事件、日志面板交互及会话置顶/删除。
+- [错误传播测试](../tests/test_error_propagation.py)覆盖失败退出码语义并补齐 `HYDRA_HOME` 临时隔离。

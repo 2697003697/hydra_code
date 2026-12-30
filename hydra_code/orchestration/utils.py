@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from ..clients.base import Message, Role, ToolDefinition
+from ..config import DEFAULT_CONTEXT_WINDOW
 from ..memory import count_tokens
 
 
@@ -134,7 +135,7 @@ def guard_messages_for_window(
     """保留系统提示、当前任务与最近的调用结果，按完整轮次淘汰旧历史。"""
     if not messages:
         return []
-    window = int(context_window or 64000)
+    window = int(context_window or DEFAULT_CONTEXT_WINDOW)
     # 工具定义占用输入空间。小窗口也必须给回复留出空间。
     budget = min(int(window * 0.72), window - tool_tokens - max(1, min(1024, window // 8)))
     if sum(_estimate_message_tokens(m) for m in messages) <= budget:
@@ -148,8 +149,12 @@ def guard_messages_for_window(
             result[i] = replace(
                 result[i], content=content[:old_tool_limit] + "\n...[已为控制上下文长度而截断]"
             )
+    last_user_idx = max(
+        (i for i, m in enumerate(result) if m.role == Role.USER),
+        default=0,
+    )
     for i, msg in enumerate(result):
-        if msg.reasoning_content and i < len(result) - 2:
+        if msg.reasoning_content and (i < last_user_idx or not msg.tool_calls):
             result[i] = replace(msg, reasoning_content=None)
 
     sizes = [_estimate_message_tokens(m) for m in result]
@@ -187,8 +192,7 @@ def guard_messages_for_window(
     if used <= budget:
         return current
 
-    # 最后一组也可能单独超窗。不给调用参数截断 JSON，只压缩结果正文。
-    current = [replace(m, reasoning_content=None) if m.reasoning_content else m for m in current]
+    # 最后一组也可能单独超窗。先只截断结果正文，仍超窗时再清理 reasoning_content。
     fixed = sum(_estimate_message_tokens(m) for m in current if m.role != Role.TOOL)
     outputs = [m for m in current if m.role == Role.TOOL]
     remaining = budget - fixed
@@ -205,9 +209,15 @@ def guard_messages_for_window(
         content = value[:head] + marker + (value[-tail:] if tail else "")
         return replace(msg, content=content)
 
-    # 不同编码下字符数与 token 数比例不同，用实际估算器核定可保留的头尾长度。
-    if not outputs or sum(_estimate_message_tokens(shorten(m, 0)) for m in outputs) > remaining:
-        raise ValueError(f"当前任务和必要上下文超出模型上下文窗口（{window} tokens），请缩短输入或减少附件。")
+    min_outputs = sum(_estimate_message_tokens(shorten(m, 0)) for m in outputs) if outputs else 0
+    if not outputs or min_outputs > remaining:
+        current = [replace(m, reasoning_content=None) if m.reasoning_content else m for m in current]
+        fixed = sum(_estimate_message_tokens(m) for m in current if m.role != Role.TOOL)
+        remaining = budget - fixed
+        if sum(_estimate_message_tokens(m) for m in outputs) <= remaining:
+            return current
+        if not outputs or min_outputs > remaining:
+            raise ValueError(f"当前任务和必要上下文超出模型上下文窗口（{window} tokens），请缩短输入或减少附件。")
     lo, hi = 0, max(len(m.content or "") for m in outputs)
     while lo < hi:
         mid = (lo + hi + 1) // 2

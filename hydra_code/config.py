@@ -161,30 +161,12 @@ class ModelProfile:
 
 VALID_ROLES: tuple[str, ...] = ("fast", "pro", "sonnet", "opus")
 SUPPORTED_PROVIDERS: tuple[str, ...] = ("openai", "openai-compatible", "azure", "deepseek")
+DEFAULT_CONTEXT_WINDOW = 256_000
 
 
 def infer_context_window(model_name: Optional[str]) -> int:
-    """按常见模型命名推断默认上下文窗口（Token）；未知模型保守按 32k 处理。"""
-    name = (model_name or "").strip().lower()
-    if not name:
-        return 32_768
-    if any(k in name for k in ("gemini-2.5", "gemini-2", "gemini-1.5")):
-        return 1_000_000
-    if any(k in name for k in ("claude-4", "claude-3", "claude-sonnet", "claude-opus", "claude-haiku", "gpt-4.1", "gpt-5")):
-        return 200_000
-    if any(k in name for k in (
-        "gpt-4o", "gpt-4-turbo", "o1", "o3", "o4", "deepseek", "qwen", "glm-4",
-        "kimi", "moonshot", "step-", "minimax", "doubao",
-        "llama-3.1", "llama-3.2", "llama-3.3", "mistral-large",
-    )):
-        return 128_000
-    if any(k in name for k in ("gpt-4-32k", "mixtral")):
-        return 32_768
-    if "gpt-3.5" in name:
-        return 16_384
-    if "gpt-4" in name:
-        return 8_192
-    return 32_768
+    """任意模型未显式配置上下文窗口时统一按 256k 处理。"""
+    return DEFAULT_CONTEXT_WINDOW
 
 
 @dataclass
@@ -898,7 +880,7 @@ models:
     model_name: "deepseek-chat"
     description: "DeepSeek 官方 OpenAI 兼容接口"
     max_tokens: 4096
-    # context_window: 128000  # 可选：显式指定上下文窗口 Token 数
+    # context_window: 256000  # 可选：显式指定上下文窗口 Token 数
     # request_timeout: 120    # 可选：覆盖全局请求超时（秒）
     # allow_insecure_http: false # 默认仅允许 HTTPS 与本机回环 HTTP；连接内网 HTTP 时才设为 true
     # reasoning_preset: "auto" # 可选：auto / reasoning_effort / enable_thinking / thinking_budget / thinking_object / none / custom

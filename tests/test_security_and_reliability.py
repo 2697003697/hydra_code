@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import socket
 import sys
 import zlib
@@ -176,6 +177,9 @@ class WriteScopeAndBatchIsolationTests(TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        env = patch.dict(os.environ, {"HYDRA_HOME": str(self.root / ".hydra-home")})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_traversal_and_non_readonly_command_blocked_and_undeclared_module_serialized(self):
         self.assertFalse(is_within_target_files("src/../secret.py", ["src"]))
@@ -210,6 +214,9 @@ class AtomicWriteUndoAndHistoryTests(IsolatedAsyncioTestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        env = patch.dict(os.environ, {"HYDRA_HOME": str(self.root / ".hydra-home")})
+        env.start()
+        self.addCleanup(env.stop)
 
     def _make_registry(self) -> ToolRegistry:
         registry = ToolRegistry(auto_approve=True)
@@ -347,6 +354,9 @@ class EmptyAfterFailedToolAndSalvageTests(IsolatedAsyncioTestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        env = patch.dict(os.environ, {"HYDRA_HOME": str(self.root / ".hydra-home")})
+        env.start()
+        self.addCleanup(env.stop)
 
     async def _run_json(self, mode, agents, prompt):
         cfg = Config(auto_approve=True, single_model_mode=(mode == "fast"), default_work_mode=mode)
@@ -476,6 +486,7 @@ class JsonCliAndMiscHardeningTests(IsolatedAsyncioTestCase):
 
             out_init = StringIO()
             with (
+                patch.dict(os.environ, {"HYDRA_HOME": str(Path(tmp) / ".hydra-home")}),
                 patch("sys.stdout", out_init),
                 patch.object(cli, "_create_session", side_effect=RuntimeError("init boom")),
             ):

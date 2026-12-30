@@ -52,12 +52,13 @@ def _make_agent(role, *responses):
 
 class ContextWindowAndAutoCompactTests(IsolatedAsyncioTestCase):
     def test_infer_context_window_and_config_precedence(self):
-        self.assertEqual(infer_context_window("deepseek-chat"), 128_000)
-        self.assertEqual(infer_context_window("claude-sonnet-4"), 200_000)
-        self.assertEqual(infer_context_window("gemini-2.5-pro"), 1_000_000)
-        self.assertEqual(infer_context_window("gpt-4"), 8_192)
-        self.assertEqual(infer_context_window("gpt-3.5-turbo"), 16_384)
-        self.assertEqual(infer_context_window("unknown-custom"), 32_768)
+        self.assertEqual(infer_context_window("deepseek-chat"), 256_000)
+        self.assertEqual(infer_context_window("claude-sonnet-4"), 256_000)
+        self.assertEqual(infer_context_window("gemini-2.5-pro"), 256_000)
+        self.assertEqual(infer_context_window("gpt-4"), 256_000)
+        self.assertEqual(infer_context_window("gpt-3.5-turbo"), 256_000)
+        self.assertEqual(infer_context_window("unknown-custom"), 256_000)
+        self.assertEqual(infer_context_window(None), 256_000)
 
         cfg = parse_config({
             "auto_compact": False,
@@ -75,7 +76,7 @@ class ContextWindowAndAutoCompactTests(IsolatedAsyncioTestCase):
             },
         })
         self.assertFalse(cfg.auto_compact)
-        self.assertEqual(cfg.get_role_context_window("fast"), 128_000)
+        self.assertEqual(cfg.get_role_context_window("fast"), 256_000)
         self.assertEqual(cfg.get_role_context_window("pro"), 64_000)
         self.assertEqual(cfg.get_role_context_window("sonnet"), 16_000)
 

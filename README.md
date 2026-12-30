@@ -1,6 +1,6 @@
 # Hydra Code
 
-当前版本 **v2.4.3** · [更新日志](CHANGELOG.md) · [架构决策](docs/ARCHITECTURE_DECISIONS.md)
+当前版本 **v2.4.4** · [更新日志](CHANGELOG.md) · [架构决策](docs/ARCHITECTURE_DECISIONS.md)
 
 Hydra Code 是一个在本地终端运行的 AI 编程助手。它通过 OpenAI 兼容接口调用模型，支持按角色选择模型、自动路由、Leader 分工和分批并行执行。
 
@@ -88,7 +88,7 @@ roles:
     model_name: "gpt-4"
 ```
 
-`single_model_mode: true` 时按 `default_work_mode` 选择单模型角色；设为 `false` 时启动自动路由。`provider` 仅用于协议适配（支持 `openai` / `openai-compatible` / `deepseek` / `azure`，其他兼容 OpenAI 接口的服务商统一填 `openai` 并设置 `base_url`）。模型 `base_url` 默认仅允许 `https://` 与回环地址 `http://`（`localhost` / `127.0.0.1` / `::1`）；如需连接非回环明文 `http://` 端点，必须在模型或内联角色配置中显式设置 `allow_insecure_http: true`（或在 Web 工作台模型表单中勾选对应选项）。配置同时支持可选的 `context_window`（窗口 Token 数，未填按模型名推断）、`request_timeout`（请求超时秒数，角色 → 模型 → 全局 → 120s）、`auto_compact`（默认 `true`）、`verify_after_edit`（默认 `true`，修改源码文件后未跑验证命令时在单模型/Auto 简单路径最多提醒一次）、Azure 专用的 `api_version`，以及模型/角色/全局思考强度配置（`default_reasoning_effort`、`reasoning_preset`、`reasoning_effort`、`reasoning_field`、`reasoning_values`）：
+`single_model_mode: true` 时按 `default_work_mode` 选择单模型角色；设为 `false` 时启动自动路由。`provider` 仅用于协议适配（支持 `openai` / `openai-compatible` / `deepseek` / `azure`，其他兼容 OpenAI 接口的服务商统一填 `openai` 并设置 `base_url`）。模型 `base_url` 默认仅允许 `https://` 与回环地址 `http://`（`localhost` / `127.0.0.1` / `::1`）；如需连接非回环明文 `http://` 端点，必须在模型或内联角色配置中显式设置 `allow_insecure_http: true`（或在 Web 工作台模型表单中勾选对应选项）。配置同时支持可选的 `context_window`（窗口 Token 数，未填默认 256k / 256000）、`request_timeout`（请求超时秒数，角色 → 模型 → 全局 → 120s）、`auto_compact`（默认 `true`）、`verify_after_edit`（默认 `true`，修改源码文件后未跑验证命令时在单模型/Auto 简单路径最多提醒一次）、Azure 专用的 `api_version`，以及模型/角色/全局思考强度配置（`default_reasoning_effort`、`reasoning_preset`、`reasoning_effort`、`reasoning_field`、`reasoning_values`）：
 
 - 支持标准档位 `default`（继承）/ `off` / `low` / `medium` / `high` / `xhigh` / `max` 和自定义档位。自定义映射可传递布尔值、有限数值或 JSON 对象。建议在 YAML 中将 `"off"` 加上引号。若加载配置时报告数值溢出，请检查自定义映射中的 `.inf`、`1e309` 等值。
 - 协议预设支持 `auto`、`reasoning_effort`、`enable_thinking`、`thinking_budget`、`thinking_object`、`none`、`custom`；`reasoning_field` 支持点号嵌套路径与 `extra_body` 多键合并（禁止覆盖 `model`/`messages`/`tools`/`stream` 等核心协议字段）。
@@ -164,8 +164,10 @@ hydra web -d ./demo -p 8765 --no-browser
 
 工作台与 CLI 共享同一套多模型协作引擎，主要能力包括：
 
+- 在左侧的**历史会话**中，点击记录右侧的图钉可置顶或取消置顶，进行中的会话始终排在最前。点击垃圾桶后，核对摘要和工作目录再确认删除。删除会同步移除 CLI 使用的本地存档，无法撤销。删除当前会话会开启空白会话，如有任务正在执行，需先停止该任务。
 - **可视化模型与凭据中心（左下角设置弹窗，`Ctrl+,`）**：整合「模型与凭据」「角色映射」「全局参数」「统计与变更」四个标签页，支持增删改模型库、掩码录入密钥（本机加密存储或 `env:` 引用）、一键测试连通性、在新增/编辑模型表单内直接配置「思考模式配置」（自动识别联动、协议预设、自定义字段与自定义强度行、实时 JSON 参数预览）、四级角色映射（含角色永久默认思考强度与不支持提示）、开关式全局参数（含全局默认思考强度与改后验证提醒）以及分角色 Token、缓存命中、估算费用与文件变更统计。
 - **双栏协作工作台与自适应布局**：默认采用温暖亮色主题（支持切换暗色），双主题小字与交互按钮均达 WCAG AA 对比度标准；左侧可自由拖拽调整宽度并支持收起（`Ctrl+B`，窄屏跨断点自动收起抽屉）管理历史会话（支持当前/全部目录切换、进行中会话实时置顶、干净预览摘要及跨目录副本恢复）；输入栏外部上方提供工作目录胶囊（点击调用系统资源管理器选择目录，旁配手动输入按钮与 Git/规范文件标签）；主区将 AI 消息名称统一展示为 `hydra`，采用块级增量流式渲染并完整支持 GFM Markdown 表格、未闭合代码块实时成块、暖色渐变粒子运行指示器、右上角 Token 实时同步，以及限高、可自由折叠并在结束后自动收起为摘要条的 Leader/Parallel 看板与任务清单；历史回放通过独立展示投影拆离附件与已批准方案提示，按结构化结果展示工具成败，并通过 `call_id` 精确关联工具目标路径；内置交互式工具审批/Diff（强制回滚含应用内二次确认）/澄清/`/plan` 卡片、统一的弹窗焦点管理与键盘无障碍支持、多标签运行态实时同步与全局停止（支持中英文标点后 `@文件` 自动补全、Markdown 反斜杠转义与链接保护、压缩对话即时重绘、代码块复制与回到底部）。
+- **实时日志专属看板**：右侧提供可折叠、可拖拽调宽的实时日志面板（顶栏「实时日志」按钮或 `Alt+L` 开关，宽屏 `>= 1280px` 默认展开，窄屏抽屉化），支持按级别（`ERROR`/`WARN`/`INFO`）、分类（`llm`/`tool`/`leader`/`routing`/`system`）与关键词筛选、自动滚底/回到底部、复制与清空、未读错误角标、展开错误详情及从 Leader 失败行一键跳转对应日志；后端维护 500 条环形缓冲，提供 `GET /api/logs`、`DELETE /api/logs` 与 WebSocket `log_entry`/`logs_cleared` 事件。
 - **直观底栏选择器与四档权限模式**：输入框底栏直接显示当前选中的执行/权限模式、思考程度与协作策略（`Auto` / `Leader` / `Parallel` / 单模型角色，切换即生效且不误触发发送）。「思考程度」胶囊在一级菜单提供统一档位与自定义强度快捷输入，二级「按角色分别设定 ▸」展开面板可独立控制 `fast`/`pro`/`sonnet`/`opus` 四个角色并支持一键重置。权限模式在 `规划模式 (plan)`（只读调研出方案）、`请求审查 (review)`（常规与高危操作均需确认）、`自动模式 (auto)`（自动放行常规编辑、常用只读/测试/构建命令与联网，未知命令、高危操作与读取敏感文件仍须确认）与 `极速模式 (turbo)`（本会话全部免确认）四档间互斥切换；批准规划方案执行后自动恢复原非规划权限档位。
 - **四道本地安全护栏**：仅允许绑定回环地址（`127.0.0.1` / `localhost` / `::1`）；启动输出带 `#token=...` 片段的回环地址，前端通过 `POST /api/auth/bootstrap` 兑换按端口来源隔离的 `Authorization: Bearer` 会话令牌并存入 `sessionStorage`（12 小时空闲 / 24 小时最长有效期，可通过 `POST /api/auth/logout` 吊销），WebSocket 经 `POST /api/auth/ws-ticket` 申请 30 秒一次性票据建连（不再使用跨端口共享 Cookie）；校验 `Host` / `Origin` / `Referer` / `Sec-Fetch-Site` 防御 DNS 重绑定与跨站调用；任何接口、错误与日志均严禁回显完整明文密钥。
 
@@ -181,6 +183,7 @@ hydra web -d ./demo -p 8765 --no-browser
 - **结构化委派与安全并发**：`delegate_task` 支持 `target_files` 与 `acceptance_criteria`；同轮多个任务仅在目标文件明确互不重叠时并发执行，否则自动串行。
 - **客观账单与闭环返工**：Worker 返回结果自动附带程序记录的文件变更和命令状态；`review_task(approved=false)` 会复用原 Worker 上下文返工，并支持无进展预警与 `escalate_to` 阶梯升级。
 - **按需澄清与分层循环治理**：仅向 Leader 开放 `ask_user` 工具（先自查、仅关键歧义才提问、非交互走默认方案）；交互模式不设固定小轮数硬上限（单模型同步），非交互默认 `50` 轮（支持 `max_turns` / `--max-turns`），并配合两级环路/停滞检测（先软纠偏、再交还用户或安全停止），Worker 保留独立 `20` 步预算。
+- **失败可见性与思考链保护**：Worker 或委派调用失败时在监控看板与实时日志中保留具体失败摘要与错误详情，且多轮工具调用期间保护当前轮 `reasoning_content`，降低思考模型与代理接口的 400/流中断失败率。
 - **架构决策文档**：关于模式选型、KV Cache 权衡、权限约束与返工控制的设计说明详见 [docs/ARCHITECTURE_DECISIONS.md](docs/ARCHITECTURE_DECISIONS.md)。
 
 ### 并行模式
@@ -279,15 +282,15 @@ Leader 会根据用户意图调整行为：
 - 命令与文件安全精修：`command_guard.py` 对复合与嵌套命令做引号感知解析并收紧 `auto` 模式安全命令白名单，高危命令执行前创建零侵入 Git 安全快照；无 shell 元字符的纯只读查询命令默认免确认，免确认前会校验并绑定工作区/当前目录之外的可信可执行文件（Windows 仅限 `.exe`/`.com`）且不经 shell 直接执行，无法解析的命令自动降级为 `standard` 确认，常规命令选 `a` 仅在本会话放行该命令前缀；`edit_file`/覆盖写入启用 Read-before-Edit 硬护栏、分块流式指纹二次校验（`FileWriteGuard`）、按路径串行锁与取消落盘收敛，避免等待确认或并发写入覆盖新改动；`delete_file` 回收区移入失败时直接中止删除，且同轮大文件/目录移动后由工具重建源路径仍可无损 `/undo`（外部新建同名文件继续受保护）。
 - 自动工作区工具链画像与统一提示词内核：轻量上下文零子进程识别 Git 分支、Python `.venv`/`pytest`/`unittest`、Node 包管理器与脚本、Go/Rust/Java/.NET 等工具链提示；全模式共用 `hydra_code/prompts.py` 工程纪律与工具/并发路由策略（静态前置保护前缀缓存），并在单模型与 Auto 简单路径提供可关闭的 `verify_after_edit` 单次验证闭环提醒。
 - 轻量 AST 符号级 Repo Map：`/context` 与各模式轻量上下文会自动附带 Python AST / 多语言正则顶层符号索引，降低前期探索轮数。
-- **上下文窗口** 按角色设置、模型设置、模型名推断的顺序确定。单模型、Auto、Leader、Worker、Parallel 和只读规划会在请求前估算消息、工具定义与回复所需的空间。预算紧张时优先保留当前需求和最近的工具调用配对，必要时缩短工具结果。若仍超出窗口，请缩短输入、减少附件或改用更大窗口的模型。
+- **上下文窗口** 按角色设置、模型设置、默认 256k（256000）的顺序确定。单模型、Auto、Leader、Worker、Parallel 和只读规划会在请求前估算消息、工具定义与回复所需的空间。预算紧张时优先保留当前需求和最近的工具调用配对，必要时缩短工具结果。若仍超出窗口，请缩短输入、减少附件或改用更大窗口的模型。
 - **自动压缩** 在交互式单模型会话接近历史预算的 80% 且消息足够时触发。设置 `auto_compact: false` 可关闭，非交互单次模式不会额外调用模型压缩历史。
 - 超长工具输出落盘与分页回读：超过 8000 字符的工具输出自动落盘至会话临时目录（仅向 `read_file` 开放只读白名单，写/改/删仍严守工作区边界），消息内展示头尾预览与 `read_file` 分页路径，会话重置或退出时自动销毁清理。
 - 搜索、编码、批量编辑与后台长任务：`search_code` 优先解析工作区/当前目录之外的可信 `rg`（30 秒超时；无 `rg` 或中文零命中时回退 Python 扫描，正则回退限制模式长度、单行长度与文件数并在隔离的 `-I -B` 子进程中限时 10 秒执行，支持 `offset`/`max_matches` 分页）；统一编码识别（`codebase/encoding.py`）支持 BOM（含 UTF-16/UTF-32 字节序保留） / UTF-8 / GB18030 / 系统编码并按原编码写回，`edit_file` 保留原有 `CRLF`/`CR`/`LF` 行尾且支持 `edits` 数组同文件原子批量编辑；`run_command` 支持 `background=true` 配合 `check_command`/`stop_command` 执行长耗时测试或构建（退出自动清理残留进程）；`todo_write` 仅对单模型/Auto 简单路径开放（与 Leader/Parallel 协作看板隔离），并在回合结束或取消时自动收口未完成项。
-- API 重试与超时控制：支持可配置 `request_timeout`（连接/读超时分离）以及带 jitter、优先遵循 `Retry-After` 并受总时长上限（30s）约束的指数退避重试。
+- API 重试与超时控制：支持可配置 `request_timeout`（连接/读超时分离）以及带 jitter、优先遵循 `Retry-After` 并受退避总时长上限（30s，仅累计等待退避时间、不计入慢请求耗时）约束的指数退避重试；支持流式中途异常的安全重试（尚未向用户输出可见内容或回调标记重试安全时）以及对 400 思考/温度参数与消息结构（`reasoning_content` / `assistant(tool_calls)` 空 `content`）的一次性自愈降级，日志自动脱敏凭据。
 - 模型单价与费用核算：在 `models`（或内联角色）中按需配置 `input_price_per_1m`、`output_price_per_1m`、`cached_price_per_1m`、`currency` 后，`/stats` 与 `--output-format json` 会自动核算估算费用。
 - 并行模式按模块与 `target_files` 分批执行，自动拆开目标文件重叠的并发模块并按模块唯一 ID 原子加锁，并同样遵守 `--max-turns` / `max_turns` 上限；内置结构化协作工具 `share_discovery`（增量同步发现至下游、修复与整合阶段）与 `request_help`（预读文件 + 只读工具协助），并接入 `LoopDetector` 与并发写范围保护。
 - 非交互错误传播与退出码一致性：纯文本与 `--output-format json` 在单模型、Auto、Leader、Parallel 四种模式下共用同一失败判定；无可用模型、API 异常、环路停滞、达到轮数/步数上限、零动作空响应，或 Parallel 存在失败且未修复/未在整合阶段写盘补救的模块时，均返回退出码 `1` 并在 JSON 中标记 `"ok": false` 与保留原始 `error`。这里的 `ok: true` 表示本轮模型/协作流程成功收敛完成（允许执行期间个别工具失败后由模型自行纠错），工具执行后的静默完成以及失败模块经修复或整合补救后成功收尾均返回退出码 `0` / `"ok": true`。
-- 每轮对话完成后自动以原子方式（临时文件 + `fsync` + 替换）保存到 `~/.hydra-code-sessions/`（保留最近 30 条，写入前拒绝符号链接/重解析点并在 Windows 经 `advapi32` 设置与校验仅当前用户/系统可访问的私有 ACL、在 POSIX 使用 `0o700`/`0o600` 与 `O_EXCL`；保存失败会给出提醒；工具消息附带结构化执行成败状态仅用于本地回放，不发往模型接口），默认严格按当前工作目录隔离；使用 `/sessions [--all]`（会校验编码与结构并提示损坏文件）与 `/resume [编号或ID] [--all]` 恢复（跨目录恢复会创建当前目录副本，原会话保持不变）；`/clear` 清空当前对话历史。
+- 每轮对话完成后自动以原子方式（临时文件 + `fsync` + 替换）保存到 `~/.hydra-code-sessions/`（保留最近 30 条及更早的已置顶会话，写入前拒绝符号链接/重解析点并在 Windows 经 `advapi32` 设置与校验仅当前用户/系统可访问的私有 ACL、在 POSIX 使用 `0o700`/`0o600` 与 `O_EXCL`；保存失败会给出提醒；工具消息附带结构化执行成败状态仅用于本地回放，不发往模型接口），默认严格按当前工作目录隔离；使用 `/sessions [--all]`（会校验编码与结构并提示损坏文件）与 `/resume [编号或ID] [--all]` 恢复（跨目录恢复会创建当前目录副本，原会话保持不变）；`/clear` 清空当前对话历史。
 - 工作区上下文扫描在 Git 仓库中优先调用可信 `git ls-files -z` 以兼顾速度与原生忽略语义，非 Git 环境回退到支持嵌套 `.gitignore`、`.git/info/exclude` 与上限早停的本地扫描；遍历、搜索、目录复制、删除、移动与 `@目录` 展开/补全均拦截指向工作区外的符号链接与 Windows Junction/重解析点。
 - `fetch_url` 禁用环境代理与自动解压（应用层限制解压后 2 MiB），并将连接固定到已校验的公网 IP 以防范 DNS 重绑定；文件工具会校验工作目录边界（含遍历/复制越界符号链接与重解析点拦截），`copy_file` 采用临时文件原子替换并在替换前复核目标边界，`/undo` 即使在 `--force` 下也会校验父目录仍位于工作区内并在普通回滚中检查未变更父目录的身份变化；`edit_file` 严格校验参数（仅显式 `new_content=""` 表示删除、`replace_all` 仅接受布尔值），且 `write_file`/`edit_file` 采用原子替换避免写失败截断原文件。
 - JSON CLI 模式（`--output-format json`）保证无前置装饰输出，统一以 UTF-8 单行 JSON 输出（兼容 Windows GBK 控制台与 emoji）；参数解析错误（如 `--max-turns bad`）返回退出码 `2` 与 JSON，无模型、配置损坏或初始化异常均返回单条纯净 JSON 与非零退出码，载荷同步提供 `files_created`、`files_modified` 与 `files_deleted`。

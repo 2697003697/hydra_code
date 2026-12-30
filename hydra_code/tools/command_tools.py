@@ -771,6 +771,7 @@ class CheckCommandTool(Tool):
                         "description": "Optional character cursor returned by a previous call for incremental output.",
                     },
                 },
+                "required": [],
             },
         )
 

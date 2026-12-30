@@ -381,7 +381,7 @@ def infer_reasoning_preset(
         or "api.deepseek.com" in url
         or "api.openai.com" in url
         or "generativelanguage.googleapis.com" in url
-        or model.startswith(("o1", "o3", "o4", "gpt-5"))
+        or model.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
     ):
         return "reasoning_effort"
     if "open.bigmodel.cn" in url or "volces.com" in url or "ark.cn-" in url:

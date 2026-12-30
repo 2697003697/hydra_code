@@ -16,6 +16,18 @@ _TOOL_ARGS_EMIT_STEP = 256
 _TOOL_ARGS_EMIT_INTERVAL = 0.08
 _ALLOWED_LOOP_ACTIONS = frozenset({"continue", "finish", "abort", "guide"})
 _ALLOWED_PLAN_ACTIONS = frozenset({"execute", "revise", "cancel"})
+_ALLOWED_LOG_LEVELS = frozenset({"debug", "info", "warn", "error"})
+_ALLOWED_LOG_CATEGORIES = frozenset({"routing", "llm", "leader", "worker", "tool", "system"})
+_MAX_LOG_DETAIL_CHARS = 4000
+
+
+def _infer_monitor_log_level(message: str) -> str:
+    text = str(message or "")
+    if any(k in text for k in ("失败", "异常", "出错", "错误", "中断")):
+        return "error"
+    if any(k in text for k in ("预警", "降级", "重试", "串行", "超时", "上限")):
+        return "warn"
+    return "info"
 
 
 def _default_assumption_reply(default_assumption: str) -> str:
@@ -159,8 +171,15 @@ class _WebLeaderMonitor:
         self._adapter.emit({"type": "monitor_update", "monitor": self.snapshot()})
 
     def add_log(self, message: str) -> None:
-        self.logs.append(str(message).strip())
+        text = str(message).strip()
+        self.logs.append(text)
         self._push()
+        self._adapter.emit_log(
+            text,
+            level=_infer_monitor_log_level(text),
+            category="leader",
+            role=self.leader_role,
+        )
 
     def update_round(self, current: int, max_rounds: Optional[int] = None) -> None:
         self.current_round = current
@@ -230,8 +249,14 @@ class _WebParallelMonitor:
         self._adapter.emit({"type": "monitor_update", "monitor": self.snapshot()})
 
     def add_log(self, message: str) -> None:
-        self.logs.append(str(message).strip())
+        text = str(message).strip()
+        self.logs.append(text)
         self._push()
+        self._adapter.emit_log(
+            text,
+            level=_infer_monitor_log_level(text),
+            category="worker",
+        )
 
     def update_task(self, name: str, status: str) -> None:
         self.tasks[str(name)] = str(status)
@@ -252,12 +277,50 @@ class WebUIAdapter:
         queue: Optional[asyncio.Queue[dict[str, Any]]] = None,
         *,
         on_tool_result: Optional[Callable[[], None]] = None,
+        on_log: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         self.queue: asyncio.Queue[dict[str, Any]] = queue if queue is not None else asyncio.Queue()
         self._on_tool_result = on_tool_result
+        self._on_log = on_log
         self._pending: dict[str, asyncio.Future[Any]] = {}
         self._closed = False
         self._active_monitor: Any = None
+
+    def emit_log(
+        self,
+        message: str,
+        *,
+        level: str = "info",
+        category: str = "system",
+        role: str = "",
+        task_id: str = "",
+        detail: str = "",
+    ) -> None:
+        norm_level = str(level or "info").strip().lower()
+        if norm_level not in _ALLOWED_LOG_LEVELS:
+            norm_level = "info"
+        norm_cat = str(category or "system").strip().lower()
+        if norm_cat not in _ALLOWED_LOG_CATEGORIES:
+            norm_cat = "system"
+        clean_detail = str(detail or "")
+        if len(clean_detail) > _MAX_LOG_DETAIL_CHARS:
+            clean_detail = clean_detail[:_MAX_LOG_DETAIL_CHARS] + "\n...[日志详情已截断]"
+        entry: dict[str, Any] = {
+            "ts": time.time(),
+            "level": norm_level,
+            "category": norm_cat,
+            "role": str(role or ""),
+            "task_id": str(task_id or ""),
+            "message": str(message or "").strip(),
+            "detail": clean_detail,
+        }
+        if self._on_log is not None:
+            try:
+                self._on_log(entry)
+                return
+            except Exception:
+                pass
+        self.emit({"type": "log_entry", "entry": entry})
 
     @property
     def is_monitor_active(self) -> bool:
@@ -375,6 +438,7 @@ class WebUIAdapter:
 
     def print_turn_header(self, title: str) -> None:
         self.emit({"type": "turn_header", "title": str(title)})
+        self.emit_log(f"开始回合：{title}", category="system")
 
     def print_turn_footer(self, elapsed: float, stats_obj: Any = None, extra: str = "") -> None:
         stats_payload: Optional[dict[str, Any]] = None
@@ -412,6 +476,20 @@ class WebUIAdapter:
         call_id: str = "",
     ) -> None:
         prefix = f"[{role}] " if role else ""
+        target = next(
+            (args[key] for key in (
+                "command", "file_path", "path", "directory_path", "source", "pattern", "url"
+            ) if key in args),
+            "",
+        )
+        target_str = str(target)
+        # 监控面板活跃时主时间线隐去参数，但专属日志看板仍保留目标路径/命令便于排障
+        self.emit_log(
+            f"调用工具 {tool_name}" + (f"：{target_str[:120]}" if target_str else ""),
+            category="tool",
+            role=role,
+            detail=target_str if len(target_str) > 120 else "",
+        )
         if self.is_monitor_active:
             self.log_monitor(f"{prefix}执行 {tool_name}")
             self.emit({
@@ -422,18 +500,12 @@ class WebUIAdapter:
                 "target": "",
             })
             return
-        target = next(
-            (args[key] for key in (
-                "command", "file_path", "path", "directory_path", "source", "pattern", "url"
-            ) if key in args),
-            "",
-        )
         self.emit({
             "type": "tool_start",
             "call_id": str(call_id or ""),
             "role": role,
             "tool_name": tool_name,
-            "target": str(target),
+            "target": target_str,
         })
 
     def _notify_tool_result(self) -> None:
@@ -454,6 +526,16 @@ class WebUIAdapter:
         call_id: str = "",
     ) -> None:
         prefix = f"[{role}] " if role else ""
+        summary = ""
+        if not success and output:
+            summary = next((line.strip() for line in output.splitlines() if line.strip()), "")
+        self.emit_log(
+            f"工具 {tool_name} {'完成' if success else '失败'}" + (f"：{summary[:160]}" if (not success and summary) else ""),
+            level="info" if success else "error",
+            category="tool",
+            role=role,
+            detail=(output or "")[:_MAX_LOG_DETAIL_CHARS] if not success else "",
+        )
         if self.is_monitor_active:
             icon = "✓" if success else "✗"
             self.log_monitor(f"{prefix}{icon} {tool_name}")
@@ -467,9 +549,6 @@ class WebUIAdapter:
             })
             self._notify_tool_result()
             return
-        summary = ""
-        if not success and output:
-            summary = next((line.strip() for line in output.splitlines() if line.strip()), "")
         self.emit({
             "type": "tool_result",
             "call_id": str(call_id or ""),
@@ -482,12 +561,15 @@ class WebUIAdapter:
 
     def print_phase(self, phase: str, description: str = "") -> None:
         self.emit({"type": "phase", "phase": str(phase), "description": str(description)})
+        msg = f"{phase}" + (f"：{description}" if description else "")
+        self.emit_log(msg, category="system")
 
     def print_module_status(self, modules: list[dict]) -> None:
         self.emit({"type": "module_status", "modules": list(modules)})
 
     def print_error(self, error: str) -> None:
         self.emit({"type": "error", "message": str(error)})
+        self.emit_log(str(error), level="error", category="system", detail=str(error))
 
     def print_stats(self, stats_data: dict) -> None:
         self.emit({"type": "stats", "data": dict(stats_data)})

@@ -420,3 +420,77 @@ class LeaderArchitectureTests(IsolatedAsyncioTestCase):
         self.assertIn("first task alpha", first_msgs[1].content)
         self.assertIn("second task beta", second_msgs[1].content)
         self.assertIn("完成 task_1", second_msgs[1].content)
+
+    async def test_active_turn_reasoning_content_preserved_and_worker_error_visible(self):
+        from hydra_code.orchestration.utils import guard_messages_for_window
+        from hydra_code.tools.command_tools import CheckCommandTool
+        from hydra_code.ui import LeaderMonitor, ui
+
+        huge = "x" * (LEADER_CONTEXT_GUARD_CHARS + 2000)
+        opus_dummy, _ = make_agent(ModelRole.OPUS, reply("ok"))
+        leader = self.make_leader(opus_dummy)
+        active_msgs = [
+            Message(Role.SYSTEM, "sys"),
+            Message(Role.USER, "single task"),
+            Message(Role.ASSISTANT, "", reasoning_content="think-1", tool_calls=[ToolCall("c1", "read_file", {})]),
+            Message(Role.TOOL, huge, tool_call_id="c1"),
+            Message(Role.ASSISTANT, "", reasoning_content="think-2", tool_calls=[ToolCall("c2", "read_file", {}), ToolCall("c3", "read_file", {})]),
+            Message(Role.TOOL, "r2", tool_call_id="c2"),
+            Message(Role.TOOL, "r3", tool_call_id="c3"),
+            Message(Role.ASSISTANT, "", reasoning_content="think-3", tool_calls=[ToolCall("c4", "read_file", {})]),
+            Message(Role.TOOL, "r4", tool_call_id="c4"),
+            Message(Role.ASSISTANT, "", reasoning_content="think-4", tool_calls=[ToolCall("c5", "read_file", {})]),
+            Message(Role.TOOL, "r5", tool_call_id="c5"),
+        ]
+        prepared = leader._prepare_leader_messages(active_msgs)
+        self.assertEqual(prepared[2].reasoning_content, "think-1")
+        self.assertEqual(prepared[4].reasoning_content, "think-2")
+        self.assertIn("已为控制上下文长度而截断", prepared[3].content)
+
+        # 多工具并发导致 assistant 位于倒数第 3 位时，窗口裁剪也应保留其 reasoning_content
+        window_msgs = [
+            Message(Role.SYSTEM, "sys"),
+            Message(Role.USER, "task"),
+            Message(Role.ASSISTANT, "", reasoning_content="active-rc", tool_calls=[ToolCall("a1", "read_file", {}), ToolCall("a2", "read_file", {})]),
+            Message(Role.TOOL, "y" * 16000, tool_call_id="a1"),
+            Message(Role.TOOL, "z" * 16000, tool_call_id="a2"),
+        ]
+        guarded = guard_messages_for_window(window_msgs, context_window=8192, task_index=1)
+        kept_assistant = next(m for m in guarded if m.role == Role.ASSISTANT)
+        self.assertEqual(kept_assistant.reasoning_content, "active-rc")
+
+        # 串行与并行 Worker 异常均不得被 detail="" 覆盖
+        d_serial = ToolCall("ds", "delegate_task", {"worker_role": "pro", "task_description": "serial fail"})
+        d_p1 = ToolCall("p1", "delegate_task", {"worker_role": "fast", "task_description": "p1", "target_files": ["a.py"]})
+        d_p2 = ToolCall("p2", "delegate_task", {"worker_role": "pro", "task_description": "p2", "target_files": ["b.py"]})
+        opus, _ = make_agent(
+            ModelRole.OPUS,
+            reply(None, d_serial),
+            reply(None, d_p1, d_p2),
+            reply(None, ToolCall("fin", "finish_task", {"summary": "done"})),
+        )
+        fast, _ = make_agent(ModelRole.FAST, RuntimeError("fast 400 invalid thinking"))
+        pro, _ = make_agent(
+            ModelRole.PRO,
+            RuntimeError("pro timeout 120s"),
+            RuntimeError("pro stream reset"),
+        )
+        monitor = LeaderMonitor()
+        all_logs: list[str] = []
+        orig_add_log = monitor.add_log
+
+        def spy_add_log(msg):
+            all_logs.append(msg)
+            orig_add_log(msg)
+
+        monitor.add_log = spy_add_log
+        with patch.object(ui, "create_leader_monitor", return_value=monitor):
+            await self.make_leader(opus, fast, pro).execute("run tasks")
+        self.assertIn("pro timeout 120s", monitor.tasks["task_1"]["detail"])
+        self.assertIn("fast 400 invalid thinking", monitor.tasks["task_2"]["detail"])
+        self.assertIn("pro stream reset", monitor.tasks["task_3"]["detail"])
+        self.assertTrue(any("pro timeout 120s" in line for line in all_logs))
+        self.assertTrue(any("fast 400 invalid thinking" in line for line in all_logs))
+        self.assertTrue(any("pro stream reset" in line for line in all_logs))
+
+        self.assertEqual(CheckCommandTool().get_definition().parameters.get("required"), [])

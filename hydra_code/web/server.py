@@ -11,7 +11,8 @@ import sys
 import threading
 import time
 import webbrowser
-from contextlib import asynccontextmanager, suppress
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -547,6 +548,10 @@ class ResumeRequest(BaseModel):
     include_all: bool = False
 
 
+class SessionPinRequest(BaseModel):
+    pinned: bool = Field(strict=True)
+
+
 class UndoRequest(BaseModel):
     steps: int = Field(default=1, gt=0)
     force: bool = False
@@ -577,10 +582,30 @@ class WorkbenchState:
         self._ws_adapters: set[WebUIAdapter] = set()
         self._ws_session_tokens: dict[WebUIAdapter, str] = {}
         self._ws_sockets: dict[WebUIAdapter, WebSocket] = {}
+        self._logs: deque[dict[str, Any]] = deque(maxlen=500)
+        self._log_seq: int = 0
         self.active_adapter: Optional[WebUIAdapter] = None
         self.active_task: Optional[asyncio.Task[Any]] = None
         self.session = self._build_session()
         self.last_non_plan_permission_mode = self.session.permission_mode
+
+    def record_log(self, entry: dict[str, Any]) -> dict[str, Any]:
+        self._log_seq += 1
+        stored = {"id": self._log_seq, **entry}
+        self._logs.append(stored)
+        for adapter in list(self._ws_adapters):
+            adapter.emit({"type": "log_entry", "entry": stored})
+        return stored
+
+    def get_logs(self, limit: int = 500) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit or 500), 500))
+        items = list(self._logs)
+        return items[-capped:]
+
+    def clear_logs(self) -> None:
+        self._logs.clear()
+        for adapter in list(self._ws_adapters):
+            adapter.emit({"type": "logs_cleared"})
 
     def _build_session(self) -> ChatSession:
         session = ChatSession(
@@ -594,6 +619,18 @@ class WorkbenchState:
 
     def is_running(self) -> bool:
         return self.active_task is not None and not self.active_task.done()
+
+    def reset_session(self) -> None:
+        self.session.clear_history()
+        self.session.reset_reasoning_overrides()
+        self.session.session_id = session_store.generate_session_id()
+        self.session.last_error = None
+        self.session.last_save_error = None
+        self.session.last_response = ""
+
+    def broadcast_sessions_changed(self, session_id: str) -> None:
+        for adapter in list(self._ws_adapters):
+            adapter.emit({"type": "sessions_changed", "session_id": session_id})
 
     def broadcast_state(self, *, exclude: Optional[WebUIAdapter] = None) -> None:
         if not self._ws_adapters:
@@ -858,6 +895,18 @@ def _require_auth(state: WorkbenchState, request: Request) -> str:
 def _ensure_idle(state: WorkbenchState) -> None:
     if state.is_running():
         raise HTTPException(status_code=409, detail="当前有任务正在执行，请等待完成或先取消后再操作。")
+
+
+@contextmanager
+def _session_write_errors():
+    try:
+        yield
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="未找到该历史会话，请刷新列表后重试。") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="无法修改该历史会话，请检查存储路径和权限。") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="修改历史会话失败，请检查本地存储。") from exc
 
 
 def _normalize_optional_str(value: Optional[str]) -> Optional[str]:
@@ -1328,11 +1377,7 @@ def create_app(
     async def api_new_session(request: Request):
         _require_auth(state, request)
         _ensure_idle(state)
-        state.session.clear_history()
-        state.session.reset_reasoning_overrides()
-        state.session.session_id = session_store.generate_session_id()
-        state.session.last_error = None
-        state.session.last_response = ""
+        state.reset_session()
         state.broadcast_state()
         return {"ok": True, "state": state.get_session_snapshot()}
 
@@ -1360,20 +1405,48 @@ def create_app(
     async def api_list_sessions(
         request: Request,
         all: bool = Query(default=False),
-        limit: int = Query(default=20, ge=1, le=100),
+        limit: int = Query(default=20, ge=0, le=100, description="返回条数，0 表示包含所有置顶和普通会话"),
     ):
         _require_auth(state, request)
         target_dir = None if all else str(state.working_dir)
-        sessions, corrupted = session_store.list_sessions_with_report(
-            working_dir=target_dir,
-            limit=limit,
-        )
+        sessions, corrupted = session_store.list_sessions_with_report(working_dir=target_dir, limit=None)
+        # 只改变工作台的展示顺序，命令行 /resume 留空时仍恢复最近使用的会话。
+        sessions.sort(key=lambda item: not item["pinned"])
         return {
-            "sessions": sessions,
+            "sessions": sessions[:limit] if limit else sessions,
             "corrupted": corrupted,
             "include_all": all,
             "working_dir": str(state.working_dir),
         }
+
+    @app.put("/api/sessions/{session_id}/pin")
+    async def api_pin_session(
+        request: Request, session_id: str, body: SessionPinRequest, include_all: bool = False,
+    ):
+        _require_auth(state, request)
+        with _session_write_errors():
+            session_store.set_session_pinned(
+                session_id, body.pinned, working_dir=None if include_all else str(state.working_dir),
+            )
+        state.broadcast_sessions_changed(session_id)
+        return {"ok": True, "pinned": body.pinned}
+
+    @app.delete("/api/sessions/{session_id}")
+    async def api_delete_session(request: Request, session_id: str, include_all: bool = False):
+        _require_auth(state, request)
+        current = session_id == state.session.session_id
+        if current and (state.is_running() or state.turn_lock.locked()):
+            raise HTTPException(status_code=409, detail="请先停止当前任务，再删除该会话。")
+        with _session_write_errors():
+            session_store.delete_session(
+                session_id, working_dir=None if include_all else str(state.working_dir),
+            )
+        if current:
+            state.reset_session()
+            state.broadcast_state()
+            return {"ok": True, "state": state.get_session_snapshot()}
+        state.broadcast_sessions_changed(session_id)
+        return {"ok": True}
 
     @app.post("/api/sessions/{session_id}/resume")
     async def api_resume_session(request: Request, session_id: str, body: ResumeRequest):
@@ -1449,6 +1522,20 @@ def create_app(
             "memory": state.session.memory.get_stats(),
         }
 
+    @app.get("/api/logs")
+    async def api_get_logs(
+        request: Request,
+        limit: int = Query(default=500, ge=1, le=500),
+    ):
+        _require_auth(state, request)
+        return {"logs": state.get_logs(limit)}
+
+    @app.delete("/api/logs")
+    async def api_clear_logs(request: Request):
+        _require_auth(state, request)
+        state.clear_logs()
+        return {"ok": True}
+
     @app.websocket("/ws/session")
     async def ws_session(websocket: WebSocket):
         sec_error = _check_host_and_origin(
@@ -1482,7 +1569,10 @@ def create_app(
                 payload["instruction_files"] = list(state.session.loaded_instruction_files)
             adapter.emit(payload)
 
-        adapter = WebUIAdapter(on_tool_result=lambda: _emit_live_metrics(include_workspace=True))
+        adapter = WebUIAdapter(
+            on_tool_result=lambda: _emit_live_metrics(include_workspace=True),
+            on_log=state.record_log,
+        )
         state._ws_adapters.add(adapter)
         state._ws_session_tokens[adapter] = session_token
         state._ws_sockets[adapter] = websocket
@@ -1515,6 +1605,9 @@ def create_app(
                             and prev_type == "tool_preparing"
                             and prev.get("tool_name") == item.get("tool_name")
                         ):
+                            merged[-1] = item
+                            continue
+                        if item_type == "monitor_update" and prev_type == "monitor_update":
                             merged[-1] = item
                             continue
                         if item_type == "stats_update" and prev_type == "stats_update":

@@ -36,6 +36,7 @@ from .state import CollaborationState
 from ..prompts import build_parallel_worker_system_prompt
 from ..tools.command_tools import get_shell_syntax_rules
 from .utils import clip_head_tail, extract_json as _extract_json, fit_model_request, is_within_target_files
+from ..config import DEFAULT_CONTEXT_WINDOW
 from ..clients import Message, Role, ToolCall, ToolDefinition
 from ..codebase.encoding import decode_preview
 from ..codebase.ignore import is_binary_file
@@ -253,6 +254,10 @@ class ParallelCollaborator:
             return messages
         result = list(messages)
         keep_start = max(1, len(result) - LEADER_KEEP_RECENT_MSGS)
+        last_user_idx = max(
+            (i for i, m in enumerate(result) if m.role == Role.USER),
+            default=0,
+        )
         for i in range(1, keep_start):
             msg = result[i]
             new_content = msg.content
@@ -261,8 +266,13 @@ class ParallelCollaborator:
                     (new_content or "")[:LEADER_TOOL_KEEP_CHARS]
                     + "\n...[已为控制上下文长度而截断]"
                 )
-            if new_content != msg.content or msg.reasoning_content is not None:
-                result[i] = replace(msg, content=new_content, reasoning_content=None)
+            strip_rc = msg.reasoning_content is not None and i < last_user_idx
+            if new_content != msg.content or strip_rc:
+                result[i] = replace(
+                    msg,
+                    content=new_content,
+                    reasoning_content=None if strip_rc else msg.reasoning_content,
+                )
         return result
 
     @staticmethod
@@ -1697,7 +1707,7 @@ Worker 汇报:
         role_name = agent.role.value if hasattr(agent, 'role') else 'unknown'
         try:
             messages, max_tokens = fit_model_request(
-                messages, [], int(getattr(agent, "context_window", 0) or 64000),
+                messages, [], int(getattr(agent, "context_window", 0) or DEFAULT_CONTEXT_WINDOW),
                 agent.max_tokens or self.max_tokens,
             )
             stats.record_call(role=role_name)
@@ -1748,7 +1758,7 @@ Worker 汇报:
         
         try:
             messages, max_tokens = fit_model_request(
-                messages, tools, int(getattr(agent, "context_window", 0) or 64000),
+                messages, tools, int(getattr(agent, "context_window", 0) or DEFAULT_CONTEXT_WINDOW),
                 agent.max_tokens or self.max_tokens,
             )
             stats.record_call(role=role_name)

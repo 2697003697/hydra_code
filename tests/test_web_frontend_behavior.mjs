@@ -13,7 +13,15 @@ import {
   parseStoredUserMessage,
   resolveStoredToolCall,
 } from "../hydra_code/web/static/projection.js";
-import { renderMarkdown, renderModelTestResult } from "../hydra_code/web/static/render.js";
+import {
+  filterLogEntries,
+  formatLogsAsText,
+  formatLogTimestamp,
+  renderLogEntry,
+  renderMarkdown,
+  renderModelTestResult,
+  renderSessionItem,
+} from "../hydra_code/web/static/render.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATIC_DIR = path.resolve(__dirname, "../hydra_code/web/static");
@@ -318,6 +326,28 @@ test("needsFallbackFinalResponse catches non-streamed tails without duplicating 
   assert.equal(needsFallbackFinalResponse(["任意文本"], "   "), false);
 });
 
+test("每条已保存会话独立提供恢复、置顶和删除按钮，运行中的会话不能删除", () => {
+  const item = { session_id: "old-01", preview: '修复 "<按钮>"', mode: "fast", message_count: 3 };
+  const row = renderSessionItem(item, { active: true });
+  assert.match(row, /data-session-id="old-01"/);
+  assert.match(row, /aria-current="true"/);
+  assert.match(row, /修复 &quot;&lt;按钮&gt;&quot;/);
+  assert.doesNotMatch(row, /<按钮>/);
+  assert.deepEqual([...row.matchAll(/data-session-action="(\w+)"/g)].map(m => m[1]), ["resume", "pin", "delete"]);
+  assert.match(row, /<\/button>\s*<div class="session-actions">/);
+  assert.match(row, /title="置顶会话"[^>]*aria-pressed="false"/);
+  assert.match(row, /title="删除会话"/);
+  assert.doesNotMatch(row, /disabled/);
+
+  const pinned = renderSessionItem({ ...item, pinned: true }, { active: true, live: true });
+  assert.match(pinned, /title="取消置顶"[^>]*aria-pressed="true"/);
+  assert.match(pinned, /data-session-action="delete"[^>]*disabled/);
+  assert.match(pinned, /进行中/);
+  const draft = renderSessionItem(item, { live: true, draft: true });
+  assert.match(draft, /未保存/);
+  assert.doesNotMatch(draft, /<button/);
+});
+
 test("index.html balances composer div tags and includes required ARIA and confirm controls", () => {
   const html = fs.readFileSync(path.join(STATIC_DIR, "index.html"), "utf-8");
 
@@ -353,6 +383,9 @@ test("index.html balances composer div tags and includes required ARIA and confi
   assert.match(html, /id="undoForceConfirmBar"/);
   assert.match(html, /id="confirmUndoForceBtn"/);
   assert.match(html, /id="cancelUndoForceBtn"/);
+  assert.match(html, /id="deleteSessionModal"[^>]*role="alertdialog"/);
+  assert.match(html, /id="cancelDeleteSessionBtn"[^>]*data-close-modal="deleteSessionModal"/);
+  assert.match(html, /id="confirmDeleteSessionBtn"/);
   assert.match(html, /class="settings-tab active"[^>]*aria-selected="true"/);
 });
 
@@ -525,4 +558,33 @@ test("app.js and index.html use origin-scoped bearer auth, ws tickets, and allow
   assert.match(appJs, /apiFetch\("\/api\/auth\/bootstrap",\s*\{\s*method:\s*"POST"/);
   assert.match(appJs, /allow_insecure_http:\s*Boolean\(\$\("mAllowInsecureHttp"\)\?\.checked\)/);
   assert.match(html, /id="mAllowInsecureHttp"/);
+});
+
+test("live log dashboard helpers filter, escape, format, and DOM wiring exists", () => {
+  const entries = [
+    { id: 1, ts: 1700000000.125, level: "info", category: "routing", role: "fast", task_id: "", message: "路由到 leader", detail: "" },
+    { id: 2, ts: 1700000001.5, level: "error", category: "worker", role: "pro", task_id: "task_1", message: "调用异常：<script>", detail: "HTTP 400 invalid & thinking" },
+  ];
+  assert.match(formatLogTimestamp(entries[0].ts), /^\d{2}:\d{2}:\d{2}\.\d{3}$/);
+  assert.equal(filterLogEntries(entries, { level: "error" }).length, 1);
+  assert.equal(filterLogEntries(entries, { category: "routing" }).length, 1);
+  assert.equal(filterLogEntries(entries, { query: "thinking" }).length, 1);
+  assert.equal(filterLogEntries(entries, { query: "不存在的词" }).length, 0);
+
+  const htmlEntry = renderLogEntry(entries[1]);
+  assert.match(htmlEntry, /class="log-entry log-error"/);
+  assert.match(htmlEntry, /<details class="log-detail" open>/);
+  assert.match(htmlEntry, /&lt;script&gt;/);
+  assert.doesNotMatch(htmlEntry, /<script>/);
+  assert.match(htmlEntry, /invalid &amp; thinking/);
+
+  const exported = formatLogsAsText(entries);
+  assert.match(exported, /\[ERROR\] \[worker:pro\/task_1\]/);
+  assert.match(exported, /HTTP 400 invalid & thinking/);
+
+  const html = fs.readFileSync(path.join(STATIC_DIR, "index.html"), "utf-8");
+  assert.match(html, /id="toggleLogPanelBtn"/);
+  assert.match(html, /id="rightResizer"/);
+  assert.match(html, /id="logPanel"/);
+  assert.match(html, /id="mContextWindow"[^>]*placeholder="默认 256000"/);
 });

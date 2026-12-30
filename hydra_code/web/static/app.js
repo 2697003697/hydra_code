@@ -1,10 +1,14 @@
 import {
   escapeHtml,
+  filterLogEntries,
   formatCost,
+  formatLogsAsText,
   formatNumber,
   renderDiffLines,
+  renderLogEntry,
   renderMarkdownBlock,
   renderModelTestResult,
+  renderSessionItem,
   splitMarkdownBlocks,
 } from "./render.js";
 import {
@@ -135,13 +139,20 @@ const SESSION_TOKEN_STORAGE_KEY = "hydra-web-session-token";
 const DEFAULT_LEFT_W = 260;
 const MIN_LEFT_W = 200;
 const MAX_LEFT_W = 420;
+const DEFAULT_RIGHT_W = 360;
+const MIN_RIGHT_W = 260;
+const MAX_RIGHT_W = 560;
 const MIN_MAIN_W = 400;
 const DRAWER_BREAKPOINT = 820;
+const RIGHT_DRAWER_BREAKPOINT = 1024;
+const MAX_LOG_ENTRIES = 500;
 
 const appState = {
   config: null,
   session: null,
   sessions: [],
+  sessionsRequestSeq: 0,
+  pendingSessionChanges: new Set(),
   corrupted: [],
   showAllSessions: false,
   credMode: "local",
@@ -168,6 +179,7 @@ const appState = {
   compacting: false,
   modalStack: [],
   wasDrawerViewport: false,
+  wasRightDrawerViewport: false,
   currentAssistant: null,
   turnHadStreamContent: false,
   autoScrollSticky: true,
@@ -177,6 +189,10 @@ const appState = {
   liveStreamChars: 0,
   browsingWorkspace: false,
   activeDraftSession: null,
+  logs: [],
+  logFilter: { level: "all", category: "all", query: "" },
+  logAutoScroll: true,
+  logUnreadErrors: 0,
   workingState: {
     el: null,
     textEl: null,
@@ -191,6 +207,7 @@ const appState = {
     contentDirty: false,
     thinkingDirty: false,
     monitorDirty: false,
+    logsDirty: false,
     usageDirty: false,
     scrollDirty: false,
     scrollCheckDirty: false,
@@ -212,6 +229,8 @@ const appState = {
   layout: {
     leftWidth: DEFAULT_LEFT_W,
     leftCollapsed: false,
+    rightWidth: DEFAULT_RIGHT_W,
+    rightOpen: window.innerWidth >= 1280,
   },
   atState: {
     active: false,
@@ -260,6 +279,10 @@ function isDrawerViewport() {
   return window.innerWidth <= DRAWER_BREAKPOINT;
 }
 
+function isRightDrawerViewport() {
+  return window.innerWidth <= RIGHT_DRAWER_BREAKPOINT;
+}
+
 function clamp(val, min, max) {
   return Math.min(max, Math.max(min, val));
 }
@@ -272,6 +295,8 @@ function loadLayout() {
     if (!parsed || typeof parsed !== "object") return;
     if (Number.isFinite(parsed.leftWidth)) appState.layout.leftWidth = parsed.leftWidth;
     if (typeof parsed.leftCollapsed === "boolean") appState.layout.leftCollapsed = parsed.leftCollapsed;
+    if (Number.isFinite(parsed.rightWidth)) appState.layout.rightWidth = parsed.rightWidth;
+    if (typeof parsed.rightOpen === "boolean") appState.layout.rightOpen = parsed.rightOpen;
   } catch {
     // 忽略损坏的本地布局缓存
   }
@@ -288,17 +313,34 @@ function saveLayout() {
 function applyLayout() {
   const l = appState.layout;
   const nowDrawer = isDrawerViewport();
+  const nowRightDrawer = isRightDrawerViewport();
   if (nowDrawer && !appState.wasDrawerViewport) {
     l.leftCollapsed = true;
   }
+  if (nowRightDrawer && !appState.wasRightDrawerViewport) {
+    l.rightOpen = false;
+  }
   appState.wasDrawerViewport = nowDrawer;
-  const maxAllowed = nowDrawer ? MAX_LEFT_W : Math.min(MAX_LEFT_W, Math.max(MIN_LEFT_W, window.innerWidth - MIN_MAIN_W));
-  l.leftWidth = clamp(Math.round(l.leftWidth), MIN_LEFT_W, maxAllowed);
+  appState.wasRightDrawerViewport = nowRightDrawer;
+  const leftUsed = (!nowDrawer && !l.leftCollapsed) ? l.leftWidth : 0;
+  const rightUsed = (!nowRightDrawer && l.rightOpen) ? l.rightWidth : 0;
+  const maxLeftAllowed = nowDrawer ? MAX_LEFT_W : Math.min(MAX_LEFT_W, Math.max(MIN_LEFT_W, window.innerWidth - MIN_MAIN_W - rightUsed));
+  const maxRightAllowed = nowRightDrawer ? MAX_RIGHT_W : Math.min(MAX_RIGHT_W, Math.max(MIN_RIGHT_W, window.innerWidth - MIN_MAIN_W - leftUsed));
+  l.leftWidth = clamp(Math.round(l.leftWidth), MIN_LEFT_W, maxLeftAllowed);
+  l.rightWidth = clamp(Math.round(l.rightWidth), MIN_RIGHT_W, maxRightAllowed);
   const root = $("workbench");
   root.style.setProperty("--left-w", `${l.leftWidth}px`);
+  root.style.setProperty("--right-w", `${l.rightWidth}px`);
   root.classList.toggle("left-collapsed", l.leftCollapsed);
+  root.classList.toggle("right-collapsed", !l.rightOpen);
   $("toggleLeftSidebarBtn").setAttribute("aria-expanded", String(!l.leftCollapsed));
-  $("drawerBackdrop").classList.toggle("hidden", !(nowDrawer && !l.leftCollapsed));
+  const logBtn = $("toggleLogPanelBtn");
+  if (logBtn) {
+    logBtn.setAttribute("aria-expanded", String(l.rightOpen));
+    logBtn.classList.toggle("active", l.rightOpen);
+  }
+  const hasDrawerOpen = (nowDrawer && !l.leftCollapsed) || (nowRightDrawer && l.rightOpen);
+  $("drawerBackdrop").classList.toggle("hidden", !hasDrawerOpen);
 }
 
 function toggleLeftSidebar() {
@@ -307,9 +349,31 @@ function toggleLeftSidebar() {
   saveLayout();
 }
 
+function toggleLogPanel(forceOpen = undefined) {
+  const next = typeof forceOpen === "boolean" ? forceOpen : !appState.layout.rightOpen;
+  appState.layout.rightOpen = next;
+  if (next) {
+    appState.logUnreadErrors = 0;
+    updateLogBadges();
+  }
+  applyLayout();
+  saveLayout();
+  if (next) {
+    renderLogPanel({ forceScroll: appState.logAutoScroll });
+  }
+}
+
 function closeDrawers() {
-  if (!isDrawerViewport()) return;
-  appState.layout.leftCollapsed = true;
+  let changed = false;
+  if (isDrawerViewport() && !appState.layout.leftCollapsed) {
+    appState.layout.leftCollapsed = true;
+    changed = true;
+  }
+  if (isRightDrawerViewport() && appState.layout.rightOpen) {
+    appState.layout.rightOpen = false;
+    changed = true;
+  }
+  if (!changed) return;
   applyLayout();
   saveLayout();
 }
@@ -317,8 +381,12 @@ function closeDrawers() {
 function initLayout() {
   loadLayout();
   appState.wasDrawerViewport = isDrawerViewport();
+  appState.wasRightDrawerViewport = isRightDrawerViewport();
   if (appState.wasDrawerViewport) {
     appState.layout.leftCollapsed = true;
+  }
+  if (appState.wasRightDrawerViewport) {
+    appState.layout.rightOpen = false;
   }
   applyLayout();
 
@@ -371,6 +439,57 @@ function initLayout() {
     applyLayout();
     saveLayout();
   });
+
+  const rightHandle = $("rightResizer");
+  if (rightHandle) {
+    let rDragging = false;
+    let rStartX = 0;
+    let rStartWidth = 0;
+
+    rightHandle.addEventListener("pointerdown", (ev) => {
+      if (isRightDrawerViewport() || ev.button !== 0) return;
+      rDragging = true;
+      rStartX = ev.clientX;
+      rStartWidth = appState.layout.rightWidth;
+      rightHandle.setPointerCapture(ev.pointerId);
+      rightHandle.classList.add("active");
+      root.classList.add("is-resizing");
+    });
+
+    rightHandle.addEventListener("pointermove", (ev) => {
+      if (!rDragging) return;
+      appState.layout.rightWidth = rStartWidth - (ev.clientX - rStartX);
+      applyLayout();
+    });
+
+    const rEndDrag = (ev) => {
+      if (!rDragging) return;
+      rDragging = false;
+      if (ev && rightHandle.hasPointerCapture(ev.pointerId)) {
+        rightHandle.releasePointerCapture(ev.pointerId);
+      }
+      rightHandle.classList.remove("active");
+      root.classList.remove("is-resizing");
+      saveLayout();
+    };
+
+    rightHandle.addEventListener("pointerup", rEndDrag);
+    rightHandle.addEventListener("pointercancel", rEndDrag);
+
+    rightHandle.addEventListener("dblclick", () => {
+      appState.layout.rightWidth = DEFAULT_RIGHT_W;
+      applyLayout();
+      saveLayout();
+    });
+
+    rightHandle.addEventListener("keydown", (ev) => {
+      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+      ev.preventDefault();
+      appState.layout.rightWidth += ev.key === "ArrowLeft" ? 16 : -16;
+      applyLayout();
+      saveLayout();
+    });
+  }
 }
 
 function autoGrowPrompt() {
@@ -528,11 +647,13 @@ function setRunning(running) {
   if (compactBtn) compactBtn.disabled = appState.running || appState.compacting;
   const statsBtn = $("openStatsBtn");
   if (statsBtn) statsBtn.classList.toggle("is-live", appState.running);
+  $("logLiveDot")?.classList.toggle("is-live", appState.running);
+  $("logPanelLiveDot")?.classList.toggle("is-live", appState.running);
   $("composerHint").textContent = appState.running
     ? (appState.ownsActiveTurn
         ? "任务执行中，如需审批或澄清请直接在上方卡片操作"
         : "另一标签页正在执行任务，可点击停止中止或等待完成")
-    : "Enter 发送 · Shift+Enter 换行 · @ 引用文件 · Ctrl+B 收起侧栏 · Ctrl+, 设置";
+    : "Enter 发送 · Shift+Enter 换行 · @ 引用文件 · Ctrl+B 收起侧栏 · Ctrl+, 设置 · Alt+L 日志";
 }
 
 let particleSvgSeq = 0;
@@ -795,6 +916,10 @@ function flushRafFrame() {
   if (rf.monitorDirty) {
     rf.monitorDirty = false;
     renderBoardArea();
+  }
+  if (rf.logsDirty) {
+    rf.logsDirty = false;
+    renderLogPanel();
   }
   if (rf.usageDirty) {
     rf.usageDirty = false;
@@ -1301,6 +1426,77 @@ function buildMonitorCompactSummary(mon) {
   return "";
 }
 
+function updateLogBadges() {
+  const counts = { all: appState.logs.length, error: 0, warn: 0, info: 0, debug: 0 };
+  for (const item of appState.logs) {
+    const lvl = String(item?.level || "info").toLowerCase();
+    if (lvl in counts) counts[lvl] += 1;
+  }
+  document.querySelectorAll("[data-level-count]").forEach((el) => {
+    const key = el.getAttribute("data-level-count");
+    if (key in counts) el.textContent = String(counts[key]);
+  });
+  const summaryEl = $("logSummaryCount");
+  if (summaryEl) {
+    summaryEl.textContent = `${counts.all} 条`;
+  }
+  const errorBadge = $("logErrorBadge");
+  if (errorBadge) {
+    const unread = appState.layout.rightOpen ? 0 : appState.logUnreadErrors;
+    errorBadge.textContent = String(unread);
+    errorBadge.classList.toggle("hidden", unread <= 0);
+  }
+}
+
+function appendLogEntry(entry) {
+  if (!entry || typeof entry !== "object") return;
+  appState.logs.push(entry);
+  if (appState.logs.length > MAX_LOG_ENTRIES) {
+    appState.logs.splice(0, appState.logs.length - MAX_LOG_ENTRIES);
+  }
+  if (String(entry.level || "").toLowerCase() === "error" && !appState.layout.rightOpen) {
+    appState.logUnreadErrors += 1;
+  }
+  updateLogBadges();
+  if (appState.layout.rightOpen) {
+    appState.rafState.logsDirty = true;
+    scheduleRafFlush();
+  }
+}
+
+function renderLogPanel({ forceScroll = false } = {}) {
+  updateLogBadges();
+  const listEl = $("logList");
+  if (!listEl) return;
+  const openIds = new Set();
+  listEl.querySelectorAll(".log-detail[open]").forEach((det) => {
+    const id = det.closest(".log-entry")?.getAttribute("data-log-id");
+    if (id) openIds.add(id);
+  });
+  const filtered = filterLogEntries(appState.logs, appState.logFilter);
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="log-empty">${
+      appState.logs.length ? "当前筛选条件下无匹配日志。" : "暂无运行日志。发起对话后将实时记录路由、模型调用、委派及报错详情。"
+    }</div>`;
+    $("logJumpBottomBtn")?.classList.add("hidden");
+    return;
+  }
+  listEl.innerHTML = filtered.map(renderLogEntry).join("");
+  if (openIds.size) {
+    listEl.querySelectorAll(".log-entry").forEach((el) => {
+      const id = el.getAttribute("data-log-id");
+      if (id && openIds.has(id)) {
+        const det = el.querySelector(".log-detail");
+        if (det) det.open = true;
+      }
+    });
+  }
+  if (forceScroll || appState.logAutoScroll) {
+    listEl.scrollTop = listEl.scrollHeight;
+    $("logJumpBottomBtn")?.classList.add("hidden");
+  }
+}
+
 function renderBoardArea() {
   const area = $("boardArea");
   const monitorCard = $("monitorCard");
@@ -1332,7 +1528,9 @@ function renderBoardArea() {
         .map((t) => {
           const st = LEADER_STATUS_LABELS[t.status] || t.status;
           const detail = t.detail ? ` - ${t.detail}` : "";
-          return `<tr><td>${escapeHtml(t.desc)}</td><td><span class="chip chip-cyan">${escapeHtml(t.worker)}</span></td><td>${escapeHtml(st + detail)}</td></tr>`;
+          const fullText = st + detail;
+          const cls = t.status === "failed" ? ' class="monitor-status-failed"' : "";
+          return `<tr><td>${escapeHtml(t.desc)}</td><td><span class="chip chip-cyan">${escapeHtml(t.worker)}</span></td><td${cls} title="${escapeHtml(fullText)}">${escapeHtml(fullText)}</td></tr>`;
         })
         .join("");
       const logs = (mon.logs || []).map((l) => `<li>${escapeHtml(l)}</li>`).join("");
@@ -1344,6 +1542,7 @@ function renderBoardArea() {
             ${collapsed && compactSummary ? `<span class="monitor-compact-summary" title="${escapeHtml(compactSummary)}">${escapeHtml(compactSummary)}</span>` : ""}
           </div>
           <div class="monitor-head-right">
+            <button type="button" class="monitor-log-link" data-open-log-panel="1" title="在实时日志看板查看完整记录">实时日志</button>
             <span class="chip">${escapeHtml(roundText)} · <span class="monitor-elapsed-text">${elapsedSec}s</span></span>
             ${toggleBtnHtml}
           </div>
@@ -1378,6 +1577,13 @@ function renderBoardArea() {
       `;
     }
 
+    const logLinkBtn = monitorCard.querySelector("[data-open-log-panel]");
+    if (logLinkBtn) {
+      logLinkBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleLogPanel(true);
+      });
+    }
     const toggleBtn = $("toggleMonitorBtn");
     if (toggleBtn) {
       toggleBtn.addEventListener("click", (ev) => {
@@ -1502,7 +1708,7 @@ function inferReasoningPresetClient(provider, baseUrl, modelName) {
     url.includes("api.deepseek.com") ||
     url.includes("api.openai.com") ||
     url.includes("generativelanguage.googleapis.com") ||
-    model.startsWith("o1") || model.startsWith("o3") || model.startsWith("o4") || model.startsWith("gpt-5")
+    model.startsWith("o1") || model.startsWith("o3") || model.startsWith("o4") || model.startsWith("gpt-5") || model.startsWith("gpt-6")
   ) {
     return "reasoning_effort";
   }
@@ -2128,6 +2334,17 @@ function renderFooterNode(ev) {
 function handleWsEvent(ev) {
   if (!ev || typeof ev !== "object") return;
   switch (ev.type) {
+    case "sessions_changed":
+      if (!appState.pendingSessionChanges.has(ev.session_id)) loadSessions();
+      break;
+    case "log_entry":
+      appendLogEntry(ev.entry);
+      break;
+    case "logs_cleared":
+      appState.logs = [];
+      appState.logUnreadErrors = 0;
+      renderLogPanel();
+      break;
     case "connected":
     case "state_update":
       if (ev.state) {
@@ -2155,22 +2372,10 @@ function handleWsEvent(ev) {
           )
         );
         if (shouldRender && sessionOrDirChanged) {
-          closeModal("diffModal");
-          hideAtPopup();
-          appState.activeDraftSession = null;
-          appState.liveStreamChars = 0;
-          appState.turnCancelled = false;
-          appState.turnEmittedError = false;
-          appState.pendingTurnFooter = null;
-          appState.turnStreamedTexts = [];
-          clearMonitorState({ resetCollapse: true });
-          appState.todoSnapshot = null;
-          appState.todoCollapsed = false;
-          appState.runningToolPills = [];
-          renderBoardArea();
+          resetSessionView();
         }
         applySessionState(ev.state, { renderMessages: shouldRender });
-        if (shouldRender && ev.type === "state_update") {
+        if (ev.type === "connected" ? appState.wsStateVersion > 1 : shouldRender) {
           loadSessions();
         }
       }
@@ -2688,10 +2893,29 @@ function updateWorkspaceBadges({ refreshMenus = true } = {}) {
   }
 }
 
+function resetSessionView() {
+  closeModal("diffModal");
+  closeModal("deleteSessionModal");
+  hideAtPopup();
+  appState.activeDraftSession = null;
+  appState.liveStreamChars = 0;
+  appState.turnCancelled = false;
+  appState.turnEmittedError = false;
+  appState.pendingTurnFooter = null;
+  appState.turnStreamedTexts = [];
+  clearMonitorState({ resetCollapse: true });
+  appState.todoSnapshot = null;
+  appState.todoCollapsed = false;
+  appState.runningToolPills = [];
+  renderBoardArea();
+}
+
 function applySessionState(state, { renderMessages = false } = {}) {
+  const listChanged = appState.session?.session_id !== state.session_id || appState.running !== Boolean(state.running);
   appState.session = state;
   updateWorkspaceBadges();
   setRunning(Boolean(state.running));
+  if (listChanged) renderSessions();
   if (renderMessages) {
     renderStoredMessages(state.messages || []);
     appState.renderedSessionKey = computeSessionKey(state);
@@ -2919,7 +3143,7 @@ function renderSessions() {
   const currentId = appState.session?.session_id;
   const draft = appState.activeDraftSession;
   const currentDir = String(appState.session?.working_dir || "").toLowerCase();
-  const displaySessions = [];
+  const rows = [];
   const seenIds = new Set();
 
   if (draft && draft.session_id) {
@@ -2927,62 +3151,58 @@ function renderSessions() {
     const matchesScope = appState.showAllSessions || !currentDir || !draftDir || draftDir === currentDir;
     const saved = appState.sessions.some((s) => s && s.session_id === draft.session_id);
     if (matchesScope && !saved) {
-      displaySessions.push({ ...draft, _isLive: appState.running, _isDraft: true });
+      rows.push(renderSessionItem(draft, { active: true, live: appState.running, draft: true }));
       seenIds.add(draft.session_id);
     }
   }
   for (const item of appState.sessions) {
     if (!item || seenIds.has(item.session_id)) continue;
-    displaySessions.push({
-      ...item,
-      _isLive: appState.running && item.session_id === currentId,
-      _isDraft: false,
-    });
+    const active = item.session_id === currentId;
+    const live = appState.running && active;
+    const row = renderSessionItem(item, { active, live });
+    if (live) rows.unshift(row);
+    else rows.push(row);
     seenIds.add(item.session_id);
   }
 
-  if (!displaySessions.length) {
-    listEl.innerHTML = `<div class="popover-item-desc">暂无已保存会话</div>`;
-    return;
+  const focused = document.activeElement;
+  const focusedRow = focused?.closest(".session-item");
+  const focusedIndex = focusedRow ? Array.from(listEl.children).indexOf(focusedRow) : -1;
+  const action = focused?.dataset.sessionAction;
+  listEl.innerHTML = rows.join("") || '<div class="popover-item-desc">暂无已保存会话</div>';
+  if (focusedIndex >= 0 && action) {
+    const row = Array.from(listEl.children).find((el) => el.dataset.sessionId === focusedRow.dataset.sessionId);
+    const next = row?.querySelector(`[data-session-action="${action}"]`);
+    const neighbor = listEl.children[Math.min(focusedIndex, listEl.children.length - 1)];
+    (next || neighbor?.querySelector(".session-resume") || $("newSessionBtn")).focus();
   }
-  listEl.innerHTML = displaySessions
-    .map((item) => {
-      const active = item.session_id === currentId ? "active" : "";
-      const runningCls = item._isLive ? "is-running" : "";
-      const timeText = item._isLive ? "进行中" : (item.updated_at || "").slice(5, 16).replace("T", " ");
-      const label = item.preview || item.session_id;
-      const previewInner = item._isLive
-        ? `<span class="particle-dot-mini" aria-hidden="true"></span><span class="session-preview-text">${escapeHtml(label)}</span>`
-        : escapeHtml(label);
-      if (item._isDraft) {
-        return `
-          <div class="session-item ${active} ${runningCls} is-draft" aria-current="true">
-            <div class="session-preview">${previewInner}</div>
-            <div class="session-meta">
-              <span>${escapeHtml(item.mode || "")} · 未保存</span>
-              <span>${escapeHtml(timeText)}</span>
-            </div>
-          </div>
-        `;
-      }
-      return `
-        <button type="button" class="session-item ${active} ${runningCls}" data-resume-id="${escapeHtml(item.session_id)}">
-          <div class="session-preview">${previewInner}</div>
-          <div class="session-meta">
-            <span>${escapeHtml(item.mode || "")} · ${item.message_count || 0} 条</span>
-            <span>${escapeHtml(timeText)}</span>
-          </div>
-        </button>
-      `;
-    })
-    .join("");
-  listEl.querySelectorAll("[data-resume-id]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const targetId = btn.getAttribute("data-resume-id");
-      if (targetId === currentId && appState.running) return;
-      resumeSession(targetId);
-    });
-  });
+}
+
+function handleSessionClick(ev) {
+  const button = ev.target.closest("[data-session-action]");
+  if (!button || button.disabled) return;
+  const id = button.closest("[data-session-id]").dataset.sessionId;
+  const item = appState.sessions.find((s) => s.session_id === id);
+  if (!item || appState.pendingSessionChanges.has(id)) return;
+  switch (button.dataset.sessionAction) {
+    case "resume":
+      if (id !== appState.session?.session_id || !appState.running) resumeSession(id);
+      break;
+    case "pin":
+      updateSessionHistory(id, "pin", !item.pinned);
+      break;
+    case "delete":
+      $("deleteSessionPreview").textContent = item.preview || id;
+      $("deleteSessionDetails").textContent = [
+        (item.updated_at || "").replace("T", " "), item.working_dir,
+      ].filter(Boolean).join(" · ");
+      $("deleteSessionWarning").textContent = id === appState.session?.session_id
+        ? "删除后将开启新会话。当前会话的历史记录和检查点将无法恢复。"
+        : "这条历史记录将从本机永久删除，无法恢复。";
+      $("confirmDeleteSessionBtn").dataset.sessionId = id;
+      openModal("deleteSessionModal", { focusSelector: "#cancelDeleteSessionBtn" });
+      break;
+  }
 }
 
 function setCredMode(mode) {
@@ -3396,16 +3616,44 @@ async function refreshState() {
 }
 
 async function loadSessions() {
+  const seq = ++appState.sessionsRequestSeq;
   try {
-    const res = await apiFetch(`/api/sessions?all=${appState.showAllSessions ? "true" : "false"}&limit=30`);
+    const res = await apiFetch(`/api/sessions?all=${appState.showAllSessions}&limit=0`);
+    if (seq !== appState.sessionsRequestSeq) return;
     appState.sessions = res.sessions || [];
     appState.corrupted = res.corrupted || [];
     if (!appState.running && appState.activeDraftSession) {
       appState.activeDraftSession = null;
     }
+    const deleteId = $("confirmDeleteSessionBtn").dataset.sessionId;
+    if (deleteId && !appState.sessions.some((item) => item.session_id === deleteId)) {
+      closeModal("deleteSessionModal");
+    }
     renderSessions();
   } catch (err) {
+    if (seq === appState.sessionsRequestSeq) showToast(err.message, "error");
+  }
+}
+
+async function updateSessionHistory(id, action, pinned) {
+  if (!id || appState.pendingSessionChanges.has(id)) return;
+  const deleting = action === "delete";
+  const path = `/api/sessions/${encodeURIComponent(id)}${deleting ? "" : "/pin"}`;
+  appState.pendingSessionChanges.add(id);
+  try {
+    const res = await apiFetch(`${path}?include_all=${appState.showAllSessions}`, deleting
+      ? { method: "DELETE" }
+      : { method: "PUT", body: { pinned } });
+    if (res.state && appState.session?.session_id === id) {
+      resetSessionView();
+      applySessionState(res.state, { renderMessages: true });
+    }
+    showToast(deleting ? "已删除会话" : (res.pinned ? "已置顶会话" : "已取消置顶"), "success");
+  } catch (err) {
     showToast(err.message, "error");
+  } finally {
+    await loadSessions();
+    appState.pendingSessionChanges.delete(id);
   }
 }
 
@@ -3415,18 +3663,7 @@ async function resumeSession(sessionId) {
       method: "POST",
       body: { include_all: appState.showAllSessions },
     });
-    closeModal("diffModal");
-    hideAtPopup();
-    appState.activeDraftSession = null;
-    appState.liveStreamChars = 0;
-    appState.turnCancelled = false;
-    appState.pendingTurnFooter = null;
-    appState.turnStreamedTexts = [];
-    clearMonitorState({ resetCollapse: true });
-    appState.todoSnapshot = null;
-    appState.todoCollapsed = false;
-    appState.runningToolPills = [];
-    renderBoardArea();
+    resetSessionView();
     applySessionState(res.state, { renderMessages: true });
     closeDrawers();
     await loadSessions();
@@ -3439,18 +3676,7 @@ async function resumeSession(sessionId) {
 async function newSession() {
   try {
     const res = await apiFetch("/api/session/new", { method: "POST" });
-    closeModal("diffModal");
-    hideAtPopup();
-    appState.activeDraftSession = null;
-    appState.liveStreamChars = 0;
-    appState.turnCancelled = false;
-    appState.pendingTurnFooter = null;
-    appState.turnStreamedTexts = [];
-    clearMonitorState({ resetCollapse: true });
-    appState.todoSnapshot = null;
-    appState.todoCollapsed = false;
-    appState.runningToolPills = [];
-    renderBoardArea();
+    resetSessionView();
     applySessionState(res.state, { renderMessages: true });
     closeDrawers();
     await loadSessions();
@@ -3576,18 +3802,7 @@ async function browseWorkspaceDirectory({ apply = true } = {}) {
     }
     if (res.cancelled || !res.path) return;
     if (apply && res.state) {
-      closeModal("diffModal");
-      hideAtPopup();
-      appState.activeDraftSession = null;
-      appState.liveStreamChars = 0;
-      appState.turnCancelled = false;
-      appState.pendingTurnFooter = null;
-      appState.turnStreamedTexts = [];
-      clearMonitorState({ resetCollapse: true });
-      appState.todoSnapshot = null;
-      appState.todoCollapsed = false;
-      appState.runningToolPills = [];
-      renderBoardArea();
+      resetSessionView();
       applySessionState(res.state, { renderMessages: true });
       await loadSessions();
       showToast("已切换工作目录", "success");
@@ -3613,18 +3828,7 @@ async function switchWorkspace(ev) {
   try {
     const res = await apiFetch("/api/workspace", { method: "PUT", body: { working_dir: dir } });
     closeModal("workspaceModal");
-    closeModal("diffModal");
-    hideAtPopup();
-    appState.activeDraftSession = null;
-    appState.liveStreamChars = 0;
-    appState.turnCancelled = false;
-    appState.pendingTurnFooter = null;
-    appState.turnStreamedTexts = [];
-    clearMonitorState({ resetCollapse: true });
-    appState.todoSnapshot = null;
-    appState.todoCollapsed = false;
-    appState.runningToolPills = [];
-    renderBoardArea();
+    resetSessionView();
     applySessionState(res.state, { renderMessages: true });
     await loadSessions();
     showToast("已切换工作目录", "success");
@@ -3708,6 +3912,9 @@ function closeModal(id) {
   modal.classList.add("hidden");
   if (id === "diffModal") {
     $("undoForceConfirmBar")?.classList.add("hidden");
+  }
+  if (id === "deleteSessionModal") {
+    delete $("confirmDeleteSessionBtn").dataset.sessionId;
   }
   const idx = appState.modalStack.findIndex((item) => item.id === id);
   let triggerEl = null;
@@ -3867,6 +4074,84 @@ function bindEvents() {
   });
 
   $("toggleLeftSidebarBtn").addEventListener("click", toggleLeftSidebar);
+  $("toggleLogPanelBtn")?.addEventListener("click", () => toggleLogPanel());
+  $("closeLogPanelBtn")?.addEventListener("click", () => toggleLogPanel(false));
+  $("logAutoScrollBtn")?.addEventListener("click", () => {
+    appState.logAutoScroll = !appState.logAutoScroll;
+    const btn = $("logAutoScrollBtn");
+    btn.classList.toggle("active", appState.logAutoScroll);
+    btn.setAttribute("aria-pressed", String(appState.logAutoScroll));
+    if (appState.logAutoScroll) {
+      const listEl = $("logList");
+      if (listEl) listEl.scrollTop = listEl.scrollHeight;
+      $("logJumpBottomBtn")?.classList.add("hidden");
+    }
+  });
+  $("logJumpBottomBtn")?.addEventListener("click", () => {
+    const listEl = $("logList");
+    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+    appState.logAutoScroll = true;
+    $("logAutoScrollBtn")?.classList.add("active");
+    $("logAutoScrollBtn")?.setAttribute("aria-pressed", "true");
+    $("logJumpBottomBtn")?.classList.add("hidden");
+  });
+  $("logList")?.addEventListener("scroll", () => {
+    const listEl = $("logList");
+    if (!listEl) return;
+    const dist = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
+    const atBottom = dist <= 32;
+    if (!atBottom && appState.logAutoScroll) {
+      appState.logAutoScroll = false;
+      $("logAutoScrollBtn")?.classList.remove("active");
+      $("logAutoScrollBtn")?.setAttribute("aria-pressed", "false");
+    }
+    $("logJumpBottomBtn")?.classList.toggle("hidden", atBottom);
+  }, { passive: true });
+  $("copyLogsBtn")?.addEventListener("click", async () => {
+    const filtered = filterLogEntries(appState.logs, appState.logFilter);
+    const text = formatLogsAsText(filtered);
+    if (!text) {
+      showToast("当前没有可复制的日志。", "info");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`已复制 ${filtered.length} 条日志`, "success");
+    } catch {
+      showToast("复制失败，请手动选中复制。", "error");
+    }
+  });
+  $("clearLogsBtn")?.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/logs", { method: "DELETE" });
+      appState.logs = [];
+      appState.logUnreadErrors = 0;
+      renderLogPanel();
+      showToast("已清空运行日志", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  $("logLevelGroup")?.querySelectorAll("[data-log-level]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const level = btn.getAttribute("data-log-level") || "all";
+      appState.logFilter.level = level;
+      $("logLevelGroup").querySelectorAll("[data-log-level]").forEach((b) => {
+        const active = b.getAttribute("data-log-level") === level;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      renderLogPanel({ forceScroll: appState.logAutoScroll });
+    });
+  });
+  $("logCategoryFilter")?.addEventListener("change", (ev) => {
+    appState.logFilter.category = ev.target.value || "all";
+    renderLogPanel({ forceScroll: appState.logAutoScroll });
+  });
+  $("logSearchInput")?.addEventListener("input", (ev) => {
+    appState.logFilter.query = ev.target.value || "";
+    renderLogPanel({ forceScroll: appState.logAutoScroll });
+  });
   $("drawerBackdrop").addEventListener("click", closeDrawers);
   $("openSettingsBtn").addEventListener("click", () => openSettingsModal("models"));
   $("goConfigBtn").addEventListener("click", () => openSettingsModal("models"));
@@ -3960,6 +4245,11 @@ function bindEvents() {
       toggleLeftSidebar();
       return;
     }
+    if (ev.altKey && ev.key.toLowerCase() === "l" && !ev.ctrlKey && !ev.metaKey) {
+      ev.preventDefault();
+      toggleLogPanel();
+      return;
+    }
     if ((ev.ctrlKey || ev.metaKey) && ev.key === ",") {
       ev.preventDefault();
       openSettingsModal("models");
@@ -4003,7 +4293,7 @@ function bindEvents() {
         closeModal(m.id);
         closedModal = true;
       });
-      if (!closedModal && isDrawerViewport()) closeDrawers();
+      if (!closedModal && (isDrawerViewport() || isRightDrawerViewport())) closeDrawers();
     }
   });
 
@@ -4014,6 +4304,12 @@ function bindEvents() {
   });
 
   $("newSessionBtn").addEventListener("click", newSession);
+  $("sessionList").addEventListener("click", handleSessionClick);
+  $("confirmDeleteSessionBtn").addEventListener("click", (ev) => {
+    const id = ev.currentTarget.dataset.sessionId;
+    closeModal("deleteSessionModal");
+    updateSessionHistory(id, "delete");
+  });
   $("openDiffBtn").addEventListener("click", openDiffModal);
   $("undoBtn").addEventListener("click", () => runUndo(false));
   $("undoForceBtn").addEventListener("click", () => {
@@ -4187,10 +4483,17 @@ async function bootstrap() {
   connectWebSocket();
   loadSessions();
   const wsVerBefore = appState.wsStateVersion;
-  const [configRes, stateRes] = await Promise.allSettled([
+  const [configRes, stateRes, logsRes] = await Promise.allSettled([
     apiFetch("/api/config"),
     apiFetch("/api/state"),
+    apiFetch("/api/logs?limit=500"),
   ]);
+  if (logsRes.status === "fulfilled" && Array.isArray(logsRes.value?.logs)) {
+    const existingIds = new Set(appState.logs.map((item) => item?.id).filter((id) => id !== undefined));
+    const merged = [...logsRes.value.logs.filter((item) => !existingIds.has(item?.id)), ...appState.logs];
+    appState.logs = merged.slice(-MAX_LOG_ENTRIES);
+    renderLogPanel({ forceScroll: true });
+  }
   if (configRes.status === "fulfilled") {
     appState.config = configRes.value;
     renderConfig();

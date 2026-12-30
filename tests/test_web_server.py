@@ -58,6 +58,10 @@ class WebServerTests(unittest.TestCase):
         self.other_dir.mkdir(parents=True)
         self._home_patch = patch.object(Path, "home", return_value=self.home_dir)
         self._home_patch.start()
+        # 本地设置的 HYDRA_HOME 优先于 Path.home()，删除与自动清理只能触及测试存档。
+        home_override = patch.dict(os.environ, {"HYDRA_HOME": str(self.home_dir)})
+        home_override.start()
+        self.addCleanup(home_override.stop)
         stats.reset_session_stats()
 
     def tearDown(self):
@@ -534,9 +538,13 @@ class WebServerTests(unittest.TestCase):
             "workspacePath",
             "openWorkspaceBtn",
             "modalBrowseWorkspaceBtn",
+            "rightResizer",
+            "logPanel",
+            "toggleLogPanelBtn",
+            "logList",
         ):
             self.assertIn(f'id="{element_id}"', index_resp.text)
-        for removed_id in ("planSendBtn", "rightResizer"):
+        for removed_id in ("planSendBtn",):
             self.assertNotIn(f'id="{removed_id}"', index_resp.text)
 
         styles_resp = client.get("/static/styles.css")
@@ -941,6 +949,121 @@ class WebServerTests(unittest.TestCase):
             self.assertIn(token, app_js)
         self.assertNotIn('ev.type === "cancelled" &&', app_js)
 
+    def test_session_pin_order_persistence_and_retention(self):
+        client, _ = self._make_client()
+        self._login(client)
+        payload = {
+            "working_dir": str(self.work_dir),
+            "messages": [{"role": "user", "content": "保留这条会话"}],
+        }
+        old = session_store.save_session("older", payload)
+        os.utime(old, (1700000000, 1700000000))
+        original = old.read_bytes(), old.stat().st_mtime_ns
+        recent = session_store.save_session("recent", payload)
+        os.utime(recent, (1700000001, 1700000001))
+        url = "/api/sessions/older/pin"
+        for _ in range(2):
+            self.assertTrue(client.put(url, json={"pinned": True}).json()["pinned"])
+        self.assertEqual((old.read_bytes(), old.stat().st_mtime_ns), original)
+        first = client.get("/api/sessions?limit=1").json()["sessions"]
+        self.assertEqual([item["session_id"] for item in first], ["older"])
+        self.assertTrue(first[0]["pinned"])
+        self.assertEqual(session_store.load_session(working_dir=str(self.work_dir))["session_id"], "recent")
+
+        session_store.save_session("older", payload)
+        os.utime(old, (1700000000, 1700000000))
+        for index in range(1, session_store.MAX_SAVED_SESSIONS):
+            session_store.save_session(f"recent-{index}", payload)
+        items = client.get("/api/sessions?limit=0").json()["sessions"]
+        self.assertEqual(len(items), session_store.MAX_SAVED_SESSIONS + 1)
+        self.assertEqual(items[0]["session_id"], "older")
+        self.assertTrue(items[0]["pinned"])
+        restored = client.post("/api/sessions/older/resume", json={})
+        self.assertEqual(restored.json()["state"]["session_id"], "older")
+        self.assertFalse(client.put(url, json={"pinned": False}).json()["pinned"])
+        items = client.get("/api/sessions?limit=0").json()["sessions"]
+        self.assertEqual(items[-1]["session_id"], "older")
+        self.assertFalse(items[-1]["pinned"])
+        session_store.save_session("newest", payload)
+        self.assertFalse(old.exists())
+
+    def test_session_actions_require_auth_exact_id_and_explicit_scope(self):
+        client, app = self._make_client()
+        path = session_store.save_session("other-01", {"working_dir": str(self.other_dir)})
+        url = "/api/sessions/other-01"
+        self.assertEqual(client.put(f"{url}/pin", json={"pinned": True}).status_code, 401)
+        self.assertEqual(client.delete(url).status_code, 401)
+        self._login(client)
+        current = app.state.workbench.session.session_id
+        self.assertEqual(client.put(f"{url}/pin", json={"pinned": True}).status_code, 404)
+        self.assertEqual(client.delete(url).status_code, 404)
+        for ref in ("other", "1", "other-01.json"):
+            wrong = f"/api/sessions/{ref}"
+            self.assertEqual(client.put(f"{wrong}/pin?include_all=true", json={"pinned": True}).status_code, 404)
+            self.assertEqual(client.delete(f"{wrong}?include_all=true").status_code, 404)
+        self.assertTrue(path.exists())
+        self.assertFalse(path.with_suffix(".pin").exists())
+        with client, client.websocket_connect(
+            self._ws_url(client), headers={"host": "127.0.0.1:8765"}
+        ) as ws:
+            self.assertEqual(ws.receive_json()["type"], "connected")
+            pin = client.put(f"{url}/pin?include_all=true", json={"pinned": True})
+            self.assertEqual(pin.status_code, 200)
+            self.assertEqual(ws.receive_json(), {"type": "sessions_changed", "session_id": "other-01"})
+            self.assertTrue(client.get("/api/sessions?all=true").json()["sessions"][0]["pinned"])
+            self.assertEqual(client.delete(f"{url}?include_all=true").status_code, 200)
+            self.assertEqual(ws.receive_json()["type"], "sessions_changed")
+        self.assertFalse(path.exists())
+        self.assertFalse(path.with_suffix(".pin").exists())
+        self.assertEqual(app.state.workbench.session.session_id, current)
+
+    def test_session_actions_reject_mismatched_archive_and_linked_paths(self):
+        client, _ = self._make_client()
+        self._login(client)
+        path = session_store.save_session("original", {"working_dir": str(self.work_dir)})
+        duplicate = path.with_name("duplicate.json")
+        duplicate.write_bytes(path.read_bytes())
+        result = client.get("/api/sessions").json()
+        self.assertEqual(result["corrupted"], ["duplicate.json"])
+        self.assertEqual(client.delete("/api/sessions/duplicate").status_code, 404)
+        for linked in (path.parent, path, path.with_suffix(".pin")):
+            with patch.object(session_store, "is_reparse_or_symlink", side_effect=lambda p: p == linked):
+                url = "/api/sessions/original"
+                self.assertEqual(client.put(f"{url}/pin", json={"pinned": True}).status_code, 403)
+                self.assertEqual(client.delete(url).status_code, 403)
+        self.assertTrue(path.is_file())
+        self.assertTrue(duplicate.is_file())
+
+    def test_delete_active_session_resets_only_after_success(self):
+        client, app = self._make_client()
+        self._login(client)
+        state = app.state.workbench
+        session = state.session
+        original_id = session.session_id
+        session.messages.append(Message(role=Role.USER, content="当前会话"))
+        path = session.save_to_store()
+        url = f"/api/sessions/{original_id}"
+        with patch.object(state, "is_running", return_value=True):
+            self.assertEqual(client.delete(url).status_code, 409)
+        with patch.object(session_store, "delete_session", side_effect=PermissionError):
+            self.assertEqual(client.delete(url).status_code, 403)
+        self.assertTrue(path.is_file())
+        self.assertEqual(state.session.session_id, original_id)
+        self.assertEqual(state.session.messages[-1].content, "当前会话")
+        with client, client.websocket_connect(
+            self._ws_url(client), headers={"host": "127.0.0.1:8765"}
+        ) as ws:
+            self.assertEqual(ws.receive_json()["type"], "connected")
+            result = client.delete(url)
+            self.assertEqual(result.status_code, 200)
+            fresh = result.json()["state"]
+            self.assertNotEqual(fresh["session_id"], original_id)
+            self.assertEqual(fresh["messages"], [])
+            self.assertEqual(ws.receive_json()["state"]["session_id"], fresh["session_id"])
+            self.assertEqual(client.delete(url).status_code, 404)
+            self.assertEqual(client.get("/api/sessions").json()["sessions"], [])
+        self.assertFalse(path.exists())
+
     def test_session_preview_strips_attached_context_and_plan_prompt(self):
         session_store.save_session(
             "s-attach",
@@ -1145,19 +1268,25 @@ class WebServerTests(unittest.TestCase):
                 self.assertEqual((await c1.receive_json())["type"], "connected")
                 self.assertEqual((await c2.receive_json())["type"], "connected")
 
+                async def _recv_non_log(conn):
+                    while True:
+                        ev = await conn.receive_json()
+                        if ev["type"] != "log_entry":
+                            return ev
+
                 await c1.send_json({"type": "user_message", "content": "长任务"})
-                ev2_run = await c2.receive_json()
+                ev2_run = await _recv_non_log(c2)
                 self.assertEqual(ev2_run["type"], "state_update")
                 self.assertTrue(ev2_run["state"]["running"])
                 self.assertTrue(ev2_run["state"].get("session_key"))
 
                 await c2.send_json({"type": "mode_switch", "permission_mode": "auto"})
-                ev2_mode = await c2.receive_json()
+                ev2_mode = await _recv_non_log(c2)
                 self.assertEqual(ev2_mode["type"], "state_update")
                 self.assertEqual(ev2_mode.get("reason"), "mode_switch")
 
                 await c2.send_json({"type": "cancel"})
-                ev2_idle = await c2.receive_json()
+                ev2_idle = await _recv_non_log(c2)
                 self.assertEqual(ev2_idle["type"], "state_update")
                 self.assertFalse(ev2_idle["state"]["running"])
 
@@ -1183,7 +1312,7 @@ class WebServerTests(unittest.TestCase):
                     self.assertEqual(resp.status_code, 200)
                     self.assertTrue(resp.json()["ok"])
                     self.assertTrue(resp.json()["state"].get("session_key"))
-                ev2_compact = await c2.receive_json()
+                ev2_compact = await _recv_non_log(c2)
                 self.assertEqual(ev2_compact["type"], "state_update")
                 self.assertEqual(ev2_compact["state"]["session_key"], resp.json()["state"]["session_key"])
             finally:
@@ -1214,4 +1343,72 @@ class WebServerTests(unittest.TestCase):
                 ticket1 = client.post("/api/auth/ws-ticket").json()["ticket"]
                 ticket2 = client.post("/api/auth/ws-ticket").json()["ticket"]
                 asyncio.run(_run_dual_ws(app, ticket1, ticket2))
+
+    def test_logs_endpoints_and_websocket_log_stream_and_monitor_merge(self):
+        from hydra_code.ui import emit_runtime_log
+
+        with patch.object(os, "environ", os.environ | {"HYDRA_WEB_TEST_KEY": "env-test-secret"}):
+            cfg = Config(
+                single_model_mode=True,
+                default_work_mode="fast",
+                auto_approve=True,
+                models={
+                    "mock-fast": ModelProfile(
+                        name="mock-fast",
+                        provider="openai",
+                        api_key_ref="env:HYDRA_WEB_TEST_KEY",
+                        base_url="https://example.com/v1",
+                        model_name="mock-model",
+                    )
+                },
+                role_configs={"fast": RoleConfig(role="fast", use_model="mock-fast")},
+            )
+            save_config(cfg)
+            fake_client = _FakeStreamClient([
+                Message(role=Role.ASSISTANT, content="ok", usage=TokenUsage(prompt_tokens=3, completion_tokens=2))
+            ])
+            with patch("hydra_code.orchestration.coordinator.create_client", return_value=fake_client):
+                client, app = self._make_client(cfg, auto_approve=True)
+                self._login(client)
+                seen_logs: list[dict] = []
+                with client.websocket_connect(
+                    self._ws_url(client),
+                    headers={
+                        "host": "127.0.0.1:8765",
+                        "origin": "http://127.0.0.1:8765",
+                    },
+                ) as ws:
+                    ws.receive_json()
+                    ws.send_json({"type": "user_message", "content": "hi"})
+                    while True:
+                        ev = ws.receive_json()
+                        if ev["type"] == "log_entry":
+                            seen_logs.append(ev["entry"])
+                        elif ev["type"] == "turn_complete":
+                            break
+
+                self.assertTrue(len(seen_logs) >= 1)
+                self.assertTrue(all("id" in entry and "ts" in entry for entry in seen_logs))
+
+                # 直接触发一条带详情的 error 日志并验证 /api/logs 与 DELETE /api/logs
+                app.state.workbench.record_log({
+                    "ts": 1.0,
+                    "level": "error",
+                    "category": "worker",
+                    "role": "pro",
+                    "task_id": "task_1",
+                    "message": "调用异常：boom",
+                    "detail": "full trace detail",
+                })
+                logs_resp = client.get("/api/logs?limit=50")
+                self.assertEqual(logs_resp.status_code, 200)
+                items = logs_resp.json()["logs"]
+                self.assertTrue(any(i.get("detail") == "full trace detail" for i in items))
+
+                clear_resp = client.delete("/api/logs")
+                self.assertEqual(clear_resp.status_code, 200)
+                self.assertEqual(client.get("/api/logs").json()["logs"], [])
+
+                with patch.object(app.state.workbench.active_adapter, "emit_log") if app.state.workbench.active_adapter else patch("hydra_code.ui.ui.emit_log"):
+                    emit_runtime_log("safe")
 

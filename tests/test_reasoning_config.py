@@ -432,3 +432,104 @@ class ReasoningCLITests(unittest.TestCase):
                 self.assertEqual(session.get_reasoning_prompt_tag(), "思考:按角色(1)")
                 cli._handle_model_think_command(cfg, session, ["ds", "del", "deep_16k"])
                 self.assertNotIn("deep_16k", cfg.models["ds"].reasoning_values)
+
+    def test_gpt6_preset_inference(self):
+        self.assertEqual(infer_reasoning_preset("openai", "https://example.test/v1", "gpt-6.3-astra"), "reasoning_effort")
+
+
+class ClientSelfHealingAndStreamRetryTests(IsolatedAsyncioTestCase):
+    async def test_param_and_message_400_self_healing(self):
+        import httpx
+
+        client = OpenAICompatibleClient(
+            api_key="sk-secret-value-1234",
+            base_url="https://example.test/v1",
+            model_name="custom-m",
+            provider="openai",
+            reasoning_effort="high",
+        )
+        seen_kwargs: list[dict] = []
+
+        async def fake_create(**kwargs):
+            seen_kwargs.append(json.loads(json.dumps(kwargs)))
+            n = len(seen_kwargs)
+            if n == 1:
+                raise RuntimeError("400 参数错误: 不支持思考模式 with tools")
+            if n == 2:
+                raise RuntimeError("400 invalid temperature must be 1.0")
+            if n == 3:
+                raise RuntimeError("400 missing reasoning_content in assistant message")
+            if n == 4:
+                raise RuntimeError("400 field content is required on assistant tool_calls")
+            return "ok"
+
+        client._client = MagicMock()
+        client._client.chat.completions.create = AsyncMock(side_effect=fake_create)
+        res = await client._create_with_retry(
+            {
+                "model": "custom-m",
+                "temperature": 0.0,
+                "extra_body": {"enable_thinking": True},
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                ],
+            },
+            reasoning_meta={
+                "effective_effort": "high",
+                "field": "extra_body.enable_thinking",
+                "top_keys": [],
+                "extra_keys": ["enable_thinking"],
+                "from_override": False,
+            },
+        )
+        self.assertEqual(res, "ok")
+        self.assertNotIn("extra_body", seen_kwargs[1])
+        self.assertNotIn("temperature", seen_kwargs[2])
+        self.assertEqual(seen_kwargs[3]["messages"][1]["reasoning_content"], "")
+        self.assertEqual(seen_kwargs[4]["messages"][1]["content"], "")
+        await client.aclose()
+
+        # 慢请求本身耗时不应提前消耗 max_retry_elapsed 退避预算
+        client2 = OpenAICompatibleClient("sk-secret", "https://example.test/v1", "m")
+        client2.max_retry_elapsed = 2.0
+        client2.retry_delays = (0.01,)
+        client2._client = MagicMock()
+        client2._client.chat.completions.create = AsyncMock(
+            side_effect=[httpx.ReadTimeout("slow"), "recovered"]
+        )
+        self.assertEqual(await client2._create_with_retry({"model": "m", "messages": []}), "recovered")
+        await client2.aclose()
+
+    async def test_delta_reasoning_none_delta_and_worker_midstream_retry(self):
+        import httpx
+
+        client = OpenAICompatibleClient("sk-secret", "https://example.test/v1", "m")
+        client.retry_delays = (0.0,)
+        calls = 0
+
+        def make_chunk(delta):
+            return SimpleNamespace(choices=[SimpleNamespace(delta=delta)], usage=None)
+
+        async def broken_then_ok():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield make_chunk(None)
+                yield make_chunk(SimpleNamespace(content="partial", reasoning="alt-think", reasoning_content=None, tool_calls=None))
+                raise httpx.RemoteProtocolError("peer closed")
+            yield make_chunk(None)
+            yield make_chunk(SimpleNamespace(content="final", reasoning="alt-rc", reasoning_content=None, tool_calls=None))
+
+        client._create_with_retry = AsyncMock(side_effect=lambda *a, **k: broken_then_ok())
+
+        def worker_cb(_c):
+            pass
+
+        worker_cb._retry_safe = True
+        msg = await client.chat_stream(messages=[Message(Role.USER, "go")], on_content=worker_cb)
+        self.assertEqual(calls, 2)
+        self.assertEqual(msg.content, "final")
+        self.assertEqual(msg.reasoning_content, "alt-rc")
+        await client.aclose()

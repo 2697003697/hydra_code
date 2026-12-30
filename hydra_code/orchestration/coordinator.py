@@ -25,7 +25,7 @@ from .loop_guard import (
 from .utils import did_command_actually_run, extract_json as _extract_json, fit_model_request
 from ..clients import BaseClient, Message, Role, ToolCall, ToolDefinition, create_client
 from ..codebase import WorkHistory, get_smart_context, load_project_instructions
-from ..config import Config
+from ..config import Config, DEFAULT_CONTEXT_WINDOW
 from ..prompts import (
     build_main_system_prompt,
     build_verify_after_edit_nudge,
@@ -35,7 +35,7 @@ from ..reasoning import use_reasoning_effort_override
 from ..tools import ToolRegistry, get_default_tools
 from ..tools.command_tools import get_shell_syntax_rules
 from .. import stats
-from ..ui import console, ui
+from ..ui import console, emit_runtime_log, ui
 
 
 class TaskComplexity(Enum):
@@ -51,7 +51,7 @@ class ModelAgent:
     client: BaseClient
     max_tokens: Optional[int] = None
     description: str = ""
-    context_window: int = 64_000
+    context_window: int = DEFAULT_CONTEXT_WINDOW
 
 
 ROUTING_PROMPT = """你是任务路由分析助手，负责判断用户请求的复杂度、任务类型和建议执行策略：
@@ -379,15 +379,39 @@ class DynamicCoordinator:
                     f"[dim]路由分析: {escape(complexity_str)} / {escape(domain)} / "
                     f"{escape(intent)} -> {escape(strategy)} - {escape(reason)}[/dim]"
                 )
+                emit_runtime_log(
+                    f"路由结果：{complexity_str}/{domain}/{intent} -> {strategy}",
+                    level="info",
+                    category="routing",
+                    role=routing_agent.role.value,
+                    detail=reason,
+                )
                 return RoutingResult(complexity, domain, intent, reason, strategy)
         except Exception as e:
             console.print(f"路由分析失败: {e}", style="yellow", markup=False)
+            emit_runtime_log(
+                f"路由分析失败，将使用降级策略：{e}",
+                level="warn",
+                category="routing",
+                role=routing_agent.role.value,
+                detail=str(e),
+            )
 
         if len(text.strip()) > 80 and len(self.agents) >= 2:
+            emit_runtime_log(
+                "路由分析未返回合法 JSON，降级为 Leader 模式",
+                level="warn",
+                category="routing",
+            )
             return RoutingResult(
                 TaskComplexity.MODERATE, "coding", "auto",
                 "路由分析失败（降级为 Leader 模式）", "leader",
             )
+        emit_runtime_log(
+            "路由分析未返回合法 JSON，降级为单模型模式",
+            level="warn",
+            category="routing",
+        )
         return RoutingResult(TaskComplexity.SIMPLE, "coding", "new", "路由分析失败", "single")
     
     async def collaborate(
@@ -445,6 +469,11 @@ class DynamicCoordinator:
 
         if strategy == "parallel":
             self.phase = "parallel"
+            emit_runtime_log(
+                f"任务分流至 Parallel 模式（{routing.domain}）",
+                category="routing",
+                detail=routing.reason,
+            )
             ui.print_phase("并行协作", f"分流至 Parallel 模式 ({routing.domain})")
             collaborator = ParallelCollaborator(
                 agents=self.agents,
@@ -466,6 +495,11 @@ class DynamicCoordinator:
         # 简单任务路径：单模型快速响应（轻量摘要 + 按需调用工具读取文件）
         if strategy == "single":
             self.phase = "single"
+            emit_runtime_log(
+                f"任务分流至单模型模式（{routing.domain}）",
+                category="routing",
+                detail=routing.reason,
+            )
             ui.print_thinking(f"分流至单模型快速响应 ({routing.domain})")
             result = await self._quick_response(
                 user_request,
@@ -479,6 +513,11 @@ class DynamicCoordinator:
 
         self.phase = "leader"
         complexity_desc = "中等" if routing.complexity == TaskComplexity.MODERATE else "复杂"
+        emit_runtime_log(
+            f"任务分流至 Leader 模式（{complexity_desc}/{routing.domain}）",
+            category="routing",
+            detail=routing.reason,
+        )
         ui.print_thinking(f"分流至 Leader 模式（{complexity_desc} / {routing.domain}）")
 
         # 自动模式下默认优先选 Opus 作为 Leader，不可用时按顺序回退

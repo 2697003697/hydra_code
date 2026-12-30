@@ -72,7 +72,7 @@ class WebConfigTransactions(TemporaryWorkspace, unittest.TestCase):
             "model_name": "gpt-4o", "context_window": None,
         }).raise_for_status()
         self.assertEqual(agents[ModelRole.FAST].context_window, 8192)
-        self.assertEqual(agents[ModelRole.PRO].context_window, 128_000)
+        self.assertEqual(agents[ModelRole.PRO].context_window, 256_000)
 
     def test_empty_environment_reference_clears_unconfigured_model_on_disk(self):
         candidate = copy.deepcopy(self.state.config)

@@ -62,6 +62,7 @@ class StabilityBase(IsolatedAsyncioTestCase):
 class SingleModelTests(StabilityBase):
     async def test_long_history_keeps_system_prompt_and_full_current_tool_result(self):
         (self.root / "big.txt").write_text("x" * 3000, encoding="utf-8")
+        self.session.config.role_configs["fast"].context_window = 32_768
         system = self.session.messages[0]
         self.session.messages.append(Message(Role.USER, "old huge request " + "h" * 30000))
         self.session.messages.append(Message(Role.ASSISTANT, "old huge answer"))
